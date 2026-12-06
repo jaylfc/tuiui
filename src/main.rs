@@ -335,16 +335,16 @@ fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
 /// `None` when no daemon answers (none running, or one that predates the
 /// `AttachStatus` query).
 fn attach_status() -> Option<bool> {
-    use std::io::BufRead;
     let mut s = UnixStream::connect(tuiui::protocol::daemon_ctl_path()).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = serde_json::to_vec(&tuiui::session::ClientMsg::AttachStatus).ok()?;
     buf.push(b'\n');
     s.write_all(&buf).ok()?;
     let _ = s.shutdown(std::net::Shutdown::Write);
-    let mut line = String::new();
-    std::io::BufReader::new(s).read_line(&mut line).ok()?;
-    serde_json::from_str::<serde_json::Value>(line.trim()).ok()?.get("attached")?.as_bool()
+    let mut line = Vec::new();
+    let mut r = std::io::BufReader::new(s);
+    tuiui::protocol::read_line_capped(&mut r, &mut line, tuiui::protocol::MAX_CLIENT_LINE).ok()?;
+    serde_json::from_slice::<serde_json::Value>(line.trim_ascii()).ok()?.get("attached")?.as_bool()
 }
 
 /// Tell a running daemon to reload its frontend (apps keep running via the

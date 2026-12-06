@@ -182,16 +182,27 @@ pub fn send<T: Serialize, W: Write>(w: &mut W, msg: &T) -> std::io::Result<()> {
 /// from the socket still propagate (via `?`), so a dead peer breaks the loop
 /// instead of busy-spinning.
 pub fn recv<T: for<'de> Deserialize<'de>, R: BufRead>(r: &mut R) -> std::io::Result<Option<T>> {
+    let mut line = Vec::new();
     loop {
-        let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Ok(None); // EOF
+        line.clear();
+        match crate::protocol::read_line_capped(r, &mut line, crate::protocol::MAX_HOST_LINE) {
+            Ok(0) => return Ok(None), // EOF
+            Ok(_) => {}
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    crate::dbg_log(&format!(
+                        "proto: apphost peer sent a line over the {} byte limit; closing that connection",
+                        crate::protocol::MAX_HOST_LINE
+                    ));
+                }
+                return Err(e);
+            }
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue; // tolerate blank/keepalive lines
         }
-        match serde_json::from_str(trimmed) {
+        match serde_json::from_slice(trimmed) {
             Ok(msg) => return Ok(Some(msg)),
             Err(e) => crate::dbg_log(&format!("proto: skipping unparseable line ({e})")),
         }

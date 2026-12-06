@@ -20,7 +20,7 @@ use crate::protocol::{Flags, FrameMsg};
 use crate::session::ClientMsg;
 use crate::terminal::{frame_to_ansi, Terminal};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,7 +59,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
         let reader_stream = stream.try_clone()?;
         std::thread::spawn(move || {
             let mut r = BufReader::new(reader_stream);
-            let mut line = String::new();
+            let mut line: Vec<u8> = Vec::new();
             let mut out = std::io::stdout();
             // Image ids already transmitted, and the placement geometry currently
             // displayed for each (so we only re-place on move/resize).
@@ -67,10 +67,19 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
             let mut active: std::collections::HashMap<u32, (u64, i32, i32, u16, u16)> = std::collections::HashMap::new();
             loop {
                 line.clear();
-                match r.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
+                match crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_FRAME_LINE) {
+                    Ok(0) => break,
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::InvalidData {
+                            crate::dbg_log(&format!(
+                                "client: daemon sent a frame line over the {} byte limit; closing the connection",
+                                crate::protocol::MAX_FRAME_LINE
+                            ));
+                        }
+                        break;
+                    }
                     Ok(_) => {
-                        if let Ok(mut msg) = serde_json::from_str::<FrameMsg>(line.trim()) {
+                        if let Ok(mut msg) = serde_json::from_slice::<FrameMsg>(line.trim_ascii()) {
                             *flags.lock().unwrap() = msg.flags;
                             if let Some(text) = msg.clipboard.take() {
                                 // OSC 52: set the host terminal's clipboard

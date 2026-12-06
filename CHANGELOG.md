@@ -54,6 +54,14 @@ carry user-visible feature work and the occasional breaking config change.
   config key lets every app's label follow its terminal title (off by
   default).
 
+### Security
+- **One JSON line can no longer exhaust memory.** Every socket reader (the
+  daemon's client and control sockets, the client's frame stream, the apphost
+  protocol in both directions, `tuiui` attach-status) now reads with a length
+  cap: 1 MiB per client message, 16 MiB on the apphost socket, 64 MiB per
+  frame (images). A peer that exceeds it has its own connection closed and
+  the event logged; other connections keep running. No message format changed.
+
 ### Fixed
 - **Socket directory when `$USER` is unset** (shells from `incus exec`,
   services): named `tuiui-<uid>` instead of the shared `tuiui-user`, so two

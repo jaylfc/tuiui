@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::protocol::{daemon_ctl_path, socket_dir, socket_path, Flags, FrameMsg};
 use crate::session::{ClientMsg, SessionCore};
 use std::fs::Permissions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -215,13 +215,22 @@ fn serve_client(
     let (tx, rx) = mpsc::channel::<ClientMsg>();
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader_stream);
-        let mut line = String::new();
+        let mut line: Vec<u8> = Vec::new();
         loop {
             line.clear();
-            match r.read_line(&mut line) {
-                Ok(0) | Err(_) => break, // EOF == detached
+            match crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE) {
+                Ok(0) => break, // EOF == detached
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        crate::dbg_log(&format!(
+                            "daemon: client sent a line over the {} byte limit; closing that connection",
+                            crate::protocol::MAX_CLIENT_LINE
+                        ));
+                    }
+                    break;
+                }
                 Ok(_) => {
-                    if let Ok(msg) = serde_json::from_str::<ClientMsg>(line.trim()) {
+                    if let Ok(msg) = serde_json::from_slice::<ClientMsg>(line.trim_ascii()) {
                         if tx.send(msg).is_err() {
                             break;
                         }
@@ -378,9 +387,18 @@ fn serve_control(listener: UnixListener, ctl: Arc<AtomicU8>, queue: CtlQueue, at
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let mut r = BufReader::new(stream);
-        let mut line = String::new();
-        if r.read_line(&mut line).is_ok() {
-            match serde_json::from_str::<ClientMsg>(line.trim()) {
+        let mut line: Vec<u8> = Vec::new();
+        let read = crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE);
+        if let Err(e) = &read {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                crate::dbg_log(&format!(
+                    "daemon: control peer sent a line over the {} byte limit; closing that connection",
+                    crate::protocol::MAX_CLIENT_LINE
+                ));
+            }
+        }
+        if read.is_ok() {
+            match serde_json::from_slice::<ClientMsg>(line.trim_ascii()) {
                 Ok(ClientMsg::AttachStatus) => {
                     let reply = format!("{{\"attached\":{}}}\n", attached.load(Ordering::SeqCst));
                     let _ = r.get_mut().write_all(reply.as_bytes());
