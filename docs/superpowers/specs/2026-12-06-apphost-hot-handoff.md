@@ -25,6 +25,10 @@ The running apphost replaces its own program image with the new binary
    the absolute path of the newly installed binary, then reloads itself the
    way `tuiui reload` does today. CLI: `tuiui apphost-upgrade [exe]`. The
    updater calls it after installing, instead of the restart dialog.
+   The apphost validates `exe` before anything else: an absolute path to a
+   regular file (not a symlink target outside the user's control) owned by
+   this uid or root and not group- or world-writable; anything else is
+   refused with `HandoffRefused`.
 2. **Probe first.** The old apphost runs `exe --handoff-probe` (capped, via
    `run_capped`). The new binary prints the handoff state versions it can
    read. No match, or any failure: refuse, log, keep running. Nothing is lost.
@@ -52,18 +56,26 @@ The running apphost replaces its own program image with the new binary
    one JSON object per cell, if it is large).
    Kitty images are not carried;
    apps re-send them when they redraw.
-5. **Hand over.** Write the state to a file in the 0700 socket dir, clear
+5. **Hand over.** Write the state atomically (temp file created with mode
+   0600, then renamed) in the 0700 socket dir; it holds screen and
+   scrollback text, which can be sensitive, and it is unlinked on every
+   failure path as well as by the adopter. Clear
    `FD_CLOEXEC` on the PTY masters AND the listening socket (client
    connections stay close-on-exec), and `execv(exe, ["tuiui","--apphost","--adopt",
-   state_path])`. If `execv` returns, it failed: undo, SIGCONT, keep going.
+   state_path])`. If `execv` returns, it failed: re-arm `FD_CLOEXEC`,
+   delete the state file, unpark the readers and keep going. Apps were
+   never stopped, so nothing is sent to them (an unsolicited SIGCONT
+   would also resume jobs a person stopped with Ctrl-Z).
 6. **Adopt.** The new apphost reads and deletes the state file, wraps each
    fd in an `AdoptedMaster` (implements `portable_pty::MasterPty`: read and
    write by `dup`, resize by `TIOCSWINSZ`) and each pid in an
    `AdoptedChild` (implements `portable_pty::Child`: `waitpid(WNOHANG)`,
    `kill`), so `AppInstance` keeps one shape. It restores the emulator
    state into a fresh `Term` with a muted responder (no replies to the app
-   during restore), binds the socket, then SIGCONTs each group and sends it
-   SIGWINCH so full-screen apps repaint.
+   during restore), takes over the inherited listener (it does not bind a
+   new one), re-arms `FD_CLOEXEC` on the listener and every PTY master so
+   apps it spawns later do not inherit them, then sends each app's
+   foreground group SIGWINCH so full-screen apps repaint.
    The listener is inherited, never rebound: during the exec gap the socket
    stays bound and new connections queue in its backlog. Without this, any
    `tuiui`, `tuiui ps` or daemon start in the gap sees no answer and spawns
@@ -87,9 +99,8 @@ on both).
 **Risk accepted:** a new binary that passes the probe but crashes while
 adopting takes the apps with it. The probe, the critical/optional split
 (adopt never drops an app over emulator state) and a handoff integration
-test keep this narrow; Layer 2 is the net. Note: CI today runs no
-`cargo test` at all (only release and catalog workflows), so a test
-workflow on Linux and macOS (the exec path differs) comes first.
+test keep this narrow; Layer 2 is the net. The test workflow (#61, Linux
+and macOS, since the exec path differs) runs on every PR.
 
 ## Layer 2: session resume (after reboot, crash or a refused handoff)
 
@@ -98,7 +109,9 @@ The agent CLIs resume their own sessions instead.
 
 - Catalog field `resume`: an argv suffix template, e.g. Claude Code
   `["--resume", "{session_id}"]`. Only apps whose resume flag has been
-  verified get one (agy, kilo, opencode, codex: each checked first).
+  verified get one (kilo, opencode, codex: each checked first). Verified
+  2026-12-06 by review: the agy CLI resumes with `--conversation <id>`
+  (`-r`/`--resume`) and continues the last one with `-c`/`--continue`.
 - Each window's meta records the app key, cwd and, where known, the
   session id (Claude's is already tracked in `src/claude.rs`).
 - On a cold start that finds saved windows whose apps are gone, the
@@ -107,7 +120,7 @@ The agent CLIs resume their own sessions instead.
 
 ## Build order (each a small red-first PR)
 
-0. CI: a `cargo test` + clippy workflow on Linux and macOS.
+0. CI: a `cargo test` + clippy workflow on Linux and macOS (done, #61).
 1. `AdoptedMaster` / `AdoptedChild` and `AppInstance::adopt` with a blank
    emulator: an app detached from one `AppInstance` (fd kept open) keeps
    working when adopted by another, in-process.
