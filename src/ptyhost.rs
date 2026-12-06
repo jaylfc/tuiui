@@ -559,23 +559,25 @@ struct AdoptedMaster {
 }
 
 impl portable_pty::MasterPty for AdoptedMaster {
-    fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+    fn resize(&self, size: PtySize) -> Result<(), std::io::Error> {
         let winsize = libc::winsize {
             ws_row: size.rows as u16,
             ws_col: size.cols as u16,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        unsafe {
-            libc::ioctl(self.fd.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
+        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCSWINSZ, &winsize) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
 
-    fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+    fn get_size(&self) -> Result<PtySize, std::io::Error> {
         let mut winsize: libc::winsize = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::ioctl(self.fd.as_raw_fd(), libc::TIOCGWINSZ, &mut winsize);
+        let ret = unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::TIOCGWINSZ, &mut winsize) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(PtySize {
             rows: winsize.ws_row as u16,
@@ -585,27 +587,24 @@ impl portable_pty::MasterPty for AdoptedMaster {
         })
     }
 
-    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+    fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, std::io::Error> {
         let raw_fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
         if raw_fd < 0 {
-            return Err(anyhow::anyhow!("dup failed"));
+            return Err(std::io::Error::other("dup failed"));
         }
-        let _owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        unsafe {
-            let file = std::fs::File::from_raw_fd(raw_fd);
-            Ok(Box::new(file))
-        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let file = std::fs::File::from(owned);
+        Ok(Box::new(file))
     }
 
-    fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+    fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, std::io::Error> {
         let raw_fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
         if raw_fd < 0 {
-            return Err(anyhow::anyhow!("dup failed"));
+            return Err(std::io::Error::other("dup failed"));
         }
-        unsafe {
-            let file = std::fs::File::from_raw_fd(raw_fd);
-            Ok(Box::new(file))
-        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let file = std::fs::File::from(owned);
+        Ok(Box::new(file))
     }
 
     fn process_group_leader(&self) -> Option<pid_t> {
@@ -657,22 +656,37 @@ impl portable_pty::Child for AdoptedChild {
         let mut status: libc::c_int = 0;
         let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
         if result > 0 {
-            self.status = Some(portable_pty::ExitStatus::with_exit_code(
-                libc::WEXITSTATUS(status as i32) as u32,
-            ));
+            if libc::WIFEXITED(status) {
+                self.status = Some(portable_pty::ExitStatus::with_exit_code(
+                    libc::WEXITSTATUS(status as i32) as u32,
+                ));
+            } else if libc::WIFSIGNALED(status) {
+                let signo = libc::WTERMSIG(status);
+                self.status = Some(portable_pty::ExitStatus::with_signal(
+                    &format!("Signal {}", signo),
+                ));
+            }
         }
         Ok(self.status.clone())
-        }
+    }
 
     fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
         let mut status: libc::c_int = 0;
         let result = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-        if result > 0 {
+        assert!(result > 0, "waitpid failed");
+        if libc::WIFEXITED(status) {
             self.status = Some(portable_pty::ExitStatus::with_exit_code(
                 libc::WEXITSTATUS(status as i32) as u32,
             ));
+        } else if libc::WIFSIGNALED(status) {
+            let signo = libc::WTERMSIG(status);
+            self.status = Some(portable_pty::ExitStatus::with_signal(
+                &format!("Signal {}", signo),
+            ));
         }
-        Ok(self.status.clone().unwrap_or_else(|| portable_pty::ExitStatus::with_exit_code(0)))
+        Ok(self.status.clone().unwrap_or_else(|| {
+            portable_pty::ExitStatus::with_exit_code(0)
+        }))
     }
 
     fn process_id(&self) -> Option<u32> {
