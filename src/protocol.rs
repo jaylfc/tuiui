@@ -127,17 +127,24 @@ pub struct Flags {
 /// Per-user directory that holds the daemon socket. Created mode `0700` by the
 /// daemon so other local users cannot reach the socket inside it.
 pub fn socket_dir() -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let user = std::env::var("USER").ok();
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    let legacy_owned = std::fs::metadata(base.join("tuiui-user"))
-        .map(|m| m.is_dir() && m.uid() == uid)
-        .unwrap_or(false);
+    let legacy_owned = legacy_dir_owned(&base.join("tuiui-user"), uid);
     base.join(socket_dir_name(user.as_deref(), uid, legacy_owned))
+}
+
+/// Whether `path` is a real directory (not a symlink) owned by `uid`. Uses
+/// `symlink_metadata`: under a shared `/tmp`, another user could plant
+/// `tuiui-user` as a symlink to a directory the victim owns.
+pub fn legacy_dir_owned(path: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir() && m.uid() == uid)
+        .unwrap_or(false)
 }
 
 /// Name of the socket directory: `tuiui-$USER`, or `tuiui-<uid>` when `$USER`
