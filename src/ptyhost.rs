@@ -304,6 +304,35 @@ impl AppInstance {
         buf
     }
 
+    /// Plain text of lines `from..from+count`, numbered from the oldest
+    /// retained scrollback line (0) through the last screen row, plus the
+    /// total line count. Independent of the display offset. Trailing spaces
+    /// are trimmed and wide-char spacer cells skipped. `from` past the end
+    /// yields no lines (never an error).
+    pub fn read_text(&self, from: u32, count: u32) -> (Vec<String>, u32) {
+        use alacritty_terminal::grid::Dimensions;
+        let t = self.term.lock().unwrap();
+        let grid = t.grid();
+        let total = grid.total_lines();
+        let top = grid.topmost_line().0;
+        let end = (from as usize).saturating_add(count as usize).min(total);
+        let mut lines = Vec::new();
+        for n in (from as usize)..end {
+            let line = &grid[Line(top + n as i32)];
+            let mut s = String::new();
+            for x in 0..grid.columns() {
+                let cell = &line[Column(x)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            s.truncate(s.trim_end_matches(' ').len());
+            lines.push(s);
+        }
+        (lines, total as u32)
+    }
+
     /// Resize both the PTY (sends `SIGWINCH`) and the emulator grid.
     pub fn resize(&mut self, cols: i32, rows: i32) {
         self.cols = cols.max(1) as u16;

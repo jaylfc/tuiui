@@ -5,6 +5,7 @@
 //!   another client is attached; `--takeover` / `-d` detaches that client
 //!   first, like `tmux attach -d`).
 //! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
+//! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
 //! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
@@ -34,6 +35,7 @@ fn main() -> std::io::Result<()> {
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
         Some("ps") => ps(&rest),
+        Some("text") => text(&rest),
         Some("view") => match tuiui::viewer::parse_args(&rest) {
             Ok(opts) => std::process::exit(tuiui::viewer::run(opts)?),
             Err(e) => {
@@ -509,6 +511,81 @@ fn ps(args: &[String]) -> std::io::Result<()> {
 /// cleanup target: it kills only apps in the `dead` state (already exited);
 /// live apps need an explicit id. Errors clearly when the apphost isn't
 /// running.
+/// `tuiui text <id> [--from N] [--count N]`: print lines of an app's
+/// scrollback (0 = oldest retained line). Needs an apphost speaking proto 4+.
+fn text(args: &[String]) -> std::io::Result<()> {
+    use tuiui::apphost::proto::{recv, send, HostEvt, HostReq};
+    const READ_TEXT_MIN_PROTO: u32 = 4;
+    let usage = || -> ! {
+        eprintln!("usage: tuiui text <app-id> [--from N] [--count N]");
+        std::process::exit(2);
+    };
+    let mut app: Option<u64> = None;
+    let (mut from, mut count) = (0u32, tuiui::apphost::proto::MAX_READ_LINES);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--from" => from = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            "--count" => count = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+            v => app = Some(v.parse().unwrap_or_else(|_| usage())),
+        }
+    }
+    let Some(app) = app else { usage() };
+    let s = UnixStream::connect(tuiui::protocol::apphost_socket_path()).unwrap_or_else(|_| {
+        eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+        std::process::exit(1);
+    });
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut r = std::io::BufReader::new(s.try_clone()?);
+    let timed_out = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
+    let proto = match recv::<HostEvt, _>(&mut r) {
+        Ok(Some(HostEvt::Roster { proto, .. })) => proto,
+        Ok(_) => 0,
+        Err(e) if timed_out(&e) => {
+            eprintln!("{}", tuiui::pslist::BUSY_HINT);
+            std::process::exit(1);
+        }
+        Err(e) => return Err(e),
+    };
+    // A pre-v4 apphost would skip ReadText and never answer: refuse up front.
+    if proto < READ_TEXT_MIN_PROTO {
+        eprintln!(
+            "tuiui: apphost speaks protocol v{proto}; 'text' requires v{READ_TEXT_MIN_PROTO}+ \
+             (restart the app server to update it; this closes its apps)"
+        );
+        std::process::exit(1);
+    }
+    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] })?;
+    send(&mut r.get_mut(), &HostReq::ReadText { req_id: 1, app, from, count })?;
+    loop {
+        match recv::<HostEvt, _>(&mut r) {
+            Ok(Some(HostEvt::Text { req_id: 1, lines, total, .. })) => {
+                if total == 0 {
+                    eprintln!("tuiui text: no app {app} (see `tuiui ps`)");
+                    std::process::exit(1);
+                }
+                let mut out = std::io::stdout().lock();
+                for l in &lines {
+                    if writeln!(out, "{l}").is_err() {
+                        break; // e.g. piped into `head`
+                    }
+                }
+                return Ok(());
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                eprintln!("tuiui: apphost closed before replying");
+                std::process::exit(1);
+            }
+            Err(e) if timed_out(&e) => {
+                eprintln!("{}", tuiui::pslist::BUSY_HINT);
+                std::process::exit(1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn kill_app(args: &[String]) -> std::io::Result<()> {
     use tuiui::apphost::proto::{send, HostReq};
     let target = match args.first().map(String::as_str) {

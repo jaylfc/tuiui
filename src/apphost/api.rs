@@ -30,6 +30,14 @@ pub trait AppHost: Send {
     /// Default no-op for hosts/fakes without scrollback.
     fn scroll(&mut self, id: AppId, lines: i32) { let _ = (id, lines); }
 
+    /// Plain text of lines `from..from+count` (0 = oldest scrollback line,
+    /// through the end of the screen) plus the total line count. `None` for
+    /// an unknown app or a host without text access (the default).
+    fn read_text(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<String>, u32)> {
+        let _ = (id, from, count);
+        None
+    }
+
     /// The wire-protocol version of the host actually serving the apps.
     /// In-process hosts (and fakes) are always current; `RemoteAppHost`
     /// reports what the running apphost declared (0 = predates the field).
