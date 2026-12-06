@@ -29,7 +29,18 @@ pub enum HostReq {
     /// and the connection just keeps getting every frame, which the CLI
     /// tolerates.
     Watch { apps: Vec<u64> },
+    /// (v4+) Read `count` lines of the app's text starting at line `from`,
+    /// numbered from the oldest retained scrollback line (0) through the end
+    /// of the screen. The apphost replies with `HostEvt::Text` on this
+    /// connection only. `count` is capped server-side at
+    /// [`MAX_READ_LINES`]. A pre-v4 apphost skips this unknown variant (`recv`
+    /// skips unparseable lines), so callers MUST check the roster `proto >= 4`
+    /// before sending it or they will wait forever.
+    ReadText { req_id: u64, app: u64, from: u32, count: u32 },
 }
+
+/// Most lines one `ReadText` reply carries; larger `count`s are clamped.
+pub const MAX_READ_LINES: u32 = 5000;
 
 /// A PNG the app transmitted, base64-encoded, sent once per (frontend, app, id).
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -53,7 +64,13 @@ pub struct ImgBlob {
 /// `Frame.title` / `Frame.cursor`, `RosterEntry.pid`, `AppListEntry.meta` /
 /// `AppListEntry.title`. All additive — a v2 peer on either side degrades to
 /// v2 behaviour, so `MIN_COMPAT` stays put.
-pub const PROTO_VERSION: u32 = 3;
+///
+/// v4: adds `HostReq::ReadText` / `HostEvt::Text`: read an app's scrollback
+/// as plain text over the socket. Purely additive, `MIN_COMPAT` stays put. A
+/// pre-v4 apphost skips the unknown request variant (`recv` skips
+/// unparseable lines) and never answers, so callers must check the roster
+/// `proto >= 4` before sending `ReadText` or they will wait forever.
+pub const PROTO_VERSION: u32 = 4;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -142,6 +159,11 @@ pub enum HostEvt {
     },
     /// Reply to `HostReq::ListApps`.
     AppList { apps: Vec<AppListEntry> },
+    /// (v4+) Reply to `HostReq::ReadText`: plain text lines (trailing spaces
+    /// trimmed) starting at the requested `from`, and `total` = every line
+    /// available (scrollback + screen). An out-of-range `from` gives empty
+    /// `lines` with the real `total`; an unknown app gives empty / 0.
+    Text { req_id: u64, app: u64, lines: Vec<String>, total: u32 },
 }
 
 /// Write a newline-JSON message. Returns `Err` if the peer is gone.
@@ -256,6 +278,7 @@ mod tests {
             HostReq::Shutdown,
             HostReq::Watch { apps: vec![4, 5] },
             HostReq::Watch { apps: vec![] },
+            HostReq::ReadText { req_id: 5, app: 3, from: 10, count: 50 },
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();
@@ -264,6 +287,16 @@ mod tests {
             let back: HostReq = recv(&mut r).unwrap().unwrap();
             assert_eq!(format!("{m:?}"), format!("{back:?}"));
         }
+    }
+
+    #[test]
+    fn text_evt_round_trips() {
+        let m = HostEvt::Text { req_id: 5, app: 3, lines: vec!["a".into(), String::new(), "c d".into()], total: 203 };
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &m).unwrap();
+        let mut r = std::io::BufReader::new(&buf[..]);
+        let back: HostEvt = recv(&mut r).unwrap().unwrap();
+        assert_eq!(format!("{m:?}"), format!("{back:?}"));
     }
 
     #[test]

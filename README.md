@@ -121,6 +121,7 @@ tuiui attach --takeover  # detach the attached client and attach here (like tmux
 tuiui reload     # restart the UI only; apps keep running
 tuiui ps         # list every hosted app (id, pid, cmd, age, alive)
 tuiui ps --json  # same, machine-readable, with dock group + window label
+tuiui text <id>  # print an app's scrollback as plain text (--from N --count N)
 tuiui view <id>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --resize fits its PTY to this terminal if no desktop window shows it
 tuiui kill-app <id|all>  # kill one (or every) hosted app

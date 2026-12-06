@@ -16,6 +16,11 @@ carry user-visible feature work and the occasional breaking config change.
   look in `~/.local/bin` when `$PATH` lacks it, where per-user installers
   (Antigravity, Claude Code, pipx) put their binaries; before this, tuiui
   started from a non-login shell or a container missed them.
+- **Read an app's scrollback as plain text over the apphost socket** (apphost
+  protocol v4): new `HostReq::ReadText` / `HostEvt::Text`, lines numbered from
+  the oldest retained line, capped at 5000 per request, plus
+  `tuiui text <id> [--from N] [--count N]`. Callers must check the roster
+  `proto >= 4` first; an older apphost ignores the request.
 - **The app server serves several clients at once** (apphost protocol v3).
   The desktop daemon stays connected to the apphost for its whole life, so
   before this every other connection — `tuiui ps`, `tuiui kill-app` — queued

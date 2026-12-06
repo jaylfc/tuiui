@@ -304,6 +304,37 @@ impl AppInstance {
         buf
     }
 
+    /// Plain text of lines `from..from+count`, numbered from the oldest
+    /// retained scrollback line (0) through the last screen row, plus the
+    /// total line count. Independent of the display offset. Trailing spaces
+    /// are trimmed and wide-char spacer cells skipped. `from` past the end
+    /// yields no lines (never an error).
+    pub fn read_text(&self, from: u32, count: u32) -> (Vec<String>, u32) {
+        use alacritty_terminal::grid::Dimensions;
+        let t = self.term.lock().unwrap();
+        let grid = t.grid();
+        let total = grid.total_lines();
+        let top = grid.topmost_line().0;
+        let end = (from as usize).saturating_add(count as usize).min(total);
+        let mut lines = Vec::new();
+        for n in (from as usize)..end {
+            let line = &grid[Line(top + n as i32)];
+            let mut s = String::new();
+            for x in 0..grid.columns() {
+                let cell = &line[Column(x)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                // A tab leaves '\t' in its first cell and blanks after it:
+                // write a space so the text keeps the screen's columns.
+                s.push(if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c });
+            }
+            s.truncate(s.trim_end_matches(' ').len());
+            lines.push(s);
+        }
+        (lines, total as u32)
+    }
+
     /// Resize both the PTY (sends `SIGWINCH`) and the emulator grid.
     pub fn resize(&mut self, cols: i32, rows: i32) {
         self.cols = cols.max(1) as u16;
@@ -505,6 +536,24 @@ mod tests {
                 self.0.lock().unwrap().push(s);
             }
         }
+    }
+
+    #[test]
+    fn read_text_writes_a_tab_as_spaces_only() {
+        // alacritty keeps a '\t' in the tab's first cell and blanks after it;
+        // emitting both would double the gap. Text must match the columns.
+        let app = AppInstance::spawn("sh", &["-c".into(), "printf 'a\\tb'; sleep 5".into()], 20, 3, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let line = loop {
+            let (lines, _) = app.read_text(0, 50);
+            if let Some(l) = lines.into_iter().find(|l| l.ends_with('b')) {
+                break l;
+            }
+            assert!(std::time::Instant::now() < deadline, "no output");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!line.contains('\t'), "tab char leaked: {line:?}");
+        assert_eq!(line, "a       b");
     }
 
     #[test]

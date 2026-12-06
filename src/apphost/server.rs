@@ -10,7 +10,7 @@
 //! second connection queued behind the attached daemon forever (so `tuiui ps`
 //! hung while a desktop was attached).
 
-use crate::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry};
+use crate::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry, MAX_READ_LINES};
 use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
 use std::collections::{HashMap, HashSet};
@@ -244,6 +244,11 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
         HostReq::Kill { app } => {
             host.kill(AppId(app));
             None
+        }
+        HostReq::ReadText { req_id, app, from, count } => {
+            let count = count.min(MAX_READ_LINES);
+            let (lines, total) = host.read_text(AppId(app), from, count).unwrap_or_default();
+            Some(HostEvt::Text { req_id, app, lines, total })
         }
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),
         // Handled by the caller (they touch connection / process state).

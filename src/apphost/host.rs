@@ -164,6 +164,10 @@ impl AppHost for LocalAppHost {
         self.apps.get(&id).and_then(|a| a.cursor())
     }
 
+    fn read_text(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<String>, u32)> {
+        self.apps.get(&id).map(|a| a.read_text(from, count))
+    }
+
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.apps.get(&id).map(|a| a.mouse_mode()).unwrap_or_default()
     }

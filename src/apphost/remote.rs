@@ -186,6 +186,10 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 }
             }
         }
+        HostEvt::Text { .. } => {
+            // Reply to HostReq::ReadText; only the `tuiui text` CLI asks, on
+            // its own connection, so the remote handle never expects one.
+        }
         HostEvt::AppList { .. } => {
             // Reply to HostReq::ListApps (used by `tuiui ps` / `tuiui kill-app`).
             // The remote handle isn't the consumer — those CLI commands open a
@@ -464,6 +468,114 @@ mod tests {
 
         // Tell the apphost to shut down; the background reader will hit EOF
         // and exit, the server returns, the thread joins.
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// `ReadText` returns scrollback (not just the viewport) as plain lines,
+    /// numbered from the oldest retained line, replying only to the asker.
+    #[test]
+    fn loopback_read_text_scrollback() {
+        use crate::apphost::proto::{send, HostEvt, HostReq};
+        use std::io::BufReader;
+
+        // A private dir per run (not the shared per-user socket dir), removed
+        // by the guard even if an assertion fails.
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-rt-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+        send(
+            &mut writer,
+            &HostReq::Spawn {
+                req_id: 1,
+                cmd: "sh".into(),
+                args: vec!["-c".into(), "seq 1 200; sleep 5".into()],
+                cwd: None,
+                cols: 20,
+                rows: 5,
+            },
+        )
+        .unwrap();
+
+        // Reader thread: forward Spawned and Text events, drop the rest.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop {
+            match crate::apphost::proto::recv::<HostEvt, _>(&mut r) {
+                Ok(Some(e @ (HostEvt::Spawned { .. } | HostEvt::Text { .. }))) => {
+                    let _ = tx.send(e);
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        });
+        let app = match rx.recv_timeout(Duration::from_secs(3)).expect("Spawned") {
+            HostEvt::Spawned { app, .. } => app,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        // Poll until the output has landed (total reaches the 200 lines).
+        let mut got: Option<(Vec<String>, u32)> = None;
+        for i in 0..100u64 {
+            send(&mut writer, &HostReq::ReadText { req_id: 100 + i, app, from: 0, count: 50 }).unwrap();
+            if let Ok(HostEvt::Text { app: a, lines, total, .. }) = rx.recv_timeout(Duration::from_secs(2)) {
+                assert_eq!(a, app);
+                if total >= 200 {
+                    got = Some((lines, total));
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (lines, total) = got.expect("scrollback never reached 200 lines");
+        assert!(total >= 200, "total {total}");
+        assert_eq!(lines.len(), 50, "count honoured");
+        let want: Vec<String> = (1..=50).map(|n| n.to_string()).collect();
+        assert_eq!(lines, want, "lines 1..50 in order, from the oldest line");
+
+        // Out of range: empty lines, real total, no error.
+        send(&mut writer, &HostReq::ReadText { req_id: 7, app, from: 1_000_000, count: 10 }).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
+            HostEvt::Text { req_id, lines, total: t, .. } => {
+                assert_eq!(req_id, 7);
+                assert!(lines.is_empty());
+                assert!(t >= 200);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        // Unknown app: empty and total 0.
+        send(&mut writer, &HostReq::ReadText { req_id: 8, app: 9999, from: 0, count: 10 }).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
+            HostEvt::Text { req_id, app: a, lines, total } => {
+                assert_eq!((req_id, a, total), (8, 9999, 0));
+                assert!(lines.is_empty());
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
         send(&mut writer, &HostReq::Shutdown).unwrap();
         drop(writer);
         let _ = std::fs::remove_file(&path);
