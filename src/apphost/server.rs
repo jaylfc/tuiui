@@ -12,7 +12,9 @@
 
 use crate::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry};
 use crate::apphost::{AppHost, AppId, LocalAppHost};
+use crate::peercred::{allow, peer_uid};
 use crate::protocol::{apphost_socket_path, socket_dir};
+use libc;
 use std::collections::{HashMap, HashSet};
 use std::fs::Permissions;
 use std::io::BufReader;
@@ -70,11 +72,16 @@ pub fn run() -> std::io::Result<()> {
 /// caller kills the apps.
 pub fn serve(listener: UnixListener, path: &Path, local: &SharedHost) {
     let shutdown = Arc::new(AtomicBool::new(false));
+    let my_uid = unsafe { libc::geteuid() };
     for stream in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
             break; // woken by the thread that saw Shutdown
         }
         let Ok(stream) = stream else { continue };
+        if !allow(peer_uid(&stream), my_uid) {
+            crate::dbg_log(&format!("apphost: refused connection from uid {:?}", peer_uid(&stream)));
+            continue;
+        }
         let local = Arc::clone(local);
         let flag = Arc::clone(&shutdown);
         let wake_path = path.to_path_buf();

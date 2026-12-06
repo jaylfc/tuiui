@@ -99,5 +99,6 @@ pub fn dbg_init() {
     dbg_log(&format!("=== tuiui session start (v{VERSION}, git {GIT_SHA}, exe {exe}) ==="));
 }
 pub mod protocol;
+pub mod peercred;
 pub mod daemon;
 pub mod client;
