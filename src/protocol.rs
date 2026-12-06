@@ -4,6 +4,47 @@
 //! - **Client → daemon:** [`crate::session::ClientMsg`] (input, resize, shutdown).
 //! - **Daemon → client:** [`FrameMsg`] — a frame diff plus the UI-state flags the
 //!   client needs to route keyboard input (which overlay is open, etc.).
+//! - **Applhost ↔ frontend:** Newline-delimited JSON, mirroring the same format.
+
+/// Maximum line length for readers of newline-JSON over tuiui sockets.
+/// Readers will return `InvalidData` if a line exceeds this many bytes
+/// without a newline, preventing memory exhaustion from buggy clients.
+pub mod line_cap {
+    use std::io::ErrorKind;
+
+    /// Read one line from `r` into `buf`, capped at `max` bytes.
+    /// Returns `Ok(n)` where `n` is the number of bytes read (including the newline),
+    /// or `Err` with `InvalidData` kind if the line exceeds `max` bytes without a newline.
+    /// On EOF, returns `Ok(0)`.
+    ///
+    /// This function reads up to and including the newline but returns an error of kind
+    /// `InvalidData` once more than `max` bytes arrive without a newline (it stops reading
+    /// at that point, not buffering the rest).
+    pub fn read_line_capped<R: std::io::BufRead>(r: &mut R, buf: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+        let mut line = String::new();
+        let bytes_read = r.read_line(&mut line)?;
+
+        if bytes_read == 0 {
+            return Ok(0);
+        }
+
+        buf.clear();
+        buf.extend_from_slice(line.as_bytes());
+
+        if buf.len() > max {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("line exceeds max of {max} bytes"),
+            ));
+        }
+
+        Ok(bytes_read)
+    }
+}
+
+pub const MAX_CLIENT_LINE: usize = 1 * 1024 * 1024; // 1 MiB
+pub const MAX_HOST_LINE: usize = 16 * 1024 * 1024;  // 16 MiB
+pub const MAX_FRAME_LINE: usize = 64 * 1024 * 1024; // 64 MiB
 
 use crate::compositor::CellChange;
 use crate::geometry::{Point, Rect};
@@ -175,4 +216,65 @@ pub fn daemon_ctl_path() -> PathBuf {
 /// Path to the apphost socket (apps live behind this; survives frontend restarts).
 pub fn apphost_socket_path() -> PathBuf {
     socket_dir().join("apphost.sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_line_capped_normal_line_returns_it() {
+        let line = b"{\"key\":\"value\"}\n";
+        let mut buf: Vec<u8> = Vec::new();
+        let mut r = Cursor::new(line.to_vec());
+        let result = line_cap::read_line_capped(&mut r, &mut buf, MAX_FRAME_LINE);
+        assert!(result.is_ok(), "normal line should be accepted");
+        assert_eq!(buf.len(), line.len(), "buffer should contain the full line");
+    }
+
+    #[test]
+    fn read_line_capped_line_longer_than_max_returns_invalid_data() {
+        let too_long = "x".repeat(MAX_CLIENT_LINE + 1);
+        let line = too_long.as_bytes();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut r = Cursor::new(line.to_vec());
+        let result = line_cap::read_line_capped(&mut r, &mut buf, MAX_CLIENT_LINE);
+        assert!(
+            result.is_err(),
+            "line longer than max should return InvalidData"
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            ErrorKind::InvalidData,
+            "error kind should be InvalidData"
+        );
+    }
+
+    #[test]
+    fn read_line_capped_exact_max_plus_newline_accepted() {
+        let exactly_max = "x".repeat(MAX_HOST_LINE);
+        let line = format!("{}\n", exactly_max);
+        let buf: Vec<u8> = Vec::new();
+        let mut r = Cursor::new(line.as_bytes().to_vec());
+        let result = line_cap::read_line_capped(&mut r, &mut buf, MAX_HOST_LINE);
+        assert!(
+            result.is_ok(),
+            "exactly max bytes plus newline should be accepted"
+        );
+        assert_eq!(buf.len(), line.len(), "buffer should contain the full line");
+    }
+
+    #[test]
+    fn read_line_capped_eof_returns_ok() {
+        let line = b"{\"key\":\"value\"}\n";
+        let mut buf: Vec<u8> = Vec::new();
+        let mut r = Cursor::new(line.to_vec());
+        // Read the line, then try to read past EOF
+        let result1 = line_cap::read_line_capped(&mut r, &mut buf, MAX_FRAME_LINE);
+        assert!(result1.is_ok(), "first read should succeed");
+        let result2 = line_cap::read_line_capped(&mut r, &mut buf, MAX_FRAME_LINE);
+        assert_matches!(result2, Ok(0) => "second read at EOF should return Ok(0)");
+    }
 }

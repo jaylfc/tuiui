@@ -16,6 +16,7 @@ pub enum ClientExit {
 }
 
 use crate::geometry::{Point, SnapZone};
+use crate::protocol::{line_cap, MAX_FRAME_LINE};
 use crate::protocol::{Flags, FrameMsg};
 use crate::session::ClientMsg;
 use crate::terminal::{frame_to_ansi, Terminal};
@@ -59,18 +60,16 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
         let reader_stream = stream.try_clone()?;
         std::thread::spawn(move || {
             let mut r = BufReader::new(reader_stream);
-            let mut line = String::new();
+            let mut buf: Vec<u8> = Vec::new();
             let mut out = std::io::stdout();
             // Image ids already transmitted, and the placement geometry currently
             // displayed for each (so we only re-place on move/resize).
             let mut transmitted: std::collections::HashSet<u64> = std::collections::HashSet::new();
             let mut active: std::collections::HashMap<u32, (u64, i32, i32, u16, u16)> = std::collections::HashMap::new();
             loop {
-                line.clear();
-                match r.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if let Ok(mut msg) = serde_json::from_str::<FrameMsg>(line.trim()) {
+                match line_cap::read_line_capped(&mut r, &mut buf, MAX_FRAME_LINE) {
+                    Ok(_len) => {
+                        if let Ok(mut msg) = serde_json::from_str::<FrameMsg>(String::from_utf8_lossy(&buf).trim().to_string().as_str()) {
                             *flags.lock().unwrap() = msg.flags;
                             if let Some(text) = msg.clipboard.take() {
                                 // OSC 52: set the host terminal's clipboard
@@ -109,6 +108,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                             }
                         }
                     }
+                    Err(_) => break, // overflow or EOF — close connection
                 }
             }
             detached.store(true, Ordering::SeqCst);

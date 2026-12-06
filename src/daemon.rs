@@ -10,6 +10,7 @@
 
 use crate::compositor::Compositor;
 use crate::config::Config;
+use crate::protocol::{line_cap, MAX_CLIENT_LINE};
 use crate::protocol::{daemon_ctl_path, socket_dir, socket_path, Flags, FrameMsg};
 use crate::session::{ClientMsg, SessionCore};
 use std::fs::Permissions;
@@ -215,17 +216,19 @@ fn serve_client(
     let (tx, rx) = mpsc::channel::<ClientMsg>();
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader_stream);
-        let mut line = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         loop {
-            line.clear();
-            match r.read_line(&mut line) {
-                Ok(0) | Err(_) => break, // EOF == detached
-                Ok(_) => {
-                    if let Ok(msg) = serde_json::from_str::<ClientMsg>(line.trim()) {
+            match line_cap::read_line_capped(&mut r, &mut buf, MAX_CLIENT_LINE) {
+                Ok(_len) => {
+                    if let Ok(msg) = serde_json::from_str::<ClientMsg>(String::from_utf8_lossy(&buf).trim().to_string().as_str()) {
                         if tx.send(msg).is_err() {
                             break;
                         }
                     }
+                }
+                Err(e) => {
+                    let _ = crate::dbg_log(&format!("daemon: client line error {:?}", e));
+                    break;
                 }
             }
         }

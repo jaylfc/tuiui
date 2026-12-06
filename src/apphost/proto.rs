@@ -2,10 +2,18 @@
 //! Newline-delimited JSON, mirroring `crate::protocol`. Image bytes ride as
 //! base64 strings; grids ride as serialized `CellBuffer`s.
 
+use crate::protocol::{line_cap, MAX_HOST_LINE};
+use crate::apphost::{AppHost, AppId};
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
+use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// frontend → apphost.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -183,17 +191,19 @@ pub fn send<T: Serialize, W: Write>(w: &mut W, msg: &T) -> std::io::Result<()> {
 /// instead of busy-spinning.
 pub fn recv<T: for<'de> Deserialize<'de>, R: BufRead>(r: &mut R) -> std::io::Result<Option<T>> {
     loop {
-        let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Ok(None); // EOF
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue; // tolerate blank/keepalive lines
-        }
-        match serde_json::from_str(trimmed) {
-            Ok(msg) => return Ok(Some(msg)),
-            Err(e) => crate::dbg_log(&format!("proto: skipping unparseable line ({e})")),
+        let mut buf: Vec<u8> = Vec::new();
+        match line_cap::read_line_capped(r, &mut buf, MAX_HOST_LINE) {
+            Ok(_len) => {
+                let trimmed = String::from_utf8_lossy(&buf).trim().to_string();
+                if trimmed.is_empty() {
+                    continue; // tolerate blank/keepalive lines
+                }
+                match serde_json::from_str(trimmed.as_str()) {
+                    Ok(msg) => return Ok(Some(msg)),
+                    Err(e) => crate::dbg_log(&format!("proto: skipping unparseable line ({e})")),
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
 }
