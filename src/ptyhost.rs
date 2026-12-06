@@ -325,7 +325,9 @@ impl AppInstance {
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                     continue;
                 }
-                s.push(if cell.c == '\0' { ' ' } else { cell.c });
+                // A tab leaves '\t' in its first cell and blanks after it:
+                // write a space so the text keeps the screen's columns.
+                s.push(if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c });
             }
             s.truncate(s.trim_end_matches(' ').len());
             lines.push(s);
@@ -534,6 +536,24 @@ mod tests {
                 self.0.lock().unwrap().push(s);
             }
         }
+    }
+
+    #[test]
+    fn read_text_writes_a_tab_as_spaces_only() {
+        // alacritty keeps a '\t' in the tab's first cell and blanks after it;
+        // emitting both would double the gap. Text must match the columns.
+        let app = AppInstance::spawn("sh", &["-c".into(), "printf 'a\\tb'; sleep 5".into()], 20, 3, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let line = loop {
+            let (lines, _) = app.read_text(0, 50);
+            if let Some(l) = lines.into_iter().find(|l| l.ends_with('b')) {
+                break l;
+            }
+            assert!(std::time::Instant::now() < deadline, "no output");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!line.contains('\t'), "tab char leaked: {line:?}");
+        assert_eq!(line, "a       b");
     }
 
     #[test]

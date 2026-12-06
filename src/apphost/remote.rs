@@ -481,9 +481,19 @@ mod tests {
         use crate::apphost::proto::{send, HostEvt, HostReq};
         use std::io::BufReader;
 
-        let path = crate::protocol::socket_dir().join("apphost-readtext-test.sock");
-        std::fs::create_dir_all(crate::protocol::socket_dir()).unwrap();
-        let _ = std::fs::remove_file(&path);
+        // A private dir per run (not the shared per-user socket dir), removed
+        // by the guard even if an assertion fails.
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-rt-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
             use crate::apphost::LocalAppHost;

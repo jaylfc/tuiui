@@ -527,7 +527,12 @@ fn text(args: &[String]) -> std::io::Result<()> {
         match a.as_str() {
             "--from" => from = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--count" => count = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-            v => app = Some(v.parse().unwrap_or_else(|_| usage())),
+            v => {
+                if app.is_some() {
+                    usage(); // one app id only
+                }
+                app = Some(v.parse().unwrap_or_else(|_| usage()));
+            }
         }
     }
     let Some(app) = app else { usage() };
@@ -535,7 +540,19 @@ fn text(args: &[String]) -> std::io::Result<()> {
         eprintln!("tuiui: no apphost running (start it with `tuiui`)");
         std::process::exit(1);
     });
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    // One overall deadline: frames for other apps must not keep extending it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let arm = |s: &UnixStream| -> bool {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        !left.is_zero() && s.set_read_timeout(Some(left)).is_ok()
+    };
+    let busy = || -> ! {
+        eprintln!("{}", tuiui::pslist::BUSY_HINT);
+        std::process::exit(1);
+    };
+    if !arm(&s) {
+        busy();
+    }
     let mut r = std::io::BufReader::new(s.try_clone()?);
     let timed_out = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
     let proto = match recv::<HostEvt, _>(&mut r) {
@@ -558,6 +575,9 @@ fn text(args: &[String]) -> std::io::Result<()> {
     send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] })?;
     send(&mut r.get_mut(), &HostReq::ReadText { req_id: 1, app, from, count })?;
     loop {
+        if !arm(r.get_ref()) {
+            busy();
+        }
         match recv::<HostEvt, _>(&mut r) {
             Ok(Some(HostEvt::Text { req_id: 1, lines, total, .. })) => {
                 if total == 0 {
@@ -566,8 +586,11 @@ fn text(args: &[String]) -> std::io::Result<()> {
                 }
                 let mut out = std::io::stdout().lock();
                 for l in &lines {
-                    if writeln!(out, "{l}").is_err() {
-                        break; // e.g. piped into `head`
+                    match writeln!(out, "{l}") {
+                        Ok(()) => {}
+                        // e.g. piped into `head`: stop quietly.
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                        Err(e) => return Err(e),
                     }
                 }
                 return Ok(());
