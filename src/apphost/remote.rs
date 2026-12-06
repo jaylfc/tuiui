@@ -565,14 +565,24 @@ mod tests {
             other => panic!("expected roster, got {other:?}"),
         }
         send(&mut ps, &HostReq::Watch { apps: vec![] }).unwrap();
-        send(&mut ps, &HostReq::ListApps).unwrap();
-        let list = loop {
-            match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
-                HostEvt::AppList { apps } => break apps,
-                _ => continue,
+        // The desktop's SetMeta is applied by its own connection thread, while
+        // the title above came from the frame thread, so the first listing can
+        // race ahead of the meta. Re-list until it lands (bounded).
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let row = loop {
+            send(&mut ps, &HostReq::ListApps).unwrap();
+            let list = loop {
+                match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
+                    HostEvt::AppList { apps } => break apps,
+                    _ => continue,
+                }
+            };
+            let row = list.into_iter().find(|a| a.app == titled.0).expect("titled app listed");
+            if !row.meta.is_empty() || std::time::Instant::now() >= deadline {
+                break row;
             }
+            std::thread::sleep(Duration::from_millis(20));
         };
-        let row = list.iter().find(|a| a.app == titled.0).expect("titled app listed");
         assert_eq!(row.meta, br#"{"title":"Win"}"#.to_vec());
         assert_eq!(row.title.as_deref(), Some("✳ Probe"));
         drop(r);
