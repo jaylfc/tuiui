@@ -21,6 +21,8 @@ struct Cached {
     images: HashMap<u32, Vec<u8>>,
     alive: bool,
     mouse: crate::mouse::AppMouse,
+    /// The emulator cursor `(col, row)` as of the last frame (v3+ apphosts).
+    cursor: Option<(u16, u16)>,
     /// Bell rings accumulated since the frontend last drained them.
     bells: u32,
     /// The app's latest OSC-52 clipboard store, not yet forwarded.
@@ -146,7 +148,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 let _ = tx.send(Err(error));
             }
         }
-        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor: _ } => {
+        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor } => {
             let mut c = cache.lock().unwrap();
             let entry = c.apps.entry(AppId(app)).or_default();
             entry.grid = Some(grid);
@@ -154,6 +156,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             entry.placements = placements;
             entry.alive = alive;
             entry.mouse = mouse;
+            entry.cursor = cursor;
             entry.bells = entry.bells.saturating_add(bells);
             if clip.is_some() {
                 entry.clip = clip;
@@ -317,6 +320,10 @@ impl AppHost for RemoteAppHost {
         let _ = send(&mut self.writer, &HostReq::Shutdown);
     }
 
+    fn cursor(&self, id: AppId) -> Option<(u16, u16)> {
+        self.cache.lock().unwrap().apps.get(&id).and_then(|c| c.cursor)
+    }
+
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.cache.lock().unwrap().apps.get(&id).map(|c| c.mouse).unwrap_or_default()
     }
@@ -370,6 +377,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(got, "expected a frame for the spawned app");
+        assert_eq!(remote.cursor(id), Some((0, 0)), "frame cursor must reach the frontend cache");
         assert!(remote.is_alive(id));
 
         remote.kill(id);

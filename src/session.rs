@@ -94,9 +94,23 @@ enum WinContent {
 }
 
 impl WinContent {
-    fn render(&self, host: &dyn AppHost, w: i32, h: i32) -> crate::buffer::CellBuffer {
+    fn render(&self, host: &dyn AppHost, w: i32, h: i32, focused: bool) -> crate::buffer::CellBuffer {
         match self {
-            WinContent::App(id) => host.snapshot(*id).unwrap_or_else(|| crate::buffer::CellBuffer::new(w, h)),
+            WinContent::App(id) => {
+                let mut buf = host.snapshot(*id).unwrap_or_else(|| crate::buffer::CellBuffer::new(w, h));
+                // The real terminal cursor is hidden, so paint the app's text
+                // cursor as an inverse cell (focused window only).
+                if focused {
+                    if let Some((cx, cy)) = host.cursor(*id) {
+                        if let Some(c) = buf.get(cx as i32, cy as i32).copied() {
+                            let mut c = c;
+                            c.attrs.inverse = !c.attrs.inverse;
+                            buf.set(cx as i32, cy as i32, c);
+                        }
+                    }
+                }
+                buf
+            }
             WinContent::Store(s) => s.render(w, h),
             WinContent::Settings(s) => s.render(w, h),
             WinContent::ImageView(v) => v.render(w, h),
@@ -3708,7 +3722,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             let cr = w.content_rect();
             let content = self.contents.get(&w.id)
-                .map(|c| c.render(self.apphost.as_ref(), cr.w, cr.h))
+                .map(|c| c.render(self.apphost.as_ref(), cr.w, cr.h, Some(w.id) == focused))
                 .unwrap_or_else(|| crate::buffer::CellBuffer::new(cr.w, cr.h));
             layers.extend(render_window(w, &content, Some(w.id) == focused, self.cfg.window_shadows));
         }
@@ -3924,7 +3938,7 @@ or a remote-side error — its authorized_keys was left untouched)",
         // Focused window full-screen (no chrome), or a hint when nothing is open.
         if let Some(fid) = focused {
             if let Some(content) = self.contents.get(&fid) {
-                let buf = content.render(self.apphost.as_ref(), wa.w, wa.h);
+                let buf = content.render(self.apphost.as_ref(), wa.w, wa.h, true);
                 layers.push(Layer { z: 1, origin: Point::new(wa.x, wa.y), buf, opacity: 1.0, scissor: None });
             }
         } else {
