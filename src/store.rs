@@ -237,10 +237,7 @@ impl Store {
         }
         // Detail pane action button (bottom).
         let dx = list_x + LIST_W + 1;
-        if p.x >= dx && p.y == h - 2 {
-            return true;
-        }
-        false
+        p.x >= dx && p.y == h - 2
     }
 
     /// Scroll offset that keeps the selection visible given `rows` visible lines.

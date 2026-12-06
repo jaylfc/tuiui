@@ -17,8 +17,6 @@ alacritty_terminal = "0.26.0"
 serde_json = "1.0.150"
 sysinfo = "0.39"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-infer = "0.19"
-mime_guess = "2"
 base64 = "0.22"
 flate2 = "1"
 libc = "0.2"
