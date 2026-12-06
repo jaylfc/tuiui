@@ -75,6 +75,9 @@ pub fn serve(listener: UnixListener, path: &Path, local: &SharedHost) {
             break; // woken by the thread that saw Shutdown
         }
         let Ok(stream) = stream else { continue };
+        if !crate::peercred::check_or_log(&stream, "apphost") {
+            continue;
+        }
         let local = Arc::clone(local);
         let flag = Arc::clone(&shutdown);
         let wake_path = path.to_path_buf();
