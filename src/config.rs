@@ -101,6 +101,15 @@ pub struct Config {
     /// and `hermes`); a hand-edited value may name any binary or wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_command: Option<String>,
+    /// Optional hook: argv that prints the places apps can open in, as a JSON
+    /// array (e.g. `["taos","term","places","--json"]`). Off while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub places_command: Option<Vec<String>>,
+    /// Optional hook: argv template that runs a command in a place, e.g.
+    /// `["taos","term","open","--place","{place}","--"]`. `{place}` is replaced
+    /// in any element; the app's command and args are appended. No shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_launch: Option<Vec<String>>,
     /// Extra arguments passed to the assistant CLI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistant_args: Vec<String>,
@@ -159,6 +168,8 @@ impl Default for Config {
             desktop_pins: default_desktop_pins(),
             desktop_positions: std::collections::BTreeMap::new(),
             assistant_command: None,
+            places_command: None,
+            remote_launch: None,
             assistant_args: Vec::new(),
             assistant_mode: default_assistant_mode(),
             update_branch: default_update_branch(),
