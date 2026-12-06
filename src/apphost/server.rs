@@ -43,8 +43,10 @@ pub fn run() -> std::io::Result<()> {
         return Ok(());
     }
     let dir = socket_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+    if let Err(e) = crate::protocol::ensure_private_dir(&dir) {
+        crate::dbg_log(&format!("apphost: refusing socket dir: {e}"));
+        return Err(e);
+    }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, Permissions::from_mode(0o600))?;
