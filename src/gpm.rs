@@ -180,8 +180,8 @@ pub fn start(
 /// Determine our virtual-console number, or `None` if stdin isn't a Linux VT.
 #[cfg(target_os = "linux")]
 fn detect_vc() -> Option<i32> {
-    const KDGKBTYPE: libc::c_ulong = 0x4B33;
-    const VT_GETSTATE: libc::c_ulong = 0x5603;
+    const KDGKBTYPE: libc::Ioctl = 0x4B33;
+    const VT_GETSTATE: libc::Ioctl = 0x5603;
     #[repr(C)]
     struct VtStat {
         v_active: libc::c_ushort,
