@@ -58,8 +58,8 @@ carry user-visible feature work and the occasional breaking config change.
 - **One JSON line can no longer exhaust memory.** Every socket reader (the
   daemon's client and control sockets, the client's frame stream, the apphost
   protocol in both directions, `tuiui` attach-status) now reads with a length
-  cap: 1 MiB per client message, 16 MiB on the apphost socket, 64 MiB per
-  frame (images). A peer that exceeds it has its own connection closed and
+  cap: 1 MiB per client message, 16 MiB per apphost request, 256 MiB for
+  the events and frames we send ourselves (images). A peer that exceeds it has its own connection closed and
   the event logged; other connections keep running. No message format changed.
 
 ### Fixed

@@ -184,15 +184,17 @@ pub fn apphost_socket_path() -> PathBuf {
 /// to grow the reader's buffer without bound.
 pub const MAX_CLIENT_LINE: usize = 1 << 20;
 
-/// Longest line on the apphost socket in either direction: 16 MiB. Requests
-/// carry `Input` and paste payloads; events carry app frames and `ReadText`
-/// replies (up to `MAX_READ_LINES` lines of terminal width each).
+/// Longest request line the apphost server accepts from a frontend: 16 MiB.
+/// Requests carry `Input` and paste payloads. The apphost socket is reachable
+/// by other local processes, so this direction stays tight.
 pub const MAX_HOST_LINE: usize = 16 << 20;
 
-/// Longest `FrameMsg` line the client accepts from the daemon: 64 MiB. Frames
-/// can carry base64-encoded images (the kitty graphics payloads), which dwarf
-/// every other message.
-pub const MAX_FRAME_LINE: usize = 64 << 20;
+/// Longest line a frontend or client reads from our OWN daemon or apphost
+/// (`HostEvt` from the apphost, `FrameMsg` from the daemon): 256 MiB. These
+/// lines are written by our own processes, so this only bounds memory against
+/// a corrupt peer; legitimate frames with images (kitty transmissions allow up
+/// to 64 MiB raw, larger as base64 JSON) stay far below it.
+pub const MAX_EVENT_LINE: usize = 256 << 20;
 
 /// Append one line (including its `\n`) from `r` to `buf`, reading at most
 /// `max` bytes of line content. Returns the number of bytes appended, or 0 at

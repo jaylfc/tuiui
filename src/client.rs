@@ -67,13 +67,13 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
             let mut active: std::collections::HashMap<u32, (u64, i32, i32, u16, u16)> = std::collections::HashMap::new();
             loop {
                 line.clear();
-                match crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_FRAME_LINE) {
+                match crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_EVENT_LINE) {
                     Ok(0) => break,
                     Err(e) => {
                         if e.kind() == std::io::ErrorKind::InvalidData {
                             crate::dbg_log(&format!(
                                 "client: daemon sent a frame line over the {} byte limit; closing the connection",
-                                crate::protocol::MAX_FRAME_LINE
+                                crate::protocol::MAX_EVENT_LINE
                             ));
                         }
                         break;
