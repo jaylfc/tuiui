@@ -127,11 +127,29 @@ pub struct Flags {
 /// Per-user directory that holds the daemon socket. Created mode `0700` by the
 /// daemon so other local users cannot reach the socket inside it.
 pub fn socket_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-    base.join(format!("tuiui-{user}"))
+    let user = std::env::var("USER").ok();
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let legacy_owned = std::fs::metadata(base.join("tuiui-user"))
+        .map(|m| m.is_dir() && m.uid() == uid)
+        .unwrap_or(false);
+    base.join(socket_dir_name(user.as_deref(), uid, legacy_owned))
+}
+
+/// Name of the socket directory: `tuiui-$USER`, or `tuiui-<uid>` when `$USER`
+/// is unset or empty (shells from `incus exec`, services). Older builds used
+/// `tuiui-user` in that case; when that directory exists and belongs to this
+/// uid it is kept, so an upgrade still finds the running daemon and apphost.
+pub fn socket_dir_name(user: Option<&str>, uid: u32, legacy_owned: bool) -> String {
+    match user {
+        Some(u) if !u.is_empty() => format!("tuiui-{u}"),
+        _ if legacy_owned => "tuiui-user".to_string(),
+        _ => format!("tuiui-{uid}"),
+    }
 }
 
 /// Path of the per-user daemon socket.
