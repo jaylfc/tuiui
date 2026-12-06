@@ -1005,6 +1005,7 @@ name = "tuiui"
 version = "0.2.14"
 dependencies = [
  "alacritty_terminal",
+ "anyhow",
  "base64",
  "crossterm",
  "dirs",

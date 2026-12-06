@@ -20,6 +20,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 base64 = "0.22"
 flate2 = "1"
 libc = "0.2"
+anyhow = "1"
 
 [lib]
 name = "tuiui"

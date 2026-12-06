@@ -9,6 +9,8 @@ use alacritty_terminal::vte::ansi::{Color as AColor, NamedColor, Processor, StdS
 use alacritty_terminal::Term;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::raw::pid_t;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -113,6 +115,70 @@ pub struct AppInstance {
     spawned_at: Instant,
 }
 
+fn init_app_instance(
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    cols: u16,
+    rows: u16,
+    bells: Arc<std::sync::atomic::AtomicU32>,
+    clip: Arc<Mutex<Option<String>>>,
+    shared: Arc<SharedEvents>,
+    graphics: Arc<Mutex<crate::kittygfx::GraphicsState>>,
+) -> AppInstance {
+    let mut reader = master
+        .try_clone_reader()
+        .expect("try_clone_reader failed in init_app_instance");
+
+    let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+        master
+            .take_writer()
+            .expect("take_writer failed in init_app_instance"),
+    ));
+
+    let term = Arc::new(Mutex::new(Term::new(
+        Config::default(),
+        &TermSize::new(cols as usize, rows as usize),
+        PtyResponder { writer: writer.clone(), bells: bells.clone(), clip: clip.clone(), shared: shared.clone() },
+    )));
+
+    let tclone = term.clone();
+    let gclone = graphics.clone();
+    let wclone = writer.clone();
+    std::thread::spawn(move || {
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let mut tap = crate::kittygfx::GraphicsTap::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let split = tap.feed(&buf[..n]);
+            if let Ok(mut t) = tclone.lock() {
+                parser.advance(&mut *t, &split.passthrough);
+                if !split.commands.is_empty() {
+                    let (col, row) = cursor_cell(&t);
+                    if let Ok(mut g) = gclone.lock() {
+                        for cmd in &split.commands {
+                            g.apply(cmd, col, row);
+                        }
+                        if !g.queries.is_empty() {
+                            if let Ok(mut w) = wclone.lock() {
+                                for q in g.queries.drain(..) {
+                                    let _ = w.write_all(&q);
+                                }
+                                let _ = w.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    AppInstance { term, master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now() }
+}
+
 impl AppInstance {
     /// Spawn `cmd` with `args` inside a PTY of size `cols × rows`.
     ///
@@ -168,73 +234,13 @@ impl AppInstance {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
-            pair.master
-                .take_writer()
-                .map_err(|e| std::io::Error::other(e.to_string()))?,
-        ));
-
-        // The emulator's reply events (DSR/DA responses) are written back to the
-        // child over the same PTY writer.
         let bells = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let shared = Arc::new(SharedEvents::default());
-        let term = Arc::new(Mutex::new(Term::new(
-            Config::default(),
-            &TermSize::new(cols as usize, rows as usize),
-            PtyResponder { writer: writer.clone(), bells: bells.clone(), clip: clip.clone(), shared: shared.clone() },
-        )));
-
-        // Captured Kitty-graphics state, shared with the reader thread.
         let graphics = Arc::new(Mutex::new(crate::kittygfx::GraphicsState::new()));
 
-        // Reader thread: pump PTY bytes through a graphics tap, then the emulator.
-        // The tap pulls Kitty-graphics APC sequences out of the stream (so the
-        // emulator never sees them) and records image transmissions/placements at
-        // the cursor. The `Processor` and `GraphicsTap` persist across reads so
-        // partial escape/APC sequences are handled.
-        let tclone = term.clone();
-        let gclone = graphics.clone();
-        let wclone = writer.clone();
-        std::thread::spawn(move || {
-            let mut parser = Processor::<StdSyncHandler>::new();
-            let mut tap = crate::kittygfx::GraphicsTap::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                let split = tap.feed(&buf[..n]);
-                if let Ok(mut t) = tclone.lock() {
-                    parser.advance(&mut *t, &split.passthrough);
-                    if !split.commands.is_empty() {
-                        let (col, row) = cursor_cell(&t);
-                        if let Ok(mut g) = gclone.lock() {
-                            for cmd in &split.commands {
-                                g.apply(cmd, col, row);
-                            }
-                            // Answer any `a=q` support queries on the PTY so apps
-                            // proceed to actually transmit graphics.
-                            if !g.queries.is_empty() {
-                                if let Ok(mut w) = wclone.lock() {
-                                    for q in g.queries.drain(..) {
-                                        let _ = w.write_all(&q);
-                                    }
-                                    let _ = w.flush();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now() })
+        // Initialize the app instance using the shared helper.
+        Ok(init_app_instance(pair.master, child, cols, rows, bells, clip, shared, graphics))
     }
 
     /// Bell rings since the last call (drained).
@@ -435,6 +441,28 @@ impl AppInstance {
     pub fn graphics(&self) -> std::sync::MutexGuard<'_, crate::kittygfx::GraphicsState> {
         self.graphics.lock().unwrap()
     }
+
+    /// Adopt a running PTY app from a raw master fd and pid.
+    ///
+    /// Returns `Err` if the PTY or the child process could not be adopted.
+    ///
+    /// The shared initialization (reader thread, emulator, responder) is factored
+    /// into [`init_app_instance`] so both `spawn` and `adopt` use one code path.
+    pub fn adopt(master_fd: OwnedFd, pid: u32, cols: i32, rows: i32) -> std::io::Result<AppInstance> {
+        let (cols, rows) = (cols.max(1) as u16, rows.max(1) as u16);
+        let master = Box::new(AdoptedMaster { fd: master_fd });
+        let child = Box::new(AdoptedChild {
+            pid: pid as libc::pid_t,
+            status: None,
+        });
+
+        Ok(init_app_instance(master, child, cols, rows,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(SharedEvents::default()),
+            Arc::new(Mutex::new(crate::kittygfx::GraphicsState::new())),
+        ))
+    }
 }
 
 /// The current cursor cell `(col, row)` of the embedded emulator — where a
@@ -520,6 +548,136 @@ fn idx_to_rgb(i: u8) -> Rgba {
     let (r, g, b) = (i / 36, (i % 36) / 6, i % 6);
     let s = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
     Rgba::rgb(s(r), s(g), s(b))
+}
+
+/// An adopted PTY master file descriptor. Wraps a raw fd inherited from a
+/// previous apphost, implementing `portable_pty::MasterPty` so it can be
+/// used by `AppInstance` without owning a portable-pty MasterPty.
+#[derive(Debug)]
+struct AdoptedMaster {
+    fd: OwnedFd,
+}
+
+impl portable_pty::MasterPty for AdoptedMaster {
+    fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+        let winsize = libc::winsize {
+            ws_row: size.rows as u16,
+            ws_col: size.cols as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(self.fd.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
+        }
+        Ok(())
+    }
+
+    fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+        let mut winsize: libc::winsize = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::ioctl(self.fd.as_raw_fd(), libc::TIOCGWINSZ, &mut winsize);
+        }
+        Ok(PtySize {
+            rows: winsize.ws_row as u16,
+            cols: winsize.ws_col as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+    }
+
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+        let raw_fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
+        if raw_fd < 0 {
+            return Err(anyhow::anyhow!("dup failed"));
+        }
+        let _owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        unsafe {
+            let file = std::fs::File::from_raw_fd(raw_fd);
+            Ok(Box::new(file))
+        }
+    }
+
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+        let raw_fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
+        if raw_fd < 0 {
+            return Err(anyhow::anyhow!("dup failed"));
+        }
+        unsafe {
+            let file = std::fs::File::from_raw_fd(raw_fd);
+            Ok(Box::new(file))
+        }
+    }
+
+    fn process_group_leader(&self) -> Option<pid_t> {
+        let pgrp = unsafe { libc::tcgetpgrp(self.fd.as_raw_fd()) };
+        if pgrp < 0 {
+            None
+        } else {
+            Some(pgrp as pid_t)
+        }
+    }
+
+    fn as_raw_fd(&self) -> std::option::Option<std::os::fd::RawFd> {
+        Some(self.fd.as_raw_fd())
+    }
+
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// An adopted child process PID. Wraps a pid inherited from a previous apphost,
+/// implementing `portable_pty::ChildKiller` and `portable_pty::Child` so it
+/// can be used by `AppInstance` without owning a portable-pty Child.
+#[derive(Debug)]
+struct AdoptedChild {
+    pid: libc::pid_t,
+    status: Option<portable_pty::ExitStatus>,
+}
+
+impl portable_pty::ChildKiller for AdoptedChild {
+    fn kill(&mut self) -> std::io::Result<()> {
+        unsafe {
+            libc::kill(self.pid, libc::SIGHUP);
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(AdoptedChild {
+            pid: self.pid,
+            status: self.status.clone(),
+        })
+    }
+}
+
+impl portable_pty::Child for AdoptedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        let mut status: libc::c_int = 0;
+        let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+        if result > 0 {
+            self.status = Some(portable_pty::ExitStatus::with_exit_code(
+                libc::WEXITSTATUS(status as i32) as u32,
+            ));
+        }
+        Ok(self.status.clone())
+        }
+
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+        let mut status: libc::c_int = 0;
+        let result = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+        if result > 0 {
+            self.status = Some(portable_pty::ExitStatus::with_exit_code(
+                libc::WEXITSTATUS(status as i32) as u32,
+            ));
+        }
+        Ok(self.status.clone().unwrap_or_else(|| portable_pty::ExitStatus::with_exit_code(0)))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid as u32)
+    }
 }
 
 #[cfg(test)]
