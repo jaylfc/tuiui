@@ -124,14 +124,93 @@ pub struct Flags {
     pub activity_confirming: bool,
 }
 
+/// Pick the runtime base directory for sockets. `XDG_RUNTIME_DIR` is used only
+/// when it exists, is a real directory (not a symlink) and is owned by `uid`;
+/// otherwise fall back to `tmp`. Pure, so the ownership rule can be tested with
+/// a fake uid.
+pub fn runtime_base(xdg: Option<&std::path::Path>, uid: u32, tmp: &std::path::Path) -> PathBuf {
+    if let Some(xdg) = xdg {
+        if let Ok(meta) = std::fs::symlink_metadata(xdg) {
+            use std::os::unix::fs::MetadataExt;
+            if meta.file_type().is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == uid
+            {
+                return xdg.to_path_buf();
+            }
+        }
+    }
+    tmp.to_path_buf()
+}
+
 /// Per-user directory that holds the daemon socket. Created mode `0700` by the
 /// daemon so other local users cannot reach the socket inside it.
 pub fn socket_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-    base.join(format!("tuiui-{user}"))
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let tmp = std::env::temp_dir();
+    let base = runtime_base(xdg.as_deref(), uid, &tmp);
+    let user = std::env::var("USER").ok();
+    let legacy_owned = legacy_dir_owned(&base.join("tuiui-user"), uid);
+    base.join(socket_dir_name(user.as_deref(), uid, legacy_owned))
+}
+
+/// Whether `path` is a real directory (not a symlink) owned by `uid`. Uses
+/// `symlink_metadata`: under a shared `/tmp`, another user could plant
+/// `tuiui-user` as a symlink to a directory the victim owns.
+pub fn legacy_dir_owned(path: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir() && m.uid() == uid)
+        .unwrap_or(false)
+}
+
+/// Name of the socket directory: `tuiui-$USER`, or `tuiui-<uid>` when `$USER`
+/// is unset or empty (shells from `incus exec`, services). Older builds used
+/// `tuiui-user` in that case; when that directory exists and belongs to this
+/// uid it is kept, so an upgrade still finds the running daemon and apphost.
+pub fn socket_dir_name(user: Option<&str>, uid: u32, legacy_owned: bool) -> String {
+    match user {
+        Some(u) if !u.is_empty() => format!("tuiui-{u}"),
+        _ if legacy_owned => "tuiui-user".to_string(),
+        _ => format!("tuiui-{uid}"),
+    }
+}
+
+/// Create `dir` if missing with mode 0700, then verify it is a real directory
+/// owned by the current euid. A symlink or a directory owned by someone else is
+/// refused. A directory we own whose mode is not 0700 is tightened to 0700.
+pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Create if missing; ignore AlreadyExists (including a symlink, handled below).
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    use std::os::unix::fs::MetadataExt;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing socket dir (not a real directory): {}", dir.display()),
+        ));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing socket dir (owned by another user): {}", dir.display()),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Path of the per-user daemon socket.
