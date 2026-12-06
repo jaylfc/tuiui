@@ -68,7 +68,7 @@ fn main() -> std::io::Result<()> {
             }
             let Some(command) = rest.next() else {
                 eprintln!("usage: tuiui launch [--place <id>] <command> [args…]");
-                return Ok(());
+                std::process::exit(2);
             };
             let args: Vec<String> = rest.collect();
             let Some(place) = place else {
@@ -499,8 +499,8 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
 fn places(args: &[String]) -> std::io::Result<()> {
     let cfg = tuiui::config::Config::load();
     let Some(cmd) = cfg.places_command else {
-        println!("tuiui places: `places_command` is not set in config.toml (see README, Configuration)");
-        return Ok(());
+        eprintln!("tuiui places: `places_command` is not set in config.toml (see README, Configuration)");
+        std::process::exit(1);
     };
     let list = match tuiui::places::fetch_places(&cmd) {
         Ok(l) => l,

@@ -56,18 +56,27 @@ pub fn fetch_places(cmd: &[String]) -> Result<Vec<Place>, String> {
 
 /// Build the argv that runs `cmd args...` in `place` from the `remote_launch`
 /// template. `{place}` is replaced inside every template element; the command
-/// and its args are appended unchanged. None for an empty template or an
-/// unusable place id (empty, NUL or newline).
+/// and its args are appended unchanged. None for an empty template, a
+/// template whose program contains `{place}`, or an unusable place id
+/// (empty, control characters, `/` or `..`).
 pub fn remote_argv(
     template: &[String],
     place: &str,
     cmd: &str,
     args: &[String],
 ) -> Option<(String, Vec<String>)> {
-    if place.is_empty() || place.contains('\0') || place.contains('\n') {
+    if place.is_empty()
+        || place.chars().any(|c| c.is_control())
+        || place.contains('/')
+        || place.contains("..")
+    {
         return None;
     }
     let (first, rest) = template.split_first()?;
+    // The place id fills arguments only, never the program that runs.
+    if first.contains("{place}") {
+        return None;
+    }
     let sub = |t: &String| t.replace("{place}", place);
     let mut out: Vec<String> = rest.iter().map(sub).collect();
     out.push(cmd.to_string());
@@ -127,11 +136,18 @@ mod tests {
     }
 
     #[test]
-    fn remote_argv_substitutes_inside_elements_and_program() {
-        let t = s(&["run-{place}", "--place={place}"]);
+    fn remote_argv_substitutes_inside_elements() {
+        let t = s(&["run", "--place={place}"]);
         let (prog, args) = remote_argv(&t, "host", "ls", &[]).unwrap();
-        assert_eq!(prog, "run-host");
+        assert_eq!(prog, "run");
         assert_eq!(args, s(&["--place=host", "ls"]));
+    }
+
+    #[test]
+    fn remote_argv_refuses_place_in_the_program() {
+        // A place id must never choose which binary runs.
+        let t = s(&["run-{place}", "--"]);
+        assert!(remote_argv(&t, "host", "ls", &[]).is_none());
     }
 
     #[test]
@@ -145,6 +161,14 @@ mod tests {
         assert!(remote_argv(&t, "", "ls", &[]).is_none());
         assert!(remote_argv(&t, "a\0b", "ls", &[]).is_none());
         assert!(remote_argv(&t, "a\nb", "ls", &[]).is_none());
+        assert!(remote_argv(&t, "a\rb", "ls", &[]).is_none());
+        assert!(remote_argv(&t, "a\x1bb", "ls", &[]).is_none());
+        assert!(remote_argv(&t, "a\x7fb", "ls", &[]).is_none());
+        assert!(remote_argv(&t, "../etc", "ls", &[]).is_none());
+        assert!(remote_argv(&t, "a/b", "ls", &[]).is_none());
+        // Ordinary ids from the places list stay valid.
+        assert!(remote_argv(&t, "group:dev-apps", "ls", &[]).is_some());
+        assert!(remote_argv(&t, "vm:build-01", "ls", &[]).is_some());
     }
 
     #[test]
