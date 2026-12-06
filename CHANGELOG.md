@@ -41,6 +41,10 @@ carry user-visible feature work and the occasional breaking config change.
   default).
 
 ### Fixed
+- **The text cursor is visible in app windows again.** The terminal cursor is
+  hidden and nothing painted the focused app's cursor cell, so typing showed no
+  caret (#52). The focused window now draws its cursor as an inverse cell, and
+  the remote app host client keeps the cursor from each frame.
 - **Desktop and file-manager icons look intentional without Kitty graphics**
   (Termux / the Prism Android terminal, GNOME Terminal, Windows Terminal, …).
   The icon area used to show one small emoji floating above its label with

@@ -85,6 +85,9 @@ pub trait AppHost: Send {
     /// The app's own OSC 0/2 window title, if it set one (default none).
     fn title(&self, id: AppId) -> Option<String> { let _ = id; None }
 
+    /// The app's visible text cursor `(col, row)`, if any (default none).
+    fn cursor(&self, id: AppId) -> Option<(u16, u16)> { let _ = id; None }
+
     /// The app's current terminal mouse mode (default = no mouse).
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse { let _ = id; crate::mouse::AppMouse::default() }
 

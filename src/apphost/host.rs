@@ -160,6 +160,10 @@ impl AppHost for LocalAppHost {
         self.launch_cmd(id).map(|(c, a)| (c.to_string(), a.to_vec()))
     }
 
+    fn cursor(&self, id: AppId) -> Option<(u16, u16)> {
+        self.apps.get(&id).and_then(|a| a.cursor())
+    }
+
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.apps.get(&id).map(|a| a.mouse_mode()).unwrap_or_default()
     }
