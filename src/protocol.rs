@@ -130,8 +130,33 @@ pub fn socket_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-    base.join(format!("tuiui-{user}"))
+    let user = std::env::var("USER").ok();
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let legacy_owned = legacy_dir_owned(&base.join("tuiui-user"), uid);
+    base.join(socket_dir_name(user.as_deref(), uid, legacy_owned))
+}
+
+/// Whether `path` is a real directory (not a symlink) owned by `uid`. Uses
+/// `symlink_metadata`: under a shared `/tmp`, another user could plant
+/// `tuiui-user` as a symlink to a directory the victim owns.
+pub fn legacy_dir_owned(path: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir() && m.uid() == uid)
+        .unwrap_or(false)
+}
+
+/// Name of the socket directory: `tuiui-$USER`, or `tuiui-<uid>` when `$USER`
+/// is unset or empty (shells from `incus exec`, services). Older builds used
+/// `tuiui-user` in that case; when that directory exists and belongs to this
+/// uid it is kept, so an upgrade still finds the running daemon and apphost.
+pub fn socket_dir_name(user: Option<&str>, uid: u32, legacy_owned: bool) -> String {
+    match user {
+        Some(u) if !u.is_empty() => format!("tuiui-{u}"),
+        _ if legacy_owned => "tuiui-user".to_string(),
+        _ => format!("tuiui-{uid}"),
+    }
 }
 
 /// Path of the per-user daemon socket.

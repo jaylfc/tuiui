@@ -50,6 +50,10 @@ carry user-visible feature work and the occasional breaking config change.
   default).
 
 ### Fixed
+- **Socket directory when `$USER` is unset** (shells from `incus exec`,
+  services): named `tuiui-<uid>` instead of the shared `tuiui-user`, so two
+  accounts no longer collide. An existing `tuiui-user` owned by this uid is
+  kept, so an upgrade still finds the running daemon and apphost.
 - **The text cursor is visible in app windows again.** The terminal cursor is
   hidden and nothing painted the focused app's cursor cell, so typing showed no
   caret (#52). The focused window now draws its cursor as an inverse cell, and
