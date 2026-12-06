@@ -14,6 +14,13 @@
   "homepage": "https://ampcode.com"
  },
  {
+  "name": "Antigravity CLI",
+  "bin": "agy",
+  "category": "AI",
+  "description": "Google's Antigravity agent in the terminal: an agentic coding assistant that plans, edits code and runs commands.",
+  "homepage": "https://antigravity.google"
+ },
+ {
   "name": "Auggie",
   "bin": "auggie",
   "category": "AI",

@@ -187,6 +187,24 @@ pub fn backend() -> Box<dyn Backend> {
     }
 }
 
+/// Directories searched for executables: `$PATH` in order, then
+/// `$HOME/.local/bin` when `$PATH` lacks it. Per-user installers (Claude
+/// Code, the Antigravity CLI `agy`, pipx) put binaries there, and a non-login
+/// shell (tuiui started in a container or by a service) often has no such
+/// entry. App detection and PTY launch both use this list so they agree.
+pub fn exec_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let local = std::path::Path::new(&home).join(".local/bin");
+        if !dirs.contains(&local) {
+            dirs.push(local);
+        }
+    }
+    dirs
+}
+
 /// Run a command with a hard timeout, returning trimmed stdout on success.
 /// Never blocks longer than `secs`; kills the child on timeout. This is the
 /// **only** sanctioned way to shell out — it keeps a hung tool from freezing

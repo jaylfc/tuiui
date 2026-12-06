@@ -413,21 +413,20 @@ fn cursor_cell(term: &Term<PtyResponder>) -> (u16, u16) {
     (p.column.0 as u16, p.line.0.max(0) as u16)
 }
 
-/// Resolve a bare command name (no `/`) to an absolute path by searching `$PATH`.
+/// Resolve a bare command name (no `/`) to an absolute path by searching
+/// [`crate::system::exec_search_dirs`] (`$PATH`, then `~/.local/bin`).
 /// Returns the input unchanged if it's already a path or can't be found (so the
 /// error surfaces from the spawn rather than here).
 fn resolve_program(cmd: &str) -> String {
     if cmd.contains('/') {
         return cmd.to_string();
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(cmd);
-            if let Ok(meta) = std::fs::metadata(&candidate) {
-                if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-                    return candidate.to_string_lossy().into_owned();
-                }
+    use std::os::unix::fs::PermissionsExt;
+    for dir in crate::system::exec_search_dirs() {
+        let candidate = dir.join(cmd);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return candidate.to_string_lossy().into_owned();
             }
         }
     }

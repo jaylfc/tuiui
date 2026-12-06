@@ -165,7 +165,7 @@ pub fn refresh_installed() {
     *BINS.write().unwrap() = Some(path_executables());
 }
 
-/// Whether an executable `bin` is present on `$PATH`.
+/// Whether an executable `bin` is present on `$PATH` (or `~/.local/bin`).
 pub fn is_installed(bin: &str) -> bool {
     path_bins().contains(&bin.to_lowercase())
 }
@@ -210,13 +210,11 @@ pub fn detect_installed() -> Vec<AppEntry> {
 /// The set of executable names found across `$PATH` (lowercased), scanned once.
 fn path_executables() -> HashSet<String> {
     let mut set = HashSet::new();
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    if let Ok(name) = entry.file_name().into_string() {
-                        set.insert(name.to_lowercase());
-                    }
+    for dir in crate::system::exec_search_dirs() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    set.insert(name.to_lowercase());
                 }
             }
         }

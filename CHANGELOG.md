@@ -7,6 +7,11 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Added
+- **Antigravity CLI (`agy`) in the catalog** (AI category), so the
+  launcher lists it when installed. App detection and launching now also
+  look in `~/.local/bin` when `$PATH` lacks it, where per-user installers
+  (Antigravity, Claude Code, pipx) put their binaries; before this, tuiui
+  started from a non-login shell or a container missed them.
 - **The app server serves several clients at once** (apphost protocol v3).
   The desktop daemon stays connected to the apphost for its whole life, so
   before this every other connection — `tuiui ps`, `tuiui kill-app` — queued
