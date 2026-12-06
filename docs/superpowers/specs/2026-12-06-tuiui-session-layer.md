@@ -111,6 +111,31 @@ Needs Jay's typed word for the release. Then:
    hot handoff ships, `tuiui apphost-upgrade` does it with apps running.
 4. When `tuiui open` ships, the `devapps` wrapper runs it instead of `bash`.
 
+## 6a. Review additions (Neon, 2026-12-06)
+
+- **Elevated sessions stay bare.** Administrator or elevated terminals
+  never run `tuiui open`; they are a plain shell, matching taOSterm's
+  elevation rule. Every launcher keeps a fallback for when tuiui is
+  missing or cannot start: `tuiui open || exec "${SHELL:-sh}" -l`, and
+  `tuiui open` exits non-zero with a stderr line when the stack cannot
+  start.
+- **`tuiui bridge` takes over by default.** The desk-to-phone hand-off is
+  its purpose, so no flag is needed. Its stdout carries only the daemon's
+  bytes (every diagnostic, including daemon auto-start, goes to stderr),
+  and stdin EOF detaches cleanly: it closes its connection and never stops
+  the daemon or apphost.
+- **Cold containers.** `incus exec` bypasses PAM, so `XDG_RUNTIME_DIR` may
+  name a directory that does not exist. tuiui uses it only when it is a
+  real directory owned by the person, else the temp dir, and refuses a
+  socket dir that is a symlink or owned by someone else (a pre-created
+  `/tmp/tuiui-<uid>`), fixing the mode to 0700 when it is ours.
+- **Protocol numbers and limits.** The client protocol version starts at
+  1; 0 (the serde default when the field is missing) always means a peer
+  older than the handshake. Every newline-JSON reader caps one line:
+  1 MiB for client messages to the daemon, 16 MiB on the apphost socket,
+  64 MiB for frames to a client (they can carry images); an oversized line
+  closes that connection only. `docs/protocol.md` records both.
+
 ## 7. Work items
 
 tuiui (lane cards, small, red-first):
@@ -119,6 +144,8 @@ tuiui (lane cards, small, red-first):
 - `tuiui bridge` (stdio to daemon socket, starts the stack if missing).
 - `ClientCaps` handshake fields and the daemon's `proto` in `Flags`.
 - Simple view by default for touch or narrow clients.
+- Socket dir fallback and ownership checks; per-line size caps on every
+  socket reader.
 - `docs/protocol.md` (written by the tuiui seat, not a lane).
 
 Pocket Commander (PocketCommander-dev, its own repos and rules): a tuiui
