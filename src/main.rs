@@ -52,15 +52,46 @@ fn main() -> std::io::Result<()> {
                 Ok(())
             }
         },
+        Some("places") => places(&rest),
         Some("launch") => {
-            let mut rest = std::env::args().skip(2);
+            let mut rest = std::env::args().skip(2).peekable();
+            let mut place: Option<String> = None;
+            if rest.peek().map(String::as_str) == Some("--place") {
+                rest.next();
+                match rest.next() {
+                    Some(id) => place = Some(id),
+                    None => {
+                        eprintln!("usage: tuiui launch [--place <id>] <command> [args…]");
+                        std::process::exit(2);
+                    }
+                }
+            }
             let Some(command) = rest.next() else {
-                eprintln!("usage: tuiui launch <command> [args…]");
+                eprintln!("usage: tuiui launch [--place <id>] <command> [args…]");
                 return Ok(());
             };
             let args: Vec<String> = rest.collect();
-            let name = command.rsplit('/').next().unwrap_or(&command).to_string();
-            ctl(&tuiui::session::ClientMsg::Launch { name, command, args })
+            let Some(place) = place else {
+                let name = command.rsplit('/').next().unwrap_or(&command).to_string();
+                return ctl(&tuiui::session::ClientMsg::Launch { name, command, args });
+            };
+            let cfg = tuiui::config::Config::load();
+            let Some(template) = cfg.remote_launch else {
+                eprintln!("tuiui launch --place: `remote_launch` is not set in config.toml");
+                std::process::exit(1);
+            };
+            let Some((program, pargs)) = tuiui::places::remote_argv(&template, &place, &command, &args)
+            else {
+                eprintln!("tuiui launch --place: invalid place id or empty `remote_launch`");
+                std::process::exit(1);
+            };
+            let base = command.rsplit('/').next().unwrap_or(&command);
+            tuiui::dbg_log(&format!("launch --place {place}: {program} {pargs:?}"));
+            ctl(&tuiui::session::ClientMsg::Launch {
+                name: format!("{base} @ {place}"),
+                command: program,
+                args: pargs,
+            })
         }
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
         Some("theme") => match std::env::args().nth(2) {
@@ -85,7 +116,7 @@ fn main() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: attach, kill, kill-app, ps, view, reload, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
             );
             Ok(())
         }
@@ -461,6 +492,38 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
          (pre-v2 apphost? update the apphost binary to enable 'ps' / 'kill-app')"
     );
     std::process::exit(1);
+}
+
+/// `tuiui places [--json]`: list the places from the configured
+/// `places_command` hook (off while unset).
+fn places(args: &[String]) -> std::io::Result<()> {
+    let cfg = tuiui::config::Config::load();
+    let Some(cmd) = cfg.places_command else {
+        println!("tuiui places: `places_command` is not set in config.toml (see README, Configuration)");
+        return Ok(());
+    };
+    let list = match tuiui::places::fetch_places(&cmd) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("tuiui places: {e}");
+            std::process::exit(1);
+        }
+    };
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
+        return Ok(());
+    }
+    println!("{:<24} {:<8} {:<24} REACHABLE", "ID", "KIND", "LOCATION");
+    for p in &list {
+        println!(
+            "{:<24} {:<8} {:<24} {}",
+            p.id,
+            p.kind,
+            p.location,
+            if p.reachable { "yes" } else { "no" }
+        );
+    }
+    Ok(())
 }
 
 fn ps(args: &[String]) -> std::io::Result<()> {

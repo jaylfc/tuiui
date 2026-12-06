@@ -58,6 +58,8 @@ tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with m
 
 Exit/Restart/Shutdown live in the top-right **host-name menu** (`▾`): **Exit** detaches, **Restart** reloads the UI keeping apps alive, **Shutdown** stops everything. **Systems** cascades the machine switcher: click a saved machine to ssh into its tuiui session (its `✕` opens a confirm, with an opt-in toggle to also revoke this PC's SSH key on that host), or **+ Add Remote…** to set up a new one (Tab/↑↓ between fields, `←`/`→` picks the theme, Enter connects). Setup also copies your terminal's **terminfo** to the remote (so Ghostty/Kitty `TERM`s like `xterm-ghostty` don't break curses apps there — with an automatic `xterm-256color` fallback on every connect) and syncs your saved-systems list. Troubleshooting a switch: every step logs to `~/tuiui-debug.log` (open it in-app via launcher → tuiui → **Logs**, press `c` to copy it); `TUIUI_DEBUG=1` additionally prints the exact ssh/setup script before it runs.
 
+CLI: `tuiui places [--json]` lists the places your `places_command` hook reports, and `tuiui launch --place <id> <command> [args]` opens a window running the command there through your `remote_launch` template. Both are off until configured; there is no launcher menu for places yet.
+
 Forget a shortcut? Press **`Ctrl+Space` then `?`** for the in-app cheatsheet.
 
 Set the grid (rows × columns), gap, and auto-tile from **Settings → Windows**.
@@ -126,6 +128,8 @@ tuiui kill       # shut the daemon down (closes all windows)
 
 # Control a running desktop from any shell (also how the AI assistant drives it):
 tuiui launch btop          # open a new window running btop
+tuiui places [--json]      # list places from the places_command hook (see Configuration)
+tuiui launch --place <id> btop   # run it in a place via the remote_launch hook
 tuiui tile                 # tile all windows into the grid
 tuiui theme nord           # switch theme
 tuiui msg '"MaximizeFocused"'   # raw control message (ClientMsg JSON)
@@ -213,6 +217,12 @@ theme = "midnight"        # midnight | nord | gruvbox | dracula
 #                                  # (switch in Settings → Assistant), or any binary
 # assistant_args = ["--model", "anthropic/claude-sonnet-4-6"]  # extra CLI args
 assistant_mode = "panel"  # "panel" (right-docked) | "window" (floating)
+
+# Places (off by default; tuiui does no discovery or auth, an external tool does).
+# places_command lists places as a JSON array; remote_launch is the argv that
+# runs a command in one ({place} is replaced in any element, no shell).
+# places_command = ["taos", "term", "places", "--json"]
+# remote_launch = ["taos", "term", "open", "--place", "{place}", "--"]
 
 # In-app updater (Settings → Updates)
 update_branch = "main"    # "main" = fast prebuilt releases; "dev" = build from source

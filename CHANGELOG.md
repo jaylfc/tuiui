@@ -7,6 +7,10 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Added
+- **Places hook (off by default)**: optional `places_command` and
+  `remote_launch` config keys, plus `tuiui places [--json]` and
+  `tuiui launch --place <id> <command>`, let an external tool list places and
+  run apps in them. tuiui does no discovery, transport or auth itself.
 - **Antigravity CLI (`agy`) in the catalog** (AI category), so the
   launcher lists it when installed. App detection and launching now also
   look in `~/.local/bin` when `$PATH` lacks it, where per-user installers
