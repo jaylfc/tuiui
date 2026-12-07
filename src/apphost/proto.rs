@@ -37,6 +37,22 @@ pub enum HostReq {
     /// skips unparseable lines), so callers MUST check the roster `proto >= 4`
     /// before sending it or they will wait forever.
     ReadText { req_id: u64, app: u64, from: u32, count: u32 },
+    /// (v5+) Inject targeted input into a specific app. The apphost replies
+    /// with `HostEvt::Injected` on this connection only. A pre-v5 apphost
+    /// skips this unknown variant (`recv` skips unparseable lines), so callers
+    /// MUST check the roster `proto >= 5` before sending it or they will wait
+    /// forever. `paste=true` wraps the bytes in ESC[200~ ... ESC[201~ and
+    /// requires the app to have enabled bracketed paste mode (TermMode::BRACKETED_PASTE);
+    /// `submit=true` writes a separate CR 60 ms after the bytes.
+    Inject {
+        req_id: u64,
+        app: u64,
+        bytes: Vec<u8>,
+        #[serde(default)]
+        paste: bool,
+        #[serde(default)]
+        submit: bool,
+    },
 }
 
 /// Most lines one `ReadText` reply carries; larger `count`s are clamped.
@@ -70,7 +86,13 @@ pub struct ImgBlob {
 /// pre-v4 apphost skips the unknown request variant (`recv` skips
 /// unparseable lines) and never answers, so callers must check the roster
 /// `proto >= 4` before sending `ReadText` or they will wait forever.
-pub const PROTO_VERSION: u32 = 4;
+///
+/// v5: adds `HostReq::Inject` / `HostEvt::Injected`: targeted input injection
+/// with optional bracketed-paste wrapping and optional submit (CR). Purely
+/// additive, `MIN_COMPAT` stays put. A pre-v5 apphost skips the unknown
+/// request variant and never answers, so callers must check the roster
+/// `proto >= 5` before sending `Inject`.
+pub const PROTO_VERSION: u32 = 5;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -164,6 +186,10 @@ pub enum HostEvt {
     /// available (scrollback + screen). An out-of-range `from` gives empty
     /// `lines` with the real `total`; an unknown app gives empty / 0.
     Text { req_id: u64, app: u64, lines: Vec<String>, total: u32 },
+    /// (v5+) Reply to `HostReq::Inject`. `error` is `None` on success,
+    /// otherwise a human-readable reason (unknown app, exited app, bracketed
+    /// paste not enabled).
+    Injected { req_id: u64, app: u64, #[serde(default)] error: Option<String> },
 }
 
 /// Write a newline-JSON message. Returns `Err` if the peer is gone.
@@ -279,12 +305,29 @@ mod tests {
             HostReq::Watch { apps: vec![4, 5] },
             HostReq::Watch { apps: vec![] },
             HostReq::ReadText { req_id: 5, app: 3, from: 10, count: 50 },
+            HostReq::Inject { req_id: 11, app: 3, bytes: vec![b'h', b'i'], paste: false, submit: false },
+            HostReq::Inject { req_id: 12, app: 3, bytes: vec![b'h', b'i'], paste: true, submit: true },
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();
             send(&mut buf, &m).unwrap();
             let mut r = std::io::BufReader::new(&buf[..]);
             let back: HostReq = recv(&mut r).unwrap().unwrap();
+            assert_eq!(format!("{m:?}"), format!("{back:?}"));
+        }
+    }
+
+    #[test]
+    fn injected_evt_round_trips() {
+        let msgs = vec![
+            HostEvt::Injected { req_id: 11, app: 3, error: None },
+            HostEvt::Injected { req_id: 12, app: 3, error: Some("no such app".into()) },
+        ];
+        for m in msgs {
+            let mut buf: Vec<u8> = Vec::new();
+            send(&mut buf, &m).unwrap();
+            let mut r = std::io::BufReader::new(&buf[..]);
+            let back: HostEvt = recv(&mut r).unwrap().unwrap();
             assert_eq!(format!("{m:?}"), format!("{back:?}"));
         }
     }

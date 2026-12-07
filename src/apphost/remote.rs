@@ -752,4 +752,380 @@ mod tests {
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
     }
+
+    /// Inject targets one app: inject into app A while app B also runs; A's
+    /// screen shows the text, B's does not.
+    #[test]
+    fn inject_targets_one_app() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-inject-target-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+
+        // Spawn two cat apps (they echo input).
+        send(&mut writer, &HostReq::Spawn { req_id: 1, cmd: "cat".into(), args: vec![], cwd: None, cols: 40, rows: 10 }).unwrap();
+        send(&mut writer, &HostReq::Spawn { req_id: 2, cmd: "cat".into(), args: vec![], cwd: None, cols: 40, rows: 10 }).unwrap();
+
+        let app_a = match rx_recv_spawned(&mut r) { Some(a) => a, None => panic!("no Spawned for app A") };
+        let app_b = match rx_recv_spawned(&mut r) { Some(a) => a, None => panic!("no Spawned for app B") };
+
+        // Inject "hello" into app A only.
+        send(&mut writer, &HostReq::Inject { req_id: 100, app: app_a, bytes: b"hello".to_vec(), paste: false, submit: false }).unwrap();
+        let injected = rx_recv_injected(&mut r);
+        assert_eq!(injected.error, None, "inject into app A must succeed");
+
+        // Wait for frames to arrive.
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Connect a second frontend to inspect both apps' screens.
+        let mut writer2 = UnixStream::connect(&path).unwrap();
+        let mut r2 = BufReader::new(writer2.try_clone().unwrap());
+        let _roster = recv::<HostEvt, _>(&mut r2).unwrap();
+        send(&mut writer2, &HostReq::Watch { apps: vec![app_a, app_b] }).unwrap();
+
+        // Poll for frames from both apps.
+        let mut screen_a = String::new();
+        let mut screen_b = String::new();
+        for _ in 0..100 {
+            match recv::<HostEvt, _>(&mut r2) {
+                Ok(Some(HostEvt::Frame { app, grid, .. })) => {
+                    let text = grid_to_text(&grid);
+                    if app == app_a { screen_a = text; }
+                    if app == app_b { screen_b = text; }
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            if screen_a.contains("hello") { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(screen_a.contains("hello"), "app A must show injected text, got: {screen_a:?}");
+        assert!(!screen_b.contains("hello"), "app B must NOT show injected text, got: {screen_b:?}");
+
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        drop(writer2);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// Inject into unknown app id -> Injected with error "no such app".
+    #[test]
+    fn inject_unknown_app() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-inject-unknown-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+        let _roster = recv::<HostEvt, _>(&mut r).unwrap();
+
+        // Inject into non-existent app 9999.
+        send(&mut writer, &HostReq::Inject { req_id: 1, app: 9999, bytes: b"x".to_vec(), paste: false, submit: false }).unwrap();
+        let injected = rx_recv_injected(&mut r);
+        assert_eq!(injected.error.as_deref(), Some("no such app"));
+
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// Inject into exited app -> "app has exited".
+    #[test]
+    fn inject_exited_app() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-inject-exited-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+        let _roster = recv::<HostEvt, _>(&mut r).unwrap();
+
+        // Spawn `true` which exits immediately.
+        send(&mut writer, &HostReq::Spawn { req_id: 1, cmd: "true".into(), args: vec![], cwd: None, cols: 40, rows: 10 }).unwrap();
+        let app = match rx_recv_spawned(&mut r) { Some(a) => a, None => panic!("no Spawned") };
+
+        // Wait for the app to exit (Gone event).
+        let mut gone = false;
+        for _ in 0..100 {
+            match recv::<HostEvt, _>(&mut r) {
+                Ok(Some(HostEvt::Gone { app: a })) if a == app => { gone = true; break; }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "app should have exited");
+
+        // Now inject into the exited app.
+        send(&mut writer, &HostReq::Inject { req_id: 2, app, bytes: b"x".to_vec(), paste: false, submit: false }).unwrap();
+        let injected = rx_recv_injected(&mut r);
+        assert_eq!(injected.error.as_deref(), Some("app has exited"));
+
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// Paste into `cat` (no bracketed paste) -> refused, nothing written.
+    #[test]
+    fn inject_paste_refused_without_bracketed_paste() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-inject-paste-refused-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+        let _roster = recv::<HostEvt, _>(&mut r).unwrap();
+
+        // Spawn `cat` (does not enable bracketed paste by default).
+        send(&mut writer, &HostReq::Spawn { req_id: 1, cmd: "cat".into(), args: vec![], cwd: None, cols: 40, rows: 10 }).unwrap();
+        let app = match rx_recv_spawned(&mut r) { Some(a) => a, None => panic!("no Spawned") };
+
+        // Wait for first frame.
+        let mut got_frame = false;
+        for _ in 0..50 {
+            match recv::<HostEvt, _>(&mut r) {
+                Ok(Some(HostEvt::Frame { app: a, .. })) if a == app => { got_frame = true; break; }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_frame, "should have received initial frame");
+
+        // Try to inject with paste=true into cat (no bracketed paste).
+        send(&mut writer, &HostReq::Inject { req_id: 2, app, bytes: b"pasted".to_vec(), paste: true, submit: false }).unwrap();
+        let injected = rx_recv_injected(&mut r);
+        assert_eq!(injected.error.as_deref(), Some("app has not enabled bracketed paste"));
+
+        // Connect a second frontend to verify nothing was written.
+        let mut writer2 = UnixStream::connect(&path).unwrap();
+        let mut r2 = BufReader::new(writer2.try_clone().unwrap());
+        let _roster2 = recv::<HostEvt, _>(&mut r2).unwrap();
+        send(&mut writer2, &HostReq::Watch { apps: vec![app] }).unwrap();
+
+        let mut screen = String::new();
+        for _ in 0..50 {
+            match recv::<HostEvt, _>(&mut r2) {
+                Ok(Some(HostEvt::Frame { app: a, grid, .. })) if a == app => {
+                    screen = grid_to_text(&grid);
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!screen.contains("pasted"), "cat must not show pasted text when bracketed paste not enabled, got: {screen:?}");
+
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        drop(writer2);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// Submit: inject `printf` style input into `sh` with submit and see the
+    /// command's output.
+    #[test]
+    fn inject_submit_runs_command() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-inject-submit-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+        let _roster = recv::<HostEvt, _>(&mut r).unwrap();
+
+        // Spawn `sh` (interactive shell).
+        send(&mut writer, &HostReq::Spawn { req_id: 1, cmd: "sh".into(), args: vec![], cwd: None, cols: 40, rows: 10 }).unwrap();
+        let app = match rx_recv_spawned(&mut r) { Some(a) => a, None => panic!("no Spawned") };
+
+        // Wait for shell prompt.
+        let mut saw_prompt = false;
+        for _ in 0..100 {
+            match recv::<HostEvt, _>(&mut r) {
+                Ok(Some(HostEvt::Frame { app: a, grid, .. })) if a == app => {
+                    let text = grid_to_text(&grid);
+                    if text.contains("$") || text.contains("#") || text.contains("%") {
+                        saw_prompt = true;
+                        break;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_prompt, "shell should show a prompt");
+
+        // Inject `echo hello` with submit=true.
+        send(&mut writer, &HostReq::Inject { req_id: 2, app, bytes: b"echo hello".to_vec(), paste: false, submit: true }).unwrap();
+        let injected = rx_recv_injected(&mut r);
+        assert_eq!(injected.error, None, "inject with submit must succeed");
+
+        // Wait for command output.
+        let mut saw_output = false;
+        for _ in 0..100 {
+            match recv::<HostEvt, _>(&mut r) {
+                Ok(Some(HostEvt::Frame { app: a, grid, .. })) if a == app => {
+                    let text = grid_to_text(&grid);
+                    if text.contains("hello") {
+                        saw_output = true;
+                        break;
+                    }
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_output, "shell must show command output 'hello'");
+
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    // Helper to read a Spawned event and return the app id.
+    fn rx_recv_spawned(r: &mut BufReader<UnixStream>) -> Option<u64> {
+        use crate::apphost::proto::HostEvt;
+        for _ in 0..50 {
+            match recv::<HostEvt, _>(r) {
+                Ok(Some(HostEvt::Spawned { app, .. })) => return Some(app),
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    // Helper to read an Injected event.
+    fn rx_recv_injected(r: &mut BufReader<UnixStream>) -> crate::apphost::proto::HostEvt {
+        use crate::apphost::proto::HostEvt;
+        loop {
+            match recv::<HostEvt, _>(r) {
+                Ok(Some(HostEvt::Injected { .. })) => return recv::<HostEvt, _>(r).unwrap().unwrap(),
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => panic!("connection closed waiting for Injected"),
+            }
+        }
+    }
+
+    // Convert a grid to plain text for assertions.
+    fn grid_to_text(grid: &crate::buffer::CellBuffer) -> String {
+        let mut s = String::new();
+        for y in 0..grid.height() {
+            for x in 0..grid.width() {
+                if let Some(cell) = grid.get(x, y) {
+                    s.push(cell.ch);
+                }
+            }
+            s.push('\n');
+        }
+        s
+    }
 }

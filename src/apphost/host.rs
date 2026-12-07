@@ -85,6 +85,40 @@ impl AppHost for LocalAppHost {
         }
     }
 
+    fn inject(
+        &mut self,
+        id: AppId,
+        bytes: &[u8],
+        paste: bool,
+        submit: bool,
+    ) -> Option<String> {
+        let Some(app) = self.apps.get_mut(&id) else {
+            return Some("no such app".into());
+        };
+        if !app.is_alive() {
+            return Some("app has exited".into());
+        }
+        if paste && !app.has_bracketed_paste() {
+            return Some("app has not enabled bracketed paste".into());
+        }
+        let mut payload = Vec::new();
+        if paste {
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(bytes);
+            payload.extend_from_slice(b"\x1b[201~");
+        } else {
+            payload.extend_from_slice(bytes);
+        }
+        app.write_input(&payload);
+        if submit {
+            // Wait 60ms then send CR separately so agent TUIs (e.g. Claude Code)
+            // don't treat the CR as part of the paste burst.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            app.write_input(b"\r");
+        }
+        None
+    }
+
     fn resize(&mut self, id: AppId, cols: i32, rows: i32) {
         if let Some(app) = self.apps.get_mut(&id) {
             app.resize(cols, rows);

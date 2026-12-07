@@ -7,6 +7,15 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Added
+- **Targeted input injection over the apphost socket** (apphost protocol v5):
+  new `HostReq::Inject` / `HostEvt::Injected` let agents (and a bus watcher)
+  type into ONE named app, never into whatever has focus. Supports optional
+  bracketed-paste wrapping (requires the app to have enabled
+  `TermMode::BRACKETED_PASTE`) and optional submit (writes a separate CR 60 ms
+  after the payload). Every Inject is audited to `~/tuiui-debug.log` as
+  `inject: app=<id> len=<n> paste=<b> submit=<b> result=<ok|error text>`
+  without logging content. Callers must check the roster `proto >= 5` first; an
+  older apphost ignores the request. `MIN_COMPAT` unchanged.
 - **Places hook (off by default)**: optional `places_command` and
   `remote_launch` config keys, plus `tuiui places [--json]` and
   `tuiui launch --place <id> <command>`, let an external tool list places and

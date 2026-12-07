@@ -23,6 +23,21 @@ pub trait AppHost: Send {
     /// Forward bytes to the app's PTY (no-op if unknown).
     fn input(&mut self, id: AppId, bytes: &[u8]);
 
+    /// Inject targeted input into a specific app with optional bracketed-paste
+    /// wrapping and optional submit (CR). Returns an error message if the app
+    /// is unknown, has exited, or bracketed paste was requested but not
+    /// enabled. Does not log the content.
+    fn inject(
+        &mut self,
+        id: AppId,
+        bytes: &[u8],
+        paste: bool,
+        submit: bool,
+    ) -> Option<String> {
+        let _ = (id, bytes, paste, submit);
+        Some("inject not implemented".into())
+    }
+
     /// Resize the app's PTY/terminal (no-op if unknown).
     fn resize(&mut self, id: AppId, cols: i32, rows: i32);
 

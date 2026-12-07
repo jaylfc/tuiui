@@ -409,6 +409,13 @@ impl AppInstance {
         }
     }
 
+    /// Whether the app has enabled bracketed paste mode (TermMode::BRACKETED_PASTE).
+    /// Used by the apphost to validate `HostReq::Inject` with `paste=true`.
+    pub fn has_bracketed_paste(&self) -> bool {
+        use alacritty_terminal::term::TermMode;
+        self.term.lock().ok().map(|g| g.mode().contains(TermMode::BRACKETED_PASTE)).unwrap_or(false)
+    }
+
     /// Kill the child process.
     pub fn kill(&mut self) {
         let _ = self.child.kill();

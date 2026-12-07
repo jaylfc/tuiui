@@ -229,6 +229,20 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
             host.input(AppId(app), &bytes);
             None
         }
+        HostReq::Inject { req_id, app, bytes, paste, submit } => {
+            let app_id = AppId(app);
+            let len = bytes.len();
+            let error = host.inject(app_id, &bytes, paste, submit);
+            let result = match &error {
+                None => "ok".to_string(),
+                Some(e) => e.clone(),
+            };
+            crate::dbg_log(&format!(
+                "inject: app={} len={} paste={} submit={} result={}",
+                app, len, paste, submit, result
+            ));
+            Some(HostEvt::Injected { req_id, app, error })
+        }
         HostReq::Resize { app, cols, rows } => {
             host.resize(AppId(app), cols, rows);
             None
