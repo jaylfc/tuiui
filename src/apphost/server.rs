@@ -10,7 +10,7 @@
 //! second connection queued behind the attached daemon forever (so `tuiui ps`
 //! hung while a desktop was attached).
 
-use crate::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry, MAX_READ_LINES};
+use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry, MAX_READ_LINES};
 use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
 use std::collections::{HashMap, HashSet};
@@ -141,7 +141,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     let (tx, rx) = mpsc::channel::<HostReq>();
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader_stream);
-        while let Ok(Some(req)) = recv::<HostReq, _>(&mut r) {
+        while let Ok(Some(req)) = recv_capped::<HostReq, _>(&mut r, crate::protocol::MAX_HOST_LINE) {
             if tx.send(req).is_err() {
                 break;
             }

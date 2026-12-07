@@ -752,4 +752,72 @@ mod tests {
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
     }
+    /// A peer that sends a 17 MiB line with no newline gets ITS connection
+    /// closed (the cap is 16 MiB); another connection keeps being served.
+    #[test]
+    fn oversized_line_closes_only_that_connection() {
+        use crate::apphost::proto::{recv, HostEvt};
+        use std::io::{BufReader, Read, Write};
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-cap-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+        {
+            let path = path.clone();
+            let local = local.clone();
+            // Detached: the guard removes the socket dir; the server thread
+            // dies with the test process.
+            std::thread::spawn(move || crate::apphost::server::serve(listener, &path, &local));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        // The hostile peer: 17 MiB, no newline. Written from a thread so a
+        // full socket buffer can never hang the test.
+        let mut bad = UnixStream::connect(&path).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut bad_w = bad.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let chunk = vec![b'x'; 1 << 20];
+            for _ in 0..17 {
+                if bad_w.write_all(&chunk).is_err() {
+                    return; // the server closed on us: expected
+                }
+            }
+        });
+        // It must see EOF or an error (the roster arrives first, then close).
+        let mut sink = [0u8; 4096];
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let closed = loop {
+            match bad.read(&mut sink) {
+                Ok(0) => break true,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break false,
+                Err(_) => break true,
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+        };
+        assert!(closed, "the oversized connection must be closed");
+
+        // A second connection is still served.
+        let good = UnixStream::connect(&path).unwrap();
+        good.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut gr = BufReader::new(good.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut gr) {
+            Ok(Some(HostEvt::Roster { .. })) => {}
+            other => panic!("second connection should get a Roster, got {other:?}"),
+        }
+    }
+
 }

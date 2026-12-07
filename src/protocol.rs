@@ -242,3 +242,136 @@ pub fn daemon_ctl_path() -> PathBuf {
 pub fn apphost_socket_path() -> PathBuf {
     socket_dir().join("apphost.sock")
 }
+
+/// Longest `ClientMsg` line the daemon accepts from a client: 1 MiB. Client
+/// messages are keystrokes, mouse events, resizes and short commands; the
+/// largest realistic one is a bracketed paste, far below this. Remote clients
+/// reach the daemon through a stdio bridge, so a hostile peer must not be able
+/// to grow the reader's buffer without bound.
+pub const MAX_CLIENT_LINE: usize = 1 << 20;
+
+/// Longest request line the apphost server accepts from a frontend: 16 MiB.
+/// Requests carry `Input` and paste payloads. The apphost socket is reachable
+/// by other local processes, so this direction stays tight.
+pub const MAX_HOST_LINE: usize = 16 << 20;
+
+/// Longest line a frontend or client reads from our OWN daemon or apphost
+/// (`HostEvt` from the apphost, `FrameMsg` from the daemon): 256 MiB. These
+/// lines are written by our own processes, so this only bounds memory against
+/// a corrupt peer; legitimate frames with images (kitty transmissions allow up
+/// to 64 MiB raw, larger as base64 JSON) stay far below it.
+pub const MAX_EVENT_LINE: usize = 256 << 20;
+
+/// Append one line (including its `\n`) from `r` to `buf`, reading at most
+/// `max` bytes of line content. Returns the number of bytes appended, or 0 at
+/// EOF with nothing read. A line of exactly `max` bytes plus its newline is
+/// accepted. If more than `max` bytes arrive without a newline it returns
+/// `ErrorKind::InvalidData` and stops reading at once, so memory stays bounded
+/// by `max` plus one reader buffer. On error `buf` holds the partial line and
+/// the stream should be closed, since the rest of the line is still unread.
+pub fn read_line_capped<R: std::io::BufRead>(r: &mut R, buf: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let chunk = match r.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(total); // EOF (a final line without a newline is returned as is)
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                // Content is `total + i` bytes; the newline is not counted.
+                if total + i > max {
+                    return Err(too_long(max));
+                }
+                buf.extend_from_slice(&chunk[..=i]);
+                r.consume(i + 1);
+                return Ok(total + i + 1);
+            }
+            None => {
+                let n = chunk.len();
+                if total + n > max {
+                    return Err(too_long(max));
+                }
+                buf.extend_from_slice(chunk);
+                r.consume(n);
+                total += n;
+            }
+        }
+    }
+}
+
+fn too_long(max: usize) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("line exceeds {max} bytes"))
+}
+
+#[cfg(test)]
+mod line_cap_tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
+
+    fn rd(data: Vec<u8>) -> BufReader<Cursor<Vec<u8>>> {
+        BufReader::with_capacity(8, Cursor::new(data))
+    }
+
+    #[test]
+    fn normal_line() {
+        let mut r = rd(b"hello world\n".to_vec());
+        let mut b = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut b, 100).unwrap(), 12);
+        assert_eq!(b, b"hello world\n");
+    }
+
+    #[test]
+    fn two_lines_in_a_row() {
+        let mut r = rd(b"one\ntwo three four\n".to_vec());
+        let mut b = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut b, 100).unwrap(), 4);
+        assert_eq!(b, b"one\n");
+        b.clear();
+        assert_eq!(read_line_capped(&mut r, &mut b, 100).unwrap(), 15);
+        assert_eq!(b, b"two three four\n");
+    }
+
+    #[test]
+    fn eof_returns_zero() {
+        let mut r = rd(Vec::new());
+        let mut b = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut b, 100).unwrap(), 0);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn exactly_max_plus_newline_is_accepted() {
+        let mut data = vec![b'x'; 50];
+        data.push(b'\n');
+        let mut r = rd(data);
+        let mut b = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut b, 50).unwrap(), 51);
+        assert_eq!(b.len(), 51);
+    }
+
+    #[test]
+    fn one_over_max_without_newline_is_rejected_and_stops_reading() {
+        let data = vec![b'x'; 10_000];
+        let mut r = rd(data);
+        let mut b = Vec::new();
+        let err = read_line_capped(&mut r, &mut b, 50).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let pos = r.get_ref().position() as usize;
+        assert!(pos <= 50 + 8, "stopped reading near the cap, position {pos}");
+        assert!(b.len() <= 50);
+    }
+
+    #[test]
+    fn over_max_with_newline_is_rejected() {
+        let mut data = vec![b'x'; 51];
+        data.push(b'\n');
+        let mut r = rd(data);
+        let mut b = Vec::new();
+        let err = read_line_capped(&mut r, &mut b, 50).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+}

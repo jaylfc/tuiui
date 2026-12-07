@@ -173,7 +173,8 @@ pub fn send<T: Serialize, W: Write>(w: &mut W, msg: &T) -> std::io::Result<()> {
     w.write_all(&buf)
 }
 
-/// Read one newline-JSON message into `T`. `Ok(None)` on EOF.
+/// Read one newline-JSON message into `T` (a frontend reading apphost events,
+/// capped at `MAX_EVENT_LINE`). `Ok(None)` on EOF.
 ///
 /// A single unparseable (or blank) line is logged and SKIPPED rather than
 /// returned as an error: the reader loops break on `Err`, so without this a
@@ -182,16 +183,33 @@ pub fn send<T: Serialize, W: Write>(w: &mut W, msg: &T) -> std::io::Result<()> {
 /// from the socket still propagate (via `?`), so a dead peer breaks the loop
 /// instead of busy-spinning.
 pub fn recv<T: for<'de> Deserialize<'de>, R: BufRead>(r: &mut R) -> std::io::Result<Option<T>> {
+    recv_capped(r, crate::protocol::MAX_EVENT_LINE)
+}
+
+/// [`recv`] with an explicit per-line cap. The apphost server reads untrusted
+/// requests with `MAX_HOST_LINE`; frontends read our own events via [`recv`].
+pub fn recv_capped<T: for<'de> Deserialize<'de>, R: BufRead>(r: &mut R, max: usize) -> std::io::Result<Option<T>> {
+    let mut line = Vec::new();
     loop {
-        let mut line = String::new();
-        if r.read_line(&mut line)? == 0 {
-            return Ok(None); // EOF
+        line.clear();
+        match crate::protocol::read_line_capped(r, &mut line, max) {
+            Ok(0) => return Ok(None), // EOF
+            Ok(_) => {}
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    crate::dbg_log(&format!(
+                        "proto: apphost peer sent a line over the {} byte limit; closing that connection",
+                        max
+                    ));
+                }
+                return Err(e);
+            }
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue; // tolerate blank/keepalive lines
         }
-        match serde_json::from_str(trimmed) {
+        match serde_json::from_slice(trimmed) {
             Ok(msg) => return Ok(Some(msg)),
             Err(e) => crate::dbg_log(&format!("proto: skipping unparseable line ({e})")),
         }
@@ -378,4 +396,34 @@ mod tests {
             other => panic!("wrong variant {other:?}"),
         }
     }
+    /// A legitimate frame carrying a large image (about 20 MiB of base64) is
+    /// over the apphost REQUEST cap but must be accepted by the frontend-side
+    /// event reader; the server-side request reader still rejects it.
+    #[test]
+    fn large_event_frame_is_accepted_by_the_event_reader() {
+        let evt = HostEvt::Frame {
+            app: 1,
+            grid: CellBuffer::new(2, 1),
+            placements: vec![],
+            images: vec![ImgBlob { image_id: 1, png_b64: "A".repeat(20 << 20) }],
+            alive: true,
+            mouse: Default::default(),
+            bells: 0,
+            clip: None,
+            title: None,
+            cursor: None,
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &evt).unwrap();
+        assert!(buf.len() > crate::protocol::MAX_HOST_LINE);
+        let mut r = std::io::BufReader::new(&buf[..]);
+        match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
+            HostEvt::Frame { images, .. } => assert_eq!(images[0].png_b64.len(), 20 << 20),
+            other => panic!("wrong variant {other:?}"),
+        }
+        let mut r = std::io::BufReader::new(&buf[..]);
+        let err = recv_capped::<HostEvt, _>(&mut r, crate::protocol::MAX_HOST_LINE).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
 }
