@@ -6,6 +6,14 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.2.16] - 2026-12-07
+
+### Fixed
+- **macOS release binaries are back.** GitHub retired the pinned `macos-14`
+  runner image, so the 0.2.15 release shipped Linux binaries only and the
+  macOS updater fell back to a source build. Release builds now use
+  `macos-latest`. No code changes from 0.2.15.
+
 ## [0.2.15] - 2026-12-07
 
 ### Added
