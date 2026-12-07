@@ -6,11 +6,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
-### Security
-- **Sockets refuse connections from any other uid**: the apphost, daemon and
-  control sockets now check the peer's uid with the kernel (`SO_PEERCRED` /
-  `getpeereid`) before reading or writing anything, on top of the 0600 socket
-  and 0700 directory modes. A refused connection is dropped and logged.
+## [0.2.15] - 2026-12-07
 
 ### Added
 - **Places hook (off by default)**: optional `places_command` and
@@ -61,6 +57,10 @@ carry user-visible feature work and the occasional breaking config change.
   default).
 
 ### Security
+- **Sockets refuse connections from any other uid**: the apphost, daemon and
+  control sockets now check the peer's uid with the kernel (`SO_PEERCRED` /
+  `getpeereid`) before reading or writing anything, on top of the 0600 socket
+  and 0700 directory modes. A refused connection is dropped and logged.
 - **One JSON line can no longer exhaust memory.** Every socket reader (the
   daemon's client and control sockets, the client's frame stream, the apphost
   protocol in both directions, `tuiui` attach-status) now reads with a length
