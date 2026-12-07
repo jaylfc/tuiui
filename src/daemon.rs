@@ -123,7 +123,7 @@ pub fn run() -> std::io::Result<()> {
         if apply_ctl(&ctl, &ctl_queue, &mut core) {
             // A control message arrived while unattached; this stream is the wake
             // poke. Don't serve it as a client.
-        } else if let Ok(stream) = stream {
+        } else if let Some(stream) = stream.ok().filter(|s| crate::peercred::check_or_log(s, "daemon")) {
             // A detach queued while nobody was attached (a late takeover) must
             // not bounce the client that is attaching now.
             core.clear_quit();
@@ -388,6 +388,9 @@ fn apply_ctl(ctl: &Arc<AtomicU8>, queue: &CtlQueue, core: &mut SessionCore) -> b
 fn serve_control(listener: UnixListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if !crate::peercred::check_or_log(&stream, "daemon control") {
+            continue;
+        }
         let mut r = BufReader::new(stream);
         let mut line: Vec<u8> = Vec::new();
         let read = crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE);

@@ -6,6 +6,12 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Security
+- **Sockets refuse connections from any other uid**: the apphost, daemon and
+  control sockets now check the peer's uid with the kernel (`SO_PEERCRED` /
+  `getpeereid`) before reading or writing anything, on top of the 0600 socket
+  and 0700 directory modes. A refused connection is dropped and logged.
+
 ### Added
 - **Places hook (off by default)**: optional `places_command` and
   `remote_launch` config keys, plus `tuiui places [--json]` and

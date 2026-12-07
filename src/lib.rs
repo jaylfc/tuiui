@@ -38,6 +38,7 @@ pub mod desktop;
 pub mod mouse;
 pub mod gpm;
 pub mod badge;
+pub mod peercred;
 pub mod service;
 pub mod toolchain;
 pub mod systems;
