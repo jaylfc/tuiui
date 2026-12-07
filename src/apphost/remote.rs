@@ -1108,7 +1108,7 @@ mod tests {
         use crate::apphost::proto::HostEvt;
         loop {
             match recv::<HostEvt, _>(r) {
-                Ok(Some(HostEvt::Injected { .. })) => return recv::<HostEvt, _>(r).unwrap().unwrap(),
+                Ok(Some(evt @ HostEvt::Injected { .. })) => return evt,
                 Ok(Some(_)) => continue,
                 Ok(None) | Err(_) => panic!("connection closed waiting for Injected"),
             }
