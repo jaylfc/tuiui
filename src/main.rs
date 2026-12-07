@@ -25,13 +25,23 @@ use std::os::unix::process::CommandExt;
 use std::time::Duration;
 use tuiui::protocol::socket_path;
 
+/// A server that fails to start (e.g. a socket dir we must not use) prints one
+/// clear line instead of the default `Error: Os { .. }` debug dump.
+fn server_exit(r: std::io::Result<()>) -> std::io::Result<()> {
+    if let Err(e) = r {
+        eprintln!("tuiui: {e}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
     match cmd.as_deref() {
-        Some("--daemon") => tuiui::daemon::run(),
-        Some("--apphost") => tuiui::apphost::server::run(),
+        Some("--daemon") => server_exit(tuiui::daemon::run()),
+        Some("--apphost") => server_exit(tuiui::apphost::server::run()),
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
         Some("ps") => ps(&rest),

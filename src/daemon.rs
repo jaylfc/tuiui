@@ -39,8 +39,10 @@ pub fn run() -> std::io::Result<()> {
     // cannot connect to (and thus drive/observe) the session. Creating the
     // restrictive directory first avoids any window where the socket is exposed.
     let dir = socket_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+    if let Err(e) = crate::protocol::ensure_private_dir(&dir) {
+        crate::dbg_log(&format!("daemon: refusing socket dir: {e}"));
+        return Err(e);
+    }
 
     let path = socket_path();
     let _ = std::fs::remove_file(&path);

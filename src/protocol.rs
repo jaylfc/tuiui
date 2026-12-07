@@ -8,7 +8,7 @@
 use crate::compositor::CellChange;
 use crate::geometry::{Point, Rect};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Daemon → client frame: changed cells, cursor position, routing flags, and the
 /// image layer (placements + any first-time image data).
@@ -127,14 +127,80 @@ pub struct Flags {
 /// Per-user directory that holds the daemon socket. Created mode `0700` by the
 /// daemon so other local users cannot reach the socket inside it.
 pub fn socket_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let me = unsafe { libc::getuid() };
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let base = runtime_base(xdg.as_deref(), me, &std::env::temp_dir());
     let user = std::env::var("USER").ok();
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     let legacy_owned = legacy_dir_owned(&base.join("tuiui-user"), uid);
     base.join(socket_dir_name(user.as_deref(), uid, legacy_owned))
+}
+
+/// Base directory for the socket dir. `xdg` is used only when it is a real
+/// directory (not a symlink) owned by `uid`; `incus exec` and similar bypass
+/// PAM, so `XDG_RUNTIME_DIR` may name a path that is missing or not ours.
+pub fn runtime_base(xdg: Option<&Path>, uid: u32, tmp: &Path) -> PathBuf {
+    match xdg {
+        Some(p) if legacy_dir_owned(p, uid) => p.to_path_buf(),
+        _ => tmp.to_path_buf(),
+    }
+}
+
+/// Pure decision for `ensure_private_dir`: `Ok(true)` when the directory is
+/// ours but needs a chmod to 0700, `Ok(false)` when it is already fine.
+pub fn private_dir_verdict(
+    is_symlink: bool,
+    is_dir: bool,
+    owner: u32,
+    me: u32,
+    mode: u32,
+) -> Result<bool, String> {
+    if is_symlink || !is_dir {
+        return Err("is a symlink or not a directory".to_string());
+    }
+    if owner != me {
+        return Err("is owned by another user".to_string());
+    }
+    Ok(mode & 0o777 != 0o700)
+}
+
+/// Create (if needed) and verify the private socket directory. Ownership and
+/// symlink checks run before any chmod, because chmod follows symlinks.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if std::fs::symlink_metadata(dir).is_err() {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let needs_chmod = private_dir_verdict(
+        meta.file_type().is_symlink(),
+        meta.file_type().is_dir(),
+        meta.uid(),
+        me,
+        meta.mode(),
+    )
+    .map_err(|why| {
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!("socket directory {} {why}", dir.display()),
+        )
+    })?;
+    if needs_chmod {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Whether `path` is a real directory (not a symlink) owned by `uid`. Uses

@@ -55,6 +55,12 @@ carry user-visible feature work and the occasional breaking config change.
   default).
 
 ### Fixed
+- **Socket directory is private and ours (security)**: `XDG_RUNTIME_DIR` is
+  used only when it is a real directory we own, else tuiui falls back to the
+  temp dir (a fresh `incus exec` container often names `/run/user/<uid>` that
+  does not exist). The daemon and apphost now refuse to start when the socket
+  directory is a symlink or belongs to another user, and only chmod it to 0700
+  after those checks.
 - **Socket directory when `$USER` is unset** (shells from `incus exec`,
   services): named `tuiui-<uid>` instead of the shared `tuiui-user`, so two
   accounts no longer collide. An existing `tuiui-user` owned by this uid is

@@ -38,3 +38,91 @@ fn a_symlink_never_counts_as_the_legacy_dir() {
     assert!(!tuiui::protocol::legacy_dir_owned(&root.join("link"), uid));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+mod private_dir {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use tuiui::protocol::{ensure_private_dir, private_dir_verdict, runtime_base};
+
+    fn fresh(name: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+    fn uid_of(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().uid()
+    }
+
+    #[test]
+    fn runtime_base_uses_a_dir_we_own() {
+        let root = fresh("rb-own");
+        let uid = uid_of(&root);
+        let tmp = root.join("tmp");
+        assert_eq!(runtime_base(Some(&root), uid, &tmp), root);
+    }
+
+    #[test]
+    fn runtime_base_falls_back_when_missing_none_or_foreign() {
+        let root = fresh("rb-fallback");
+        let uid = uid_of(&root);
+        let tmp = root.join("tmp");
+        assert_eq!(runtime_base(Some(&root.join("nope")), uid, &tmp), tmp);
+        assert_eq!(runtime_base(None, uid, &tmp), tmp);
+        assert_eq!(runtime_base(Some(&root), uid + 1, &tmp), tmp);
+    }
+
+    #[test]
+    fn runtime_base_rejects_a_symlink() {
+        let root = fresh("rb-symlink");
+        let uid = uid_of(&root);
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let tmp = root.join("tmp");
+        assert_eq!(runtime_base(Some(&root.join("link")), uid, &tmp), tmp);
+    }
+
+    #[test]
+    fn ensure_creates_a_missing_dir_as_0700() {
+        let root = fresh("ens-create");
+        let d = root.join("a").join("tuiui-x");
+        ensure_private_dir(&d).unwrap();
+        assert!(d.is_dir());
+        assert_eq!(mode(&d), 0o700);
+    }
+
+    #[test]
+    fn ensure_tightens_a_loose_dir_we_own() {
+        let root = fresh("ens-tighten");
+        let d = root.join("tuiui-x");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&d).unwrap();
+        assert_eq!(mode(&d), 0o700);
+    }
+
+    #[test]
+    fn ensure_refuses_a_symlink_and_leaves_the_target_alone() {
+        let root = fresh("ens-symlink");
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("tuiui-x");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(mode(&target), 0o755, "target must not be chmodded");
+    }
+
+    #[test]
+    fn verdict_cases() {
+        assert!(private_dir_verdict(false, true, 2, 1, 0o700).is_err());
+        assert!(private_dir_verdict(true, false, 1, 1, 0o700).is_err());
+        assert!(private_dir_verdict(false, false, 1, 1, 0o700).is_err());
+        assert_eq!(private_dir_verdict(false, true, 1, 1, 0o700), Ok(false));
+        assert_eq!(private_dir_verdict(false, true, 1, 1, 0o755), Ok(true));
+    }
+}
