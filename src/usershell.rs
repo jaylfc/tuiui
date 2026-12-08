@@ -44,6 +44,7 @@ fn get_pw_shell() -> Option<String> {
     use libc::{c_char, c_int, getpwuid_r, getuid, passwd, ERANGE};
     use std::ptr;
 
+    // SAFETY: getuid() is always safe; it reads the current process UID.
     let uid = unsafe { getuid() };
     let mut buf_size: usize = 1024;
     const MAX_BUF: usize = 1024 * 1024; // 1 MiB cap
@@ -51,6 +52,7 @@ fn get_pw_shell() -> Option<String> {
     loop {
         let mut buf: Vec<c_char> = vec![0; buf_size];
         let mut pwd: passwd = unsafe { std::mem::zeroed() };
+        // SAFETY: passwd is a plain-old-data struct; zero-initialization is valid.
         let mut result: *mut passwd = ptr::null_mut();
 
         // SAFETY: getpwuid_r is called with a valid buffer, pwd struct, and result pointer.
