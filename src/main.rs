@@ -1,6 +1,8 @@
 //! tuiui entry point — a thin dispatcher over the daemon/client split.
 //!
 //! - `tuiui`            ensure the daemon is running, then attach a client.
+//! - `tuiui open`       start the daemon if needed, then attach, taking over
+//!   from any client attached elsewhere (desk-to-phone hand-off).
 //! - `tuiui attach`     attach to an already-running daemon (refuses while
 //!   another client is attached; `--takeover` / `-d` detaches that client
 //!   first, like `tmux attach -d`).
@@ -35,6 +37,12 @@ fn server_exit(r: std::io::Result<()>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `parse_mode` takes the whole argv after the program name (subcommand
+/// included); `rest` has the subcommand stripped, so put it back.
+fn with_cmd(cmd: &str, rest: &[String]) -> Vec<String> {
+    std::iter::once(cmd.to_string()).chain(rest.iter().cloned()).collect()
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next();
@@ -53,7 +61,20 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         },
-        Some("attach") => attach(false, rest.iter().any(|a| a == "--takeover" || a == "-d")),
+        Some("open") => match tuiui::open_mode::parse_mode(&with_cmd("open", &rest)) {
+            Some((spawn, takeover)) => attach(spawn, takeover),
+            None => {
+                eprintln!("usage: tuiui open");
+                std::process::exit(2);
+            }
+        },
+        Some("attach") => match tuiui::open_mode::parse_mode(&with_cmd("attach", &rest)) {
+            Some((spawn, takeover)) => attach(spawn, takeover),
+            None => {
+                eprintln!("usage: tuiui attach [--takeover|-d]");
+                std::process::exit(2);
+            }
+        },
         Some("reload") => reload(),
         Some("service") => match rest.first().map(String::as_str) {
             Some("install") => tuiui::service::install(),
@@ -128,7 +149,7 @@ fn main() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
             );
             Ok(())
         }
@@ -740,4 +761,23 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         println!("tuiui kill-app: sent kill to {} app(s)", to_kill.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::with_cmd;
+    use tuiui::open_mode::parse_mode;
+
+    // main strips the subcommand into `rest`; these pin that dispatch puts it back.
+    #[test]
+    fn open_dispatch_takes_over() {
+        assert_eq!(parse_mode(&with_cmd("open", &[])), Some((true, true)));
+    }
+
+    #[test]
+    fn attach_takeover_dispatch_still_works() {
+        assert_eq!(parse_mode(&with_cmd("attach", &["--takeover".into()])), Some((false, true)));
+        assert_eq!(parse_mode(&with_cmd("attach", &["-d".into()])), Some((false, true)));
+        assert_eq!(parse_mode(&with_cmd("attach", &[])), Some((false, false)));
+    }
 }

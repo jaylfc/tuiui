@@ -118,6 +118,7 @@ and it's all still there.
 tuiui            # ensure the daemon is running, then attach
 tuiui attach     # attach to an already-running daemon (refuses if one is attached)
 tuiui attach --takeover  # detach the attached client and attach here (like tmux -d)
+tuiui open       # start the daemon if needed, then attach, taking over any attached client
 tuiui reload     # restart the UI only; apps keep running
 tuiui ps         # list every hosted app (id, pid, cmd, age, alive)
 tuiui ps --json  # same, machine-readable, with dock group + window label

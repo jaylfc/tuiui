@@ -6,6 +6,10 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+- **`tuiui open`**: start the daemon if needed, then attach, taking over from
+  any client attached elsewhere (desk-to-phone hand-off).
+
 ### Fixed
 - **login shell lookup groundwork**: new `usershell` module with `login_shell()` (reads passwd via `getpwuid_r`) and `pick_shell()` (validates shell path); wiring in the Shell app follows in part 2/2.
 
