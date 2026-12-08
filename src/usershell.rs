@@ -31,6 +31,15 @@ pub fn pick_shell(pw_shell: Option<&str>, is_executable: impl Fn(&Path) -> bool)
     "/bin/sh".to_string()
 }
 
+/// Return `env_shell` when it is `Some` and non-empty (after trim), otherwise
+/// call `login` and return its result.
+pub fn shell_command(env_shell: Option<String>, login: impl FnOnce() -> String) -> String {
+    match env_shell {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => login(),
+    }
+}
+
 /// Check that `path` is a regular file and has any execute bit set.
 fn real_is_executable(path: &Path) -> bool {
     fs::metadata(path)
@@ -128,5 +137,23 @@ mod tests {
             shell.starts_with('/'),
             "login_shell() should return an absolute path, got: {shell}"
         );
+    }
+
+    #[test]
+    fn shell_command_returns_env_shell_when_set() {
+        let result = shell_command(Some("/bin/zsh".into()), || panic!("login shell should not be called"));
+        assert_eq!(result, "/bin/zsh");
+    }
+
+    #[test]
+    fn shell_command_falls_back_to_login_when_env_shell_empty() {
+        let result = shell_command(Some("  ".into()), || "/bin/bash".into());
+        assert_eq!(result, "/bin/bash");
+    }
+
+    #[test]
+    fn shell_command_falls_back_to_login_when_env_shell_none() {
+        let result = shell_command(None, || "/bin/bash".into());
+        assert_eq!(result, "/bin/bash");
     }
 }

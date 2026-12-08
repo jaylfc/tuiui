@@ -129,7 +129,10 @@ pub fn default_handlers() -> BTreeMap<String, String> {
     // audio/video/archive/pdf/other left unset → Open-with menu until the user picks.
     // OS roles used by shortcuts:
     m.insert("editor".into(), editor);
-    m.insert("terminal".into(), std::env::var("SHELL").unwrap_or_else(|_| "bash".into()));
+    m.insert("terminal".into(), crate::usershell::shell_command(
+        std::env::var("SHELL").ok(),
+        crate::usershell::login_shell,
+    ));
     m
 }
 
