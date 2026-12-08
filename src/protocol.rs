@@ -10,6 +10,13 @@ use crate::geometry::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Current client<->daemon protocol version. Bump this when the meaning of the
+/// `ClientMsg` / `FrameMsg` messages changes, not merely when an optional
+/// `#[serde(default)]` field is added. Numbering starts at 1; 0 (the serde
+/// default when the field is missing) always means an older peer that predates
+/// the handshake.
+pub const CLIENT_PROTO: u32 = 1;
+
 /// Daemon → client frame: changed cells, cursor position, routing flags, and the
 /// image layer (placements + any first-time image data).
 #[derive(Serialize, Deserialize)]
@@ -69,6 +76,10 @@ pub struct ImageBlob {
 #[derive(Serialize, Deserialize, Clone, Copy, Default)]
 #[serde(default)]
 pub struct Flags {
+    /// The daemon's client protocol version ([`CLIENT_PROTO`]). 0 (the serde
+    /// default when the field is missing) means a daemon older than the
+    /// handshake.
+    pub proto: u32,
     pub launcher_open: bool,
     pub spotlight_open: bool,
     pub store_focused: bool,

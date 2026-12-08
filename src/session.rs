@@ -338,10 +338,23 @@ pub enum ClientMsg {
     /// Detach the currently attached client (apps keep running). Sent on the
     /// control socket by `tuiui attach --takeover`, like `tmux attach -d`.
     DetachClient,
-    /// The attached client's terminal capabilities, sent right after it
-    /// attaches. Without Kitty graphics, desktop / file-manager icons are
-    /// drawn as cell tiles instead of image placements.
-    ClientCaps { kitty_graphics: bool },
+    /// The attached client's terminal capabilities and protocol handshake, sent
+    /// right after it attaches. Without Kitty graphics, desktop / file-manager
+    /// icons are drawn as cell tiles instead of image placements. `proto` is the
+    /// client's protocol version (0 = older than the handshake), `client` a name
+    /// such as "pocketcommander", and `touch` whether it has a touch screen.
+    ClientCaps {
+        kitty_graphics: bool,
+        /// The client's protocol version; 0 when the field is absent.
+        #[serde(default)]
+        proto: u32,
+        /// A name for the client, e.g. "pocketcommander"; empty when absent.
+        #[serde(default)]
+        client: String,
+        /// Whether the client has a touch screen; false when absent.
+        #[serde(default)]
+        touch: bool,
+    },
     /// Control-socket query: the daemon replies with one JSON line
     /// `{"attached":bool}` (whether a desktop client is attached). Never
     /// reaches the session.
@@ -2143,7 +2156,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::Reload => self.reload = true,
             ClientMsg::DetachClient => self.quit = true,
             ClientMsg::AttachStatus => {}
-            ClientMsg::ClientCaps { kitty_graphics } => {
+            ClientMsg::ClientCaps { kitty_graphics, .. } => {
                 crate::dbg_log(&format!("client caps: kitty_graphics={kitty_graphics}"));
                 crate::icons::set_cell_tiles(!kitty_graphics);
             }
@@ -3693,6 +3706,37 @@ or a remote-side error — its authorized_keys was left untouched)",
         let cursor_x = display.chars().count().min((title_w - 1) as usize) as i32;
         row.set(cursor_x, 0, crate::cell::Cell { ch: ' ', fg: t.title_focus, bg: t.title_fg, attrs: Default::default() });
         vec![Layer { z: 2000, origin: Point::new(title_start, r.y), buf: row, opacity: 1.0, scissor: None }]
+    }
+
+    /// Build the [`Flags`](crate::protocol::Flags) the daemon sends with every
+    /// frame: which overlay owns input, plus the daemon's client protocol
+    /// version in `proto`.
+    pub fn frame_flags(&self) -> crate::protocol::Flags {
+        crate::protocol::Flags {
+            proto: crate::protocol::CLIENT_PROTO,
+            launcher_open: self.launcher_open(),
+            spotlight_open: self.spotlight_open(),
+            store_focused: self.focused_is_store(),
+            settings_focused: self.focused_is_settings(),
+            settings_editing: self.settings_editing(),
+            dirpicker_open: self.dirpicker_open(),
+            dirpicker_creating: self.dirpicker_creating(),
+            help_open: self.help_open(),
+            filemanager_focused: self.focused_is_filemanager(),
+            filemanager_editing: self.filemanager_editing(),
+            filemanager_context: self.filemanager_context(),
+            desktop_editing: self.desktop_editing(),
+            renaming: self.renaming(),
+            confirm_close: self.confirm_close_open(),
+            launch_warn: self.launch_warn_open(),
+            power_editing: self.power_form_editing(),
+            logs_focused: self.focused_is_logs(),
+            activity_focused: self.focused_is_activity(),
+            activity_confirming: self.activity_confirming(),
+            detach: self.quit_requested(),
+            reload: self.reload_requested(),
+            app_area: self.app_mouse_area(),
+        }
     }
 
     /// Build a complete [`Frame`] from the current session state.
