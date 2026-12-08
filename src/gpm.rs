@@ -160,7 +160,7 @@ pub fn start(
             }
             let Some(ev) = parse_event(&buf) else { continue };
             if let Some(input) = to_mouse_input(prev_buttons, &ev) {
-                let f = *flags.lock().unwrap();
+                let f = flags.lock().unwrap().clone();
                 if crate::client::route_mouse(&mut out, &f, input, &mut last_click).is_err() {
                     break; // daemon socket gone
                 }
