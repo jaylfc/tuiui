@@ -41,7 +41,7 @@ fn real_is_executable(path: &Path) -> bool {
 /// Look up the current UID's `pw_shell` field via `getpwuid_r`.
 /// Returns `None` on any error, null result, or buffer cap exceeded.
 fn get_pw_shell() -> Option<String> {
-    use libc::{c_char, c_int, getpwuid_r, getuid, passwd, ERANGE};
+    use libc::{c_char, getpwuid_r, getuid, passwd, ERANGE};
     use std::ptr;
 
     // SAFETY: getuid() is always safe; it reads the current process UID.
@@ -51,8 +51,8 @@ fn get_pw_shell() -> Option<String> {
 
     loop {
         let mut buf: Vec<c_char> = vec![0; buf_size];
-        let mut pwd: passwd = unsafe { std::mem::zeroed() };
         // SAFETY: passwd is a plain-old-data struct; zero-initialization is valid.
+        let mut pwd: passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut passwd = ptr::null_mut();
 
         // SAFETY: getpwuid_r is called with a valid buffer, pwd struct, and result pointer.
@@ -90,7 +90,6 @@ fn get_pw_shell() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn pick_shell_returns_input_when_valid() {
