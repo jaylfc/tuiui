@@ -1,6 +1,8 @@
 //! tuiui entry point — a thin dispatcher over the daemon/client split.
 //!
 //! - `tuiui`            ensure the daemon is running, then attach a client.
+//! - `tuiui open`       start the daemon if needed, then attach, taking over
+//!   from any client attached elsewhere (desk-to-phone hand-off).
 //! - `tuiui attach`     attach to an already-running daemon (refuses while
 //!   another client is attached; `--takeover` / `-d` detaches that client
 //!   first, like `tmux attach -d`).
@@ -53,7 +55,20 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         },
-        Some("attach") => attach(false, rest.iter().any(|a| a == "--takeover" || a == "-d")),
+        Some("open") => match tuiui::open_mode::parse_mode(&rest) {
+            Some((spawn, takeover)) => attach(spawn, takeover),
+            None => {
+                eprintln!("usage: tuiui open");
+                std::process::exit(2);
+            }
+        },
+        Some("attach") => match tuiui::open_mode::parse_mode(&rest) {
+            Some((spawn, takeover)) => attach(spawn, takeover),
+            None => {
+                eprintln!("usage: tuiui attach [--takeover|-d]");
+                std::process::exit(2);
+            }
+        },
         Some("reload") => reload(),
         Some("service") => match rest.first().map(String::as_str) {
             Some("install") => tuiui::service::install(),
@@ -128,7 +143,7 @@ fn main() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
             );
             Ok(())
         }

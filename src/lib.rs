@@ -39,6 +39,7 @@ pub mod mouse;
 pub mod gpm;
 pub mod badge;
 pub mod peercred;
+pub mod open_mode;
 pub mod service;
 pub mod toolchain;
 pub mod systems;
