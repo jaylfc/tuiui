@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Fixed
+- **login shell lookup groundwork**: new `usershell` module with `login_shell()` (reads passwd via `getpwuid_r`) and `pick_shell()` (validates shell path); wiring in the Shell app follows in part 2/2.
+
 ## [0.2.16] - 2026-12-07
 
 ### Fixed
