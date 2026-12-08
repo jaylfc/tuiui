@@ -49,6 +49,7 @@ pub mod claude;
 pub mod viewer;
 pub mod pslist;
 pub mod places;
+pub mod usershell;
 
 /// The crate version (from Cargo.toml).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
