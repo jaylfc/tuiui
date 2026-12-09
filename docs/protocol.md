@@ -204,7 +204,7 @@ running the whole time.
 ## 7. Version skew rules
 
 Every new field on `FrameMsg` or `Flags` is `#[serde(default)]` so version skew
-(old daemon to new client, old apphost to new frontend) degrades gracefully , 
+(old daemon to new client, old apphost to new frontend) degrades gracefully:
 missing fields default instead of failing the parse
 (`src/protocol.rs`). Prefer new fields on existing messages over new enum
 variants: unknown enum variants fail the whole parse
@@ -230,3 +230,141 @@ socket gets the same check (`src/apphost/server.rs`).
 So the protocol is local-only by design. A remote client must bring its own
 transport that ends in a process running as the same user on the host: for
 example ssh running `tuiui` there, or ssh forwarding the Unix socket.
+
+## 9. Resize
+
+`ClientMsg::Resize { w, h }` ("Terminal was resized to w × h cells") is defined
+in `src/session.rs:ClientMsg` (the `ClientMsg::Resize` branch of
+`src/session.rs:apply` sets `self.w` and `self.h`, refits the work area via
+`self.wm.set_work_area(Rect::new(0, 1, w, h - 2))`, re-lays out the desktop grid,
+and re-syncs any maximized window and its app). The terminal client sends it
+immediately after attaching, before `ClientCaps` (it reads `Terminal::size()`
+and sends `Resize` in `src/client.rs:run`), and again on every terminal
+`Event::Resize` (`src/client.rs:run`, the `Event::Resize` branch).
+
+The daemon handles it in `src/daemon.rs:serve_client`: it resizes the
+compositor (`comp.resize(w, h)`, which discards both buffers so the next paint
+is a full repaint, `src/compositor.rs:resize`), applies it to the session
+(`core.apply(ClientMsg::Resize { w, h })` → `src/session.rs:apply`), sets
+`clear_pending = true`, and clears the set of image ids already sent to this
+client so the blobs are re-transmitted (`src/daemon.rs:serve_client`).
+
+`clear_pending = true` makes the next frame carry `clear: true`
+(`src/daemon.rs:serve_client`), and on the client `clear` triggers a full erase
+(`\x1b[0m\x1b[2J` plus the Kitty graphics wipe `\x1b_Ga=d,d=A\x1b\\`) and clears
+the transmitted-image and active-placement tables before the new cells are
+painted (`src/client.rs:run`, the reader thread). That is the frame
+re-baseline: after a resize the emulator's screen and image state can diverge
+from the incremental model, so only a full re-baseline is trustworthy.
+
+Whose size wins: the daemon serves one client at a time (`src/daemon.rs:run`),
+so the attached client's size wins. Takeover does not reset the size: the
+session keeps the previous client's `w`/`h` until the new client's first
+`Resize` arrives. The path is: `src/daemon.rs:serve_control` queues `ClientMsg::DetachClient` from
+`tuiui attach --takeover`, `src/daemon.rs:apply_ctl` applies it to
+`SessionCore`, `src/session.rs:apply` (`ClientMsg::DetachClient`) sets
+`detach_reason = Some("takeover")`, clears `client_caps`, and flags the old
+client for quit, then `src/daemon.rs:run` accepts the new connection
+(`core.clear_quit`, `attached = true`, `serve_client`), and `serve_client`
+re-baselines at the size it already has (`comp.resize(comp.width(),
+comp.height())`, `clear_pending = true`, fresh `sent_image_ids`); none of these
+steps touches `SessionCore`'s `w`/`h`. The new client sends its own `Resize` from its terminal dimensions as soon as it
+attaches (`src/client.rs:run`), so the new client's terminal size governs from
+its first Resize frame.
+
+## 10. Reconnect
+
+After a dropped socket, the next attach gets a full frame, not deltas:
+`src/daemon.rs:serve_client` begins every attachment with
+`comp.resize(comp.width(), comp.height())`, which discards both compositor
+buffers so the next `diff()` reports every cell (`src/compositor.rs:diff`),
+sets `clear_pending = true` so the first frame carries `clear: true`, and
+creates a fresh `sent_image_ids` set so every image blob is re-sent (all in
+`src/daemon.rs:serve_client`). The client erases all cells and images on `clear`
+(`src/client.rs:run`, the reader thread) and paints the full cell set.
+
+The daemon resets its last-frame state per client inside
+`src/daemon.rs:serve_client`, which `src/daemon.rs:run` invokes once per
+accepted connection: the compositor buffers are recreated
+(`src/compositor.rs:resize`), `clear_pending` starts true, and
+`sent_image_ids` starts empty: nothing from the previous client's incremental
+stream carries over.
+
+There is no resume token or sequence number: not supported. `ClientMsg` and
+`FrameMsg` carry no such field (`src/session.rs:ClientMsg`,
+`src/protocol.rs:FrameMsg`); a reconnecting client simply re-attaches and
+receives a fresh full frame. A plain dropped socket never sets
+`Flags.detach_reason` (only `ClientMsg::DetachClient` does, section 4), so the
+reconnecting client can tell a flaky-link drop from a takeover. Like any attach,
+the reconnecting client sends `Resize` first (section 9), so reconnecting from a
+terminal of a different size changes the session size.
+
+Apps keep running: yes. The apphost is a separate process that outlives any one
+client (`src/apphost/server.rs:run`, started by `tuiui --apphost` in
+`src/main.rs:main`); the daemon's `run` loop keeps `SessionCore` alive across
+attach and detach cycles (`src/daemon.rs:run`), and only `Shutdown` stops it and
+kills the apps (`src/session.rs:shutdown` kills every app via `apphost.kill`,
+called from `src/daemon.rs:run` when the loop exits without a reload). A dropped
+socket detaches the client (`serve_client` returns when the reader thread hits
+EOF, `src/daemon.rs:serve_client`), but the session and its PTY apps survive for
+the next attach.
+
+## 11. Input encoding
+
+`ClientMsg::Key(Vec<u8>)` carries raw bytes ("Raw input bytes to forward to the
+focused app", `src/session.rs:ClientMsg`); the daemon forwards them straight to
+the focused app's PTY with no terminal-code translation on either side
+(`src/session.rs:apply`, `ClientMsg::Key` → `self.apphost.input(aid, &bytes)`).
+
+The terminal client encodes keys with modifiers in `src/client.rs:encode_key`:
+`Char` + `Control` → `(c.to_ascii_uppercase() as u8).wrapping_sub(0x40)`
+(Ctrl-C = 0x03). This only gives a control byte for ASCII letters and
+`@ [ \ ] ^ _`; for any other character (a digit, or a non-ASCII character
+such as `é`, whose code point is truncated to its low byte) it sends a
+meaningless byte, so a third-party client should send Ctrl only with those
+characters. Plain
+`Char` with no `Control` → UTF-8 bytes (`c.to_string().into_bytes()`), which
+also covers `Alt`+`Char` since `encode_key` only special-cases `Control` and
+ignores `Alt`; `Enter` → `\r`, `Backspace` → 0x7f, `Tab` → `\t`, `Esc` → 0x1b,
+arrow keys → CSI sequences, every other code → an empty vector. It is called
+from the key branch (`src/client.rs:run`, the non-ctrl-alt branch) and from the
+ctrl-alt fallback (`src/client.rs:run`, the `ctrl_alt` branch). Shift is already
+reflected in the character crossterm reports.
+
+Paste: bracketed paste is not enabled (`EnableBracketedPaste` appears nowhere
+in `src`) and `Event::Paste` is not handled in the client event loop:
+`src/client.rs:run` matches only `Event::Key`, `Event::Mouse`, and
+`Event::Resize`, so `Event::Paste` falls through the `_ => {}` arm. Paste is
+not forwarded; only raw bytes via `Key` cross the socket.
+
+Mouse: `src/client.rs:route_mouse` sends `ClientMsg::MouseInput(ev)` (raw
+passthrough to the focused app's PTY) when the pointer is in `f.app_area`;
+otherwise it emits the WM chrome variants `MouseDown`, `MouseUp`, `MouseDrag`,
+`MouseDouble`, `MouseRightDown`, and the wheel sends `ScrollAt` (or panel scroll
+for store, filemanager, logs). `src/client.rs:to_mouse_input` maps crossterm
+mouse events to `MouseInput`.
+
+IME and composed text: not supported as such. There is no IME or
+composition-event handling. Text that crossterm reports as a single
+`KeyCode::Char` (including composed characters) goes over the wire as UTF-8
+bytes in `Key` (`src/client.rs:encode_key`); dedicated composition or IME events
+do not exist.
+
+## 12. Backpressure
+
+There is no backpressure protocol and no frame queue. The render loop sends
+exactly one frame per tick (`std::thread::sleep(Duration::from_millis(16))` in
+`src/daemon.rs:serve_client`), and each frame is `comp.diff()` (every cell that
+differs from the last committed front buffer, `src/compositor.rs:diff`),
+serialised to one JSON line and written with a blocking `write_all`
+(`src/daemon.rs:serve_client`). After the write succeeds, `comp.commit()`
+promotes the back buffer to front (`src/compositor.rs:commit`), so the "last
+sent" state is always the latest state: if a slow client falls behind, the
+render loop blocks in `write_all` so no further frame is produced until the
+write completes, and the next `diff()` is taken against the last committed
+frame. No frames are queued or overwritten and no backlog builds; the cost is
+that a slow client's writes stall the daemon's render loop.
+
+On a write error the client is dropped: `if writer.write_all(&buf).is_err() {
+return; }` (`src/daemon.rs:serve_client`), `serve_client` ends, the session and
+its apps keep running, and the client may re-attach (section 10).
