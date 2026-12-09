@@ -1,0 +1,232 @@
+# tuiui client<->daemon wire protocol
+
+This document describes exactly what goes over the tuiui daemon socket, as the
+code does today. It is written for third-party clients (for example
+PocketCommander, a native phone client) so they can implement tuiui support
+without reading Rust. Every claim cites the source file and function it comes
+from.
+
+The protocol runs between three processes:
+
+- the **client** (`src/client.rs`, `src/main.rs`): the thin renderer you attach
+  to a terminal; it holds no session state and routes keys using the `Flags`
+  the daemon sends each frame (`src/client.rs`),
+- the **daemon** (`src/daemon.rs`): owns `SessionCore` (all UI state) and serves
+  one client at a time (`src/daemon.rs:run`),
+- the **apphost** (`src/apphost/`, `src/ptyhost.rs`): owns the PTY apps and
+  survives frontend reloads (`src/main.rs`).
+
+The layout is client <-socket-> daemon <-socket-> apphost (`src/main.rs`).
+
+## 1. Processes and sockets
+
+The daemon binds `socket_path()` (`src/protocol.rs:socket_path`), which is
+`socket_dir()` joined with `daemon.sock`. `socket_dir()` returns a per-user
+directory (`$XDG_RUNTIME_DIR` or the temp dir, named `tuiui-$USER` or
+`tuiui-<uid>`, mode `0700`) created and verified by `ensure_private_dir`
+(`src/protocol.rs:socket_dir`, `src/protocol.rs:ensure_private_dir`). The daemon
+also binds `daemon_ctl_path()` (`src/protocol.rs:daemon_ctl_path`), the same
+directory joined with `daemon-ctl.sock`: an out-of-band control socket that
+works even while a client is attached, because the main socket is served
+serially (`src/daemon.rs:run`). The apphost socket lives at
+`apphost_socket_path()` (`src/protocol.rs:apphost_socket_path`), joined with
+`apphost.sock`.
+
+`daemon.sock` is the socket the single attached client talks on.
+`daemon-ctl.sock` is for out-of-band control (`tuiui kill`, `tuiui reload`,
+`tuiui attach --takeover`, `tuiui launch/tile/theme/msg`). The daemon serves
+one client at a time (`src/daemon.rs:run`).
+
+## 2. Framing
+
+Every message is one line of newline-delimited JSON. The client serialises a
+`ClientMsg` with `send()` (`src/client.rs:send`): `serde_json::to_vec` plus a
+trailing `\n`. The daemon writes a `FrameMsg` the same way
+(`src/daemon.rs:serve_client`). Both sides read capped lines with
+`read_line_capped` (`src/protocol.rs:read_line_capped`).
+
+The longest `ClientMsg` line the daemon accepts from a client is the constant
+`MAX_CLIENT_LINE` (`src/protocol.rs:MAX_CLIENT_LINE`), 1 MiB (`1 << 20`). A line longer than
+that without a newline is rejected with `ErrorKind::InvalidData` and the
+connection is closed, so a hostile peer cannot grow the reader's buffer without
+bound. Frames the client reads from the daemon (`FrameMsg`) are capped at
+`MAX_EVENT_LINE` (256 MiB) (`src/protocol.rs:MAX_EVENT_LINE`).
+
+## 3. Handshake
+
+The attaching client identifies itself with `ClientMsg::ClientCaps`
+(`src/session.rs:ClientCaps`), fields `{ kitty_graphics, proto, client, touch
+}`. `CLIENT_PROTO` starts at 1 (`src/protocol.rs:CLIENT_PROTO`), and `0` (the serde default
+when the field is missing) always means an older peer that predates the
+handshake (`src/protocol.rs:CLIENT_PROTO` doc comment). Every frame the daemon sends carries
+`Flags.proto` (`src/protocol.rs:Flags`).
+
+The daemon stores the caps in `client_caps: ClientCapsInfo`
+(`src/session.rs:ClientCapsInfo`, `src/session.rs:client_caps`). When
+`ClientCaps` arrives it sanitises `client`: control characters (including
+newlines) are dropped and the name is capped at 64 chars
+(`src/session.rs`, the `ClientMsg::ClientCaps` branch of `apply`), then logs
+`client: <name> proto=<n> touch=<b> kitty=<b>` (`src/session.rs`, `dbg_log`).
+On detach or takeover the daemon forgets the caps
+(`src/session.rs`, `ClientMsg::DetachClient` sets `client_caps =
+ClientCapsInfo::default()`).
+
+The terminal client sends `Resize` and then `ClientCaps` right after attaching,
+setting `proto = CLIENT_PROTO`, `client = "terminal"`, `touch = false`
+(`src/client.rs:run`, `src/client.rs:terminal_client_caps`).
+
+## 4. Daemon to client: FrameMsg and Flags
+
+The daemon sends `FrameMsg` (`src/protocol.rs:FrameMsg`):
+
+- `changes: Vec<CellChange>`: the cell diff for this frame.
+- `cursor: Option<Point>`: where to paint the cursor.
+- `flags: Flags`: UI-state flags the client uses to route keyboard input.
+- `images: Vec<ImagePlacement>`: where each visible image goes
+  (`#[serde(default)]`).
+- `image_data: Vec<ImageBlob>`: PNG bytes (base64) for images not yet sent to
+  this client, sent once (`#[serde(default)]`).
+- `clear: bool`: set when the screen was re-baselined (attach or resize); the
+  client must erase all cells and delete every image placement before applying
+  the frame (`#[serde(default)]`).
+- `switch_to: Option<SwitchSpec>`: set when the user picked a system in the
+  power menu; the client exits and hands this to `main`, which runs `ssh -t`
+  in the real terminal (`#[serde(default)]`, `None` on normal frames).
+- `clipboard: Option<String>`: text to place on the host terminal's clipboard
+  via OSC 52, one frame only (`#[serde(default)]`).
+
+`ImagePlacement` (`src/protocol.rs:ImagePlacement`): `id`, `rect`, `cols`,
+`rows`, `visible` (`visible = false` tells the client to remove the placement).
+`ImageBlob` (`src/protocol.rs:ImageBlob`): `id` and `png_base64`.
+
+`Flags` (`src/protocol.rs:Flags`) carries, among others: `proto`
+(the daemon's client protocol version, `0` means older than the handshake),
+`launcher_open`, `spotlight_open`, `store_focused`, `settings_focused`,
+`settings_editing`, `dirpicker_open`, `dirpicker_creating`, `help_open`,
+`filemanager_focused`, `filemanager_editing`, `filemanager_context`,
+`desktop_editing`, `detach`, `detach_reason`, `reload`, `app_area`,
+`renaming`, `confirm_close`, `launch_warn`, `power_editing`, `logs_focused`,
+`activity_focused`, `activity_confirming`. All optional fields use
+`#[serde(default)]` so old peers degrade gracefully
+(`src/protocol.rs`).
+
+`detach_reason` is `Some("takeover")` when another client took over
+(`tuiui attach --takeover`), `None` for a normal user detach
+(`src/protocol.rs:Flags.detach_reason`; `src/session.rs:apply`, where
+`ClientMsg::DetachClient` sets `detach_reason = Some("takeover")`; every other
+detach leaves it `None`, and `src/session.rs:clear_quit` resets it to `None`
+after each detach). The client
+being taken over from sees `Flags.detach` with
+`detach_reason = Some("takeover")`, then restores its terminal and prints
+`tuiui moved to another terminal; run tuiui open to bring it back`
+(`src/client.rs:run`, `src/client.rs:takeover_message`).
+
+## 5. Client to daemon: ClientMsg
+
+The client sends `ClientMsg` (`src/session.rs:ClientMsg`), newline-delimited
+JSON, one variant per line. A third-party client must send only the variants
+listed here: unknown enum variants fail the whole parse (section 7).
+
+Input:
+- `Key(Vec<u8>)`: raw bytes forwarded to the focused app.
+- `MouseDown(Point)`, `MouseDrag(Point)`, `MouseUp(Point)`: left-button
+  press/drag/release.
+- `MouseDouble(Point)`, `MouseRightDown(Point)`: double-click / right-click.
+- `MouseInput(crate::mouse::MouseInput)`: raw mouse event for the focused
+  app's PTY (passthrough).
+- `Resize { w, h }`: terminal resized to `w` x `h` cells.
+- `ScrollAt { p, lines }`: scroll the scrollback of the PTY window under `p`.
+
+Window ops:
+- `Launch { name, command, args }`: spawn a new PTY-backed app window.
+- `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
+- `SnapFocused(SnapZone)`: snap to a screen half.
+- `TileAll`, `ToggleAutoTile`: tile all windows / toggle auto-tile.
+- `SendToCell(u8)`: send focused window to grid cell N.
+- `RenameFocused`, `RenameChar(char)`, `RenameBackspace`, `RenameCommit`,
+  `RenameCancel`: rename the focused window.
+
+Widgets and panels:
+- `OpenFileManager`, `FileManagerUp/Down/Left/Right`, `FileManagerActivate`,
+  `FileManagerBack`, `FileManagerParent`, `FileManagerToggleView`,
+  `FileManagerViewIcon/List/Columns`, `FileManagerTogglePreview`,
+  `FileManagerToggleHidden`, `FileManagerNewFolder`, `FileManagerRename`,
+  `FileManagerDelete`, `FileManagerCopy`, `FileManagerCut`, `FileManagerPaste`,
+  `FileManagerChar(char)`, `FileManagerBackspace`, `FileManagerCommit`,
+  `FileManagerCancel`, `FileManagerClose`, `FileManagerNewTab`,
+  `FileManagerCloseTab`, `FileManagerNextTab`: file manager.
+- `OpenStore`, `StoreUp/Down`, `StorePrevCategory/NextCategory`,
+  `StoreChar(char)`, `StoreBackspace`, `StoreActivate`, `StoreClose`: app store.
+- `OpenSettings`, `SettingsUp/Down`, `SettingsPrevSection/NextSection`,
+  `SettingsLeft/Right`, `SettingsToggle`, `SettingsChar(char)`,
+  `SettingsBackspace`, `SettingsCancelEdit`, `SettingsClose`: settings panel.
+- `OpenActivity`, `ActivityUp/Down`, `ActivityKill`, `ActivityConfirmKill`,
+  `ActivityCancelKill`, `ActivityKillDead`, `ActivityRefresh`, `ActivityClose`: activity monitor.
+- `OpenImage(String)`: open an image in the viewer.
+- `DirPickerUp/Down`, `DirPickerExpand/Collapse`, `DirPickerConfirm/Cancel`,
+  `DirPickerToggleHidden`, `DirPickerNewFolder`, `DirPickerChar(char)`,
+  `DirPickerBackspace`: working-directory picker.
+- `DesktopChar(char)`, `DesktopBackspace`, `DesktopCommit`, `DesktopCancel`: desktop overlay.
+- `ToggleMenu`, `ToggleSpotlight`, `ToggleHelp`: launcher / spotlight / help.
+- `SetTheme(String)`: apply and persist a theme by name.
+
+Lifecycle:
+- `ClientCaps { kitty_graphics, proto, client, touch }`: the handshake, sent
+  on attach (section 3).
+- `AttachStatus`: control-socket query; the daemon replies
+  `{"attached":bool}`; never reaches the session.
+- `DetachClient`: detach the attached client (apps keep running); sent on the
+  control socket by `tuiui attach --takeover`.
+- `Shutdown`: shut the daemon down (kills all apps); sent by `tuiui kill`.
+- `Reload`: restart the frontend only, keeping the apphost and apps alive.
+
+## 6. Takeover
+
+`tuiui open` starts the daemon if needed, then attaches and takes over from any
+client attached elsewhere (`src/open_mode.rs:parse_mode`: `"open"` returns
+`(true, true)`; `src/main.rs:attach`). `tuiui attach --takeover` (or `-d`)
+does the same without spawning (`src/open_mode.rs:parse_mode`; `src/main.rs`).
+
+When a second attach arrives while a client is attached, the CLI first asks the
+control socket whether a client is attached (`AttachStatus`)
+(`src/main.rs:attach_status`, `src/daemon.rs:serve_control`). If so and
+`--takeover` was given, it sends `ClientMsg::DetachClient` on the control
+socket (`src/main.rs:attach`, `src/daemon.rs:serve_control`, which queues it
+for the render loop, `src/daemon.rs:apply_ctl`). The attached
+client gets a normal detach: `Flags.detach` with `detach_reason =
+Some("takeover")`, then it restores its screen and prints
+`tuiui moved to another terminal; run tuiui open to bring it back`
+(`src/client.rs:run`, `src/client.rs:takeover_message`). The daemon forgets
+the old client's caps (`src/session.rs`, `ClientMsg::DetachClient`) and the new
+client connects once the daemon is free (`src/daemon.rs:run`). Apps keep
+running the whole time.
+
+## 7. Version skew rules
+
+Every new field on `FrameMsg` or `Flags` is `#[serde(default)]` so version skew
+(old daemon to new client, old apphost to new frontend) degrades gracefully , 
+missing fields default instead of failing the parse
+(`src/protocol.rs`). Prefer new fields on existing messages over new enum
+variants: unknown enum variants fail the whole parse
+(`src/protocol.rs` module doc; `src/session.rs:ClientMsg`).
+
+Consequently a third-party client must send only the `ClientMsg` variants
+listed in section 5, and must tolerate any `FrameMsg`/`Flags` field it does not
+recognise (missing fields default). `CLIENT_PROTO` starts at 1 and `0` means an
+older peer; every frame carries `Flags.proto` so both sides can detect the
+handshake gap (`src/protocol.rs:CLIENT_PROTO`, `src/protocol.rs:Flags.proto`).
+
+## 8. Transport and authentication
+
+The daemon listens only on Unix domain sockets; there is no TCP listener and no
+token. `daemon.sock` and `daemon-ctl.sock` are created with mode `0600`
+(`src/daemon.rs:run`) inside the per-user `0700` directory from section 1
+(`src/protocol.rs:ensure_private_dir`). Every accepted connection is checked
+against the daemon's own uid with `SO_PEERCRED` on Linux or `getpeereid` on
+macOS, and dropped and logged on a mismatch (`src/peercred.rs:check_or_log`,
+called from `src/daemon.rs:run` and `src/daemon.rs:serve_control`). The apphost
+socket gets the same check (`src/apphost/server.rs`).
+
+So the protocol is local-only by design. A remote client must bring its own
+transport that ends in a process running as the same user on the host: for
+example ssh running `tuiui` there, or ssh forwarding the Unix socket.

@@ -280,6 +280,7 @@ Most of these are editable live from the in-app **Settings** panel, which writes
 A pure-logic core (geometry, cell compositor, window manager, input routing) wrapped by I/O adapters (a `crossterm` terminal backend, a `portable-pty` + `alacritty_terminal` process host). A `SessionCore` owns the windows and apps and talks to the front-end through a `ClientMsg`/`Frame` boundary that **crosses a Unix socket**: the daemon serves a thin client over it (the thing you attach), and the apps themselves live in a separate **apphost** process behind a second socket, so they survive a frontend reload/restart.
 
 Design docs and the slice-by-slice plan live in [`docs/superpowers/`](docs/superpowers/).
+The client<->daemon wire protocol is documented in [`docs/protocol.md`](docs/protocol.md).
 
 ## Roadmap
 
