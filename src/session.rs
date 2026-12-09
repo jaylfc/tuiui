@@ -60,7 +60,7 @@ pub struct WindowMetaInfo {
 }
 
 /// Per-client terminal capabilities, stored by `SessionCore` after a
-/// `ClientMsg::ClientCaps` arrives from a attaching client.
+/// `ClientMsg::ClientCaps` arrives from an attaching client.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct ClientCapsInfo {
     /// The client's protocol version; 0 when the field is absent / older peer.
@@ -2203,7 +2203,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // cap at 64 chars. Empty means "terminal" in the log.
                 let client_sanitised: String = client
                     .chars()
-                    .filter(|c| *c >= ' ' && *c != '\x7f')
+                    .filter(|c| !c.is_control())
                     .take(64)
                     .collect();
                 let client_display = if client_sanitised.is_empty() {
@@ -2217,7 +2217,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     touch,
                     kitty_graphics,
                 };
-                crate::dbg_log(&format!("client: {} proto={proto} touch={touch}", client_display));
+                crate::dbg_log(&format!("client: {client_display} proto={proto} touch={touch} kitty={kitty_graphics}"));
                 crate::icons::set_cell_tiles(!kitty_graphics);
             }
             ClientMsg::MouseInput(m) => self.forward_mouse_to_app(m),

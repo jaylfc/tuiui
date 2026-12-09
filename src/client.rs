@@ -655,5 +655,20 @@ mod tests {
         assert!(g.contains("a=d,d=i,i=7"), "stale placement deleted: {g:?}");
         assert!(active.is_empty());
     }
+
+    #[test]
+    fn terminal_client_caps_returns_correct_values() {
+        use crate::protocol::CLIENT_PROTO;
+        let msg = terminal_client_caps(false);
+        match msg {
+            ClientMsg::ClientCaps { proto, client, touch, kitty_graphics } => {
+                assert_eq!(proto, CLIENT_PROTO);
+                assert_eq!(client, "terminal");
+                assert_eq!(touch, false);
+                assert_eq!(kitty_graphics, false);
+            }
+            _ => panic!("expected ClientCaps message"),
+        }
+    }
 }
 
