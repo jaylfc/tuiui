@@ -831,3 +831,14 @@ fn other_apps_keep_their_label_unless_follow_app_titles() {
     core.apply(ClientMsg::Launch { name: "Shell".into(), command: "sh".into(), args: script });
     assert!(wait_for_label(&mut core, "user@host: ~"), "follow_app_titles opts every app in");
 }
+
+#[test]
+fn frame_flags_carry_client_proto() {
+    // Drive the same frame path the daemon uses; flags are built from the core
+    // state and must always advertise the daemon's client protocol version.
+    let core = SessionCore::new(80, 24, Config::default());
+    let _frame = core.build_frame();
+    let flags = core.frame_flags();
+    assert_eq!(flags.proto, tuiui::protocol::CLIENT_PROTO);
+    assert_eq!(tuiui::protocol::CLIENT_PROTO, 1);
+}

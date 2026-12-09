@@ -7,6 +7,7 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Added
+- **Client handshake**: `ClientMsg::ClientCaps` gains `proto`, `client` and `touch`, and every daemon frame reports `Flags.proto`, so a native phone client can tell which daemon protocol it talks to.
 - **`tuiui open`**: start the daemon if needed, then attach, taking over from
   any client attached elsewhere (desk-to-phone hand-off).
 

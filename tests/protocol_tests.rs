@@ -60,6 +60,51 @@ fn frame_msg_clear_defaults_off_for_older_daemons() {
 }
 
 #[test]
+fn old_client_caps_defaults_new_handshake_fields() {
+    // A client that predates the handshake sends only kitty_graphics; the new
+    // fields default to 0 / empty / false instead of dropping the message.
+    let msg: ClientMsg = serde_json::from_str(r#"{"ClientCaps":{"kitty_graphics":true}}"#).unwrap();
+    match msg {
+        ClientMsg::ClientCaps { kitty_graphics, proto, client, touch } => {
+            assert!(kitty_graphics);
+            assert_eq!(proto, 0);
+            assert_eq!(client, "");
+            assert!(!touch);
+        }
+        other => panic!("expected ClientCaps, got {other:?}"),
+    }
+}
+
+#[test]
+fn client_caps_roundtrips_handshake_fields() {
+    let msg = ClientMsg::ClientCaps {
+        kitty_graphics: false,
+        proto: 1,
+        client: "x".into(),
+        touch: true,
+    };
+    let s = serde_json::to_string(&msg).unwrap();
+    let back: ClientMsg = serde_json::from_str(&s).unwrap();
+    match back {
+        ClientMsg::ClientCaps { kitty_graphics, proto, client, touch } => {
+            assert!(!kitty_graphics);
+            assert_eq!(proto, 1);
+            assert_eq!(client, "x");
+            assert!(touch);
+        }
+        other => panic!("expected ClientCaps, got {other:?}"),
+    }
+}
+
+#[test]
+fn old_flags_json_defaults_proto_zero() {
+    // A frame from a daemon older than the handshake has no `proto` field.
+    let f: Flags = serde_json::from_str(r#"{"launcher_open":true}"#).unwrap();
+    assert!(f.launcher_open);
+    assert_eq!(f.proto, 0);
+}
+
+#[test]
 fn new_mouse_messages_roundtrip() {
     use tuiui::session::ClientMsg;
     use tuiui::geometry::Point;

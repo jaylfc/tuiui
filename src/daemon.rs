@@ -10,7 +10,7 @@
 
 use crate::compositor::Compositor;
 use crate::config::Config;
-use crate::protocol::{daemon_ctl_path, socket_dir, socket_path, Flags, FrameMsg};
+use crate::protocol::{daemon_ctl_path, socket_dir, socket_path, FrameMsg};
 use crate::session::{ClientMsg, SessionCore};
 use std::fs::Permissions;
 use std::io::{BufReader, Write};
@@ -287,30 +287,7 @@ fn serve_client(
         let frame = core.build_frame();
         comp.composite(&frame.layers, frame.cursor);
         let changes = comp.diff();
-        let flags = Flags {
-            launcher_open: core.launcher_open(),
-            spotlight_open: core.spotlight_open(),
-            store_focused: core.focused_is_store(),
-            settings_focused: core.focused_is_settings(),
-            settings_editing: core.settings_editing(),
-            dirpicker_open: core.dirpicker_open(),
-            dirpicker_creating: core.dirpicker_creating(),
-            help_open: core.help_open(),
-            filemanager_focused: core.focused_is_filemanager(),
-            filemanager_editing: core.filemanager_editing(),
-            filemanager_context: core.filemanager_context(),
-            desktop_editing: core.desktop_editing(),
-            renaming: core.renaming(),
-            confirm_close: core.confirm_close_open(),
-            launch_warn: core.launch_warn_open(),
-            power_editing: core.power_form_editing(),
-            logs_focused: core.focused_is_logs(),
-            activity_focused: core.focused_is_activity(),
-            activity_confirming: core.activity_confirming(),
-            detach: core.quit_requested(),
-            reload: core.reload_requested(),
-            app_area: core.app_mouse_area(),
-        };
+        let flags = core.frame_flags();
         // Send PNG bytes once per image id (base64); later frames carry only the
         // small placement list.
         let mut image_data = Vec::new();
