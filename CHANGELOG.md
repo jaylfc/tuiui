@@ -11,7 +11,10 @@ carry user-visible feature work and the occasional breaking config change.
   any client attached elsewhere (desk-to-phone hand-off).
 
 ### Fixed
-- **login shell lookup groundwork**: new `usershell` module with `login_shell()` (reads passwd via `getpwuid_r`) and `pick_shell()` (validates shell path); wiring in the Shell app follows in part 2/2.
+- **The Shell app opens your login shell** (read from passwd) when `$SHELL` is
+  unset, instead of falling back to `sh` (dash on Debian: no history, no tab
+  completion). Also applies to the launcher's Shell entry and the `terminal`
+  open-with handler.
 
 ## [0.2.16] - 2026-12-07
 

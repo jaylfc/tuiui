@@ -3018,9 +3018,14 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 
     /// Open a new shell window (the dock "+" button / quick-launch). Uses `$SHELL`
-    /// (falling back to `sh`); the window groups under the "Shell" app key.
+    /// (falling back to the user's login shell from passwd); the window groups
+    /// under the "Shell" app key.
     fn open_shell(&mut self) {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let shell = crate::usershell::shell_command(
+            std::env::var("SHELL").ok(),
+            crate::usershell::login_shell,
+        );
+        crate::dbg_log(&format!("open_shell shell={}", shell));
         self.launch("Shell".into(), shell, Vec::new());
     }
 

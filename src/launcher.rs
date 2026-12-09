@@ -522,11 +522,15 @@ fn cat_of(a: &AppEntry) -> String {
     a.category.clone().unwrap_or_else(|| "Apps".into())
 }
 
-/// A quick-launch entry for the user's shell (`$SHELL`, falling back to `sh`).
+/// A quick-launch entry for the user's shell (`$SHELL`, falling back to the
+/// login shell from passwd).
 fn shell_entry() -> AppEntry {
     AppEntry {
         name: "Shell".into(),
-        command: std::env::var("SHELL").unwrap_or_else(|_| "sh".into()),
+        command: crate::usershell::shell_command(
+            std::env::var("SHELL").ok(),
+            crate::usershell::login_shell,
+        ),
         args: Vec::new(),
         category: None,
         requires_cwd: None,
