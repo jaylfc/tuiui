@@ -15,8 +15,18 @@ pub enum ClientExit {
     Switch(crate::systems::SwitchSpec),
 }
 
+/// Terminal client's `ClientCaps` message: proto=CLIENT_PROTO, client="terminal", touch=false.
+fn terminal_client_caps(kitty_graphics: bool) -> ClientMsg {
+    ClientMsg::ClientCaps {
+        kitty_graphics,
+        proto: CLIENT_PROTO,
+        client: "terminal".into(),
+        touch: false,
+    }
+}
+
 use crate::geometry::{Point, SnapZone};
-use crate::protocol::{Flags, FrameMsg};
+use crate::protocol::{CLIENT_PROTO, Flags, FrameMsg};
 use crate::session::ClientMsg;
 use crate::terminal::{frame_to_ansi, Terminal};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -43,12 +53,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
     let mut out_stream = stream.try_clone()?;
     send(&mut out_stream, &ClientMsg::Resize { w, h })?;
     // Lets the daemon draw icons as cell tiles where images can't show.
-    send(&mut out_stream, &ClientMsg::ClientCaps {
-        kitty_graphics: caps.kitty_graphics,
-        proto: 0,
-        client: String::new(),
-        touch: false,
-    })?;
+    send(&mut out_stream, &terminal_client_caps(caps.kitty_graphics))?;
 
     // A per-system theme rides over ssh as TUIUI_THEME: apply it to this
     // daemon's config as soon as we attach.
