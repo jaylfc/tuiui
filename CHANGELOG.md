@@ -20,7 +20,7 @@ carry user-visible feature work and the occasional breaking config change.
   plus sections 9-12: resize (`ClientMsg::Resize`, the frame re-baseline, whose size wins),
   reconnect (full frame on re-attach, no resume token, apps keep running),
   input encoding (`Key` bytes, modifiers, paste, mouse, IME), and backpressure
-  (blocking write, coalesced diffs, client dropped on write error).
+  (blocking write, each frame a diff against the last one sent, client dropped on write error).
 
 ### Fixed
 - **The Shell app opens your login shell** (read from passwd) when `$SHELL` is

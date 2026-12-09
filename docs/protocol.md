@@ -258,15 +258,17 @@ re-baseline: after a resize the emulator's screen and image state can diverge
 from the incremental model, so only a full re-baseline is trustworthy.
 
 Whose size wins: the daemon serves one client at a time (`src/daemon.rs:run`),
-so the attached client's size wins. On takeover the old client's size is dropped
-with it: `src/daemon.rs:serve_control` queues `ClientMsg::DetachClient` from
+so the attached client's size wins. Takeover does not reset the size: the
+session keeps the previous client's `w`/`h` until the new client's first
+`Resize` arrives. The path is: `src/daemon.rs:serve_control` queues `ClientMsg::DetachClient` from
 `tuiui attach --takeover`, `src/daemon.rs:apply_ctl` applies it to
 `SessionCore`, `src/session.rs:apply` (`ClientMsg::DetachClient`) sets
 `detach_reason = Some("takeover")`, clears `client_caps`, and flags the old
 client for quit, then `src/daemon.rs:run` accepts the new connection
 (`core.clear_quit`, `attached = true`, `serve_client`), and `serve_client`
-re-baselines (`comp.resize`, `clear_pending = true`, fresh `sent_image_ids`).
-The new client sends its own `Resize` from its terminal dimensions as soon as it
+re-baselines at the size it already has (`comp.resize(comp.width(),
+comp.height())`, `clear_pending = true`, fresh `sent_image_ids`); none of these
+steps touches `SessionCore`'s `w`/`h`. The new client sends its own `Resize` from its terminal dimensions as soon as it
 attaches (`src/client.rs:run`), so the new client's terminal size governs from
 its first Resize frame.
 
@@ -291,10 +293,15 @@ stream carries over.
 There is no resume token or sequence number: not supported. `ClientMsg` and
 `FrameMsg` carry no such field (`src/session.rs:ClientMsg`,
 `src/protocol.rs:FrameMsg`); a reconnecting client simply re-attaches and
-receives a fresh full frame.
+receives a fresh full frame. A plain dropped socket never sets
+`Flags.detach_reason` (only `ClientMsg::DetachClient` does, section 4), so the
+reconnecting client can tell a flaky-link drop from a takeover. Like any attach,
+the reconnecting client sends `Resize` first (section 9), so reconnecting from a
+terminal of a different size changes the session size.
 
 Apps keep running: yes. The apphost is a separate process that outlives any one
-client (`src/main.rs`); the daemon's `run` loop keeps `SessionCore` alive across
+client (`src/apphost/server.rs:run`, started by `tuiui --apphost` in
+`src/main.rs:main`); the daemon's `run` loop keeps `SessionCore` alive across
 attach and detach cycles (`src/daemon.rs:run`), and only `Shutdown` stops it and
 kills the apps (`src/session.rs:shutdown` kills every app via `apphost.kill`,
 called from `src/daemon.rs:run` when the loop exits without a reload). A dropped
@@ -310,7 +317,12 @@ the focused app's PTY with no terminal-code translation on either side
 (`src/session.rs:apply`, `ClientMsg::Key` → `self.apphost.input(aid, &bytes)`).
 
 The terminal client encodes keys with modifiers in `src/client.rs:encode_key`:
-`Char` + `Control` → `c.to_ascii_uppercase() - 0x40` (Ctrl-C = 0x03); plain
+`Char` + `Control` → `(c.to_ascii_uppercase() as u8).wrapping_sub(0x40)`
+(Ctrl-C = 0x03). This only gives a control byte for ASCII letters and
+`@ [ \ ] ^ _`; for any other character (a digit, or a non-ASCII character
+such as `é`, whose code point is truncated to its low byte) it sends a
+meaningless byte, so a third-party client should send Ctrl only with those
+characters. Plain
 `Char` with no `Control` → UTF-8 bytes (`c.to_string().into_bytes()`), which
 also covers `Alt`+`Char` since `encode_key` only special-cases `Control` and
 ignores `Alt`; `Enter` → `\r`, `Backspace` → 0x7f, `Tab` → `\t`, `Esc` → 0x1b,
@@ -325,14 +337,14 @@ in `src`) and `Event::Paste` is not handled in the client event loop:
 `Event::Resize`, so `Event::Paste` falls through the `_ => {}` arm. Paste is
 not forwarded; only raw bytes via `Key` cross the socket.
 
-Mouse: `src/client.rs:route_mouse` sends `ClientMsg::MouseInput(ev)` — raw
-passthrough to the focused app's PTY — when the pointer is in `f.app_area`;
+Mouse: `src/client.rs:route_mouse` sends `ClientMsg::MouseInput(ev)` (raw
+passthrough to the focused app's PTY) when the pointer is in `f.app_area`;
 otherwise it emits the WM chrome variants `MouseDown`, `MouseUp`, `MouseDrag`,
 `MouseDouble`, `MouseRightDown`, and the wheel sends `ScrollAt` (or panel scroll
 for store, filemanager, logs). `src/client.rs:to_mouse_input` maps crossterm
 mouse events to `MouseInput`.
 
-IME and composed text: not supported as such — there is no IME or
+IME and composed text: not supported as such. There is no IME or
 composition-event handling. Text that crossterm reports as a single
 `KeyCode::Char` (including composed characters) goes over the wire as UTF-8
 bytes in `Key` (`src/client.rs:encode_key`); dedicated composition or IME events
@@ -342,16 +354,16 @@ do not exist.
 
 There is no backpressure protocol and no frame queue. The render loop sends
 exactly one frame per tick (`std::thread::sleep(Duration::from_millis(16))` in
-`src/daemon.rs:serve_client`), and each frame is `comp.diff()` — every cell that
-differs from the last committed front buffer (`src/compositor.rs:diff`) —
+`src/daemon.rs:serve_client`), and each frame is `comp.diff()` (every cell that
+differs from the last committed front buffer, `src/compositor.rs:diff`),
 serialised to one JSON line and written with a blocking `write_all`
 (`src/daemon.rs:serve_client`). After the write succeeds, `comp.commit()`
 promotes the back buffer to front (`src/compositor.rs:commit`), so the "last
 sent" state is always the latest state: if a slow client falls behind, the
 render loop blocks in `write_all` so no further frame is produced until the
 write completes, and the next `diff()` is taken against the last committed
-frame — no frames are queued or overwritten, the client's writes block the
-daemon's render loop, no backlog builds.
+frame. No frames are queued or overwritten and no backlog builds; the cost is
+that a slow client's writes stall the daemon's render loop.
 
 On a write error the client is dropped: `if writer.write_all(&buf).is_err() {
 return; }` (`src/daemon.rs:serve_client`), `serve_client` ends, the session and
