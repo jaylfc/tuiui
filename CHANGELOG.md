@@ -15,8 +15,8 @@ carry user-visible feature work and the occasional breaking config change.
   to another terminal; run tuiui open to bring it back` (a new
   `Flags.detach_reason`, sent only on a takeover).
 - **docs/protocol.md**: written spec of the client<->daemon wire protocol
-  (sockets, framing, handshake, FrameMsg/Flags and ClientMsg tables, takeover,
-  version-skew rules) for third-party clients such as PocketCommander.
+  (sockets, framing, handshake, FrameMsg/Flags, the ClientMsg variants, takeover,
+  version-skew rules, transport and authentication) for third-party clients such as PocketCommander.
 
 ### Fixed
 - **The Shell app opens your login shell** (read from passwd) when `$SHELL` is
