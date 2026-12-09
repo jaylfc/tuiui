@@ -16,7 +16,11 @@ carry user-visible feature work and the occasional breaking config change.
   `Flags.detach_reason`, sent only on a takeover).
 - **docs/protocol.md**: written spec of the client<->daemon wire protocol
   (sockets, framing, handshake, FrameMsg/Flags, the ClientMsg variants, takeover,
-  version-skew rules, transport and authentication) for third-party clients such as PocketCommander.
+  version-skew rules, transport and authentication) for third-party clients such as PocketCommander,
+  plus sections 9-12: resize (`ClientMsg::Resize`, the frame re-baseline, whose size wins),
+  reconnect (full frame on re-attach, no resume token, apps keep running),
+  input encoding (`Key` bytes, modifiers, paste, mouse, IME), and backpressure
+  (blocking write, coalesced diffs, client dropped on write error).
 
 ### Fixed
 - **The Shell app opens your login shell** (read from passwd) when `$SHELL` is
