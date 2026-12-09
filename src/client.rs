@@ -15,16 +15,6 @@ pub enum ClientExit {
     Switch(crate::systems::SwitchSpec),
 }
 
-/// Terminal client's `ClientCaps` message: proto=CLIENT_PROTO, client="terminal", touch=false.
-fn terminal_client_caps(kitty_graphics: bool) -> ClientMsg {
-    ClientMsg::ClientCaps {
-        kitty_graphics,
-        proto: CLIENT_PROTO,
-        client: "terminal".into(),
-        touch: false,
-    }
-}
-
 use crate::geometry::{Point, SnapZone};
 use crate::protocol::{CLIENT_PROTO, Flags, FrameMsg};
 use crate::session::ClientMsg;
@@ -35,6 +25,16 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Terminal client's `ClientCaps` message: proto=CLIENT_PROTO, client="terminal", touch=false.
+fn terminal_client_caps(kitty_graphics: bool) -> ClientMsg {
+    ClientMsg::ClientCaps {
+        kitty_graphics,
+        proto: CLIENT_PROTO,
+        client: "terminal".into(),
+        touch: false,
+    }
+}
 
 /// The line a taken-over client prints to stderr after restoring its terminal.
 /// `None` for any other detach reason, which keeps the existing silent exit.
@@ -664,8 +664,8 @@ mod tests {
             ClientMsg::ClientCaps { proto, client, touch, kitty_graphics } => {
                 assert_eq!(proto, CLIENT_PROTO);
                 assert_eq!(client, "terminal");
-                assert_eq!(touch, false);
-                assert_eq!(kitty_graphics, false);
+                assert!(!touch);
+                assert!(!kitty_graphics);
             }
             _ => panic!("expected ClientCaps message"),
         }

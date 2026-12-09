@@ -856,8 +856,8 @@ fn client_caps_stored_and_retrieved() {
     let caps = core.client_caps();
     assert_eq!(caps.proto, 1);
     assert_eq!(caps.client, "pocketcommander");
-    assert_eq!(caps.touch, true);
-    assert_eq!(caps.kitty_graphics, true);
+    assert!(caps.touch);
+    assert!(caps.kitty_graphics);
     core.shutdown();
 }
 
@@ -878,7 +878,7 @@ fn client_caps_sanitises_long_name_with_newline() {
     // No newline should be present
     assert!(!client_client.contains('\n'), "client name should not contain newline");
     // Should be at most 64 chars
-    assert!(client_client.len() <= 64, "client name should be at most 64 chars, got {}: {:?}", client_client.len(), client_client);
+    assert_eq!(client_client.chars().count(), 64, "client name should be capped at 64 chars: {:?}", client_client);
     core.shutdown();
 }
 
@@ -899,18 +899,4 @@ fn client_caps_reset_after_detach() {
     // Accessor should be back to Default
     assert_eq!(core.client_caps(), &ClientCapsInfo::default());
     core.shutdown();
-}
-
-/// Test that the terminal client caps function returns the correct values.
-#[test]
-fn terminal_client_caps_returns_correct_values() {
-    use tuiui::protocol::CLIENT_PROTO;
-    let msg = tuiui::client::terminal_client_caps(false);
-    match msg {
-        tuiui::session::ClientMsg::ClientCaps { proto, client, touch, kitty_graphics } => {
-            assert_eq!(proto, CLIENT_PROTO);
-            assert_eq!(client, "terminal");
-            assert_eq!(touch, false);
-            assert_eq!(kitty_graphics, false);
-        }
 }
