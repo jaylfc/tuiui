@@ -204,7 +204,7 @@ running the whole time.
 ## 7. Version skew rules
 
 Every new field on `FrameMsg` or `Flags` is `#[serde(default)]` so version skew
-(old daemon to new client, old apphost to new frontend) degrades gracefully , 
+(old daemon to new client, old apphost to new frontend) degrades gracefully:
 missing fields default instead of failing the parse
 (`src/protocol.rs`). Prefer new fields on existing messages over new enum
 variants: unknown enum variants fail the whole parse
