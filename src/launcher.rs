@@ -522,8 +522,8 @@ fn cat_of(a: &AppEntry) -> String {
     a.category.clone().unwrap_or_else(|| "Apps".into())
 }
 
-/// A quick-launch entry for the user's shell (`$SHELL`, falling back to
-    /// login shell from passwd).
+/// A quick-launch entry for the user's shell (`$SHELL`, falling back to the
+/// login shell from passwd).
 fn shell_entry() -> AppEntry {
     AppEntry {
         name: "Shell".into(),
