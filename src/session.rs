@@ -59,6 +59,20 @@ pub struct WindowMetaInfo {
     pub user_renamed: bool,
 }
 
+/// Per-client terminal capabilities, stored by `SessionCore` after a
+/// `ClientMsg::ClientCaps` arrives from an attaching client.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct ClientCapsInfo {
+    /// The client's protocol version; 0 when the field is absent / older peer.
+    pub proto: u32,
+    /// A name for the client, e.g. "pocketcommander"; empty when absent / terminal.
+    pub client: String,
+    /// Whether the client has a touch screen; false when absent.
+    pub touch: bool,
+    /// Whether the client supports Kitty graphics placements.
+    pub kitty_graphics: bool,
+}
+
 /// Decode the metadata blob a desktop frontend stored for an app window
 /// (`None` for an empty / foreign blob).
 pub fn decode_window_meta(bytes: &[u8]) -> Option<WindowMetaInfo> {
@@ -492,6 +506,10 @@ pub struct SessionCore {
     /// normal user detach. Shipped in `Flags::detach_reason` on the final
     /// frame; cleared together with `quit` by [`clear_quit`](Self::clear_quit).
     detach_reason: Option<String>,
+    /// The attached client's capabilities (proto, client name, touch screen,
+    /// kitty graphics). Set when a client sends `ClientMsg::ClientCaps`,
+    /// reset to `Default` on detach or takeover.
+    client_caps: ClientCapsInfo,
     /// Set by `ClientMsg::Shutdown` — the daemon should exit and kill all apps.
     shutdown: bool,
     /// Set by `ClientMsg::Reload` — the daemon should restart the frontend only,
@@ -598,6 +616,7 @@ impl SessionCore {
             cursor: Point::new(w / 2, h / 2),
             quit: false,
             detach_reason: None,
+            client_caps: ClientCapsInfo { proto: 0, client: String::new(), touch: false, kitty_graphics: false },
             shutdown: false,
             reload: false,
             launcher,
@@ -1519,6 +1538,12 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.detach_reason.clone()
     }
 
+    /// The attached client's capabilities (proto, client name, touch screen,
+    /// kitty graphics). Returns `Default` when no client has attached yet.
+    pub fn client_caps(&self) -> &ClientCapsInfo {
+        &self.client_caps
+    }
+
     /// Whether the top-right power menu (dropdown or confirm dialog) is open.
     pub fn power_menu_open(&self) -> bool { self.power_menu.is_open() }
 
@@ -2170,10 +2195,29 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::DetachClient => {
                 self.quit = true;
                 self.detach_reason = Some("takeover".to_string());
+                self.client_caps = ClientCapsInfo::default();
             }
             ClientMsg::AttachStatus => {}
-            ClientMsg::ClientCaps { kitty_graphics, .. } => {
-                crate::dbg_log(&format!("client caps: kitty_graphics={kitty_graphics}"));
+            ClientMsg::ClientCaps { kitty_graphics, proto, client, touch } => {
+                // Sanitise client: drop control characters (including newlines) and
+                // cap at 64 chars. Empty means "terminal" in the log.
+                let client_sanitised: String = client
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                let client_display = if client_sanitised.is_empty() {
+                    "terminal".to_string()
+                } else {
+                    client_sanitised.clone()
+                };
+                self.client_caps = ClientCapsInfo {
+                    proto,
+                    client: client_sanitised,
+                    touch,
+                    kitty_graphics,
+                };
+                crate::dbg_log(&format!("client: {client_display} proto={proto} touch={touch} kitty={kitty_graphics}"));
                 crate::icons::set_cell_tiles(!kitty_graphics);
             }
             ClientMsg::MouseInput(m) => self.forward_mouse_to_app(m),

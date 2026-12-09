@@ -16,7 +16,7 @@ pub enum ClientExit {
 }
 
 use crate::geometry::{Point, SnapZone};
-use crate::protocol::{Flags, FrameMsg};
+use crate::protocol::{CLIENT_PROTO, Flags, FrameMsg};
 use crate::session::ClientMsg;
 use crate::terminal::{frame_to_ansi, Terminal};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -25,6 +25,16 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Terminal client's `ClientCaps` message: proto=CLIENT_PROTO, client="terminal", touch=false.
+fn terminal_client_caps(kitty_graphics: bool) -> ClientMsg {
+    ClientMsg::ClientCaps {
+        kitty_graphics,
+        proto: CLIENT_PROTO,
+        client: "terminal".into(),
+        touch: false,
+    }
+}
 
 /// The line a taken-over client prints to stderr after restoring its terminal.
 /// `None` for any other detach reason, which keeps the existing silent exit.
@@ -43,12 +53,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
     let mut out_stream = stream.try_clone()?;
     send(&mut out_stream, &ClientMsg::Resize { w, h })?;
     // Lets the daemon draw icons as cell tiles where images can't show.
-    send(&mut out_stream, &ClientMsg::ClientCaps {
-        kitty_graphics: caps.kitty_graphics,
-        proto: 0,
-        client: String::new(),
-        touch: false,
-    })?;
+    send(&mut out_stream, &terminal_client_caps(caps.kitty_graphics))?;
 
     // A per-system theme rides over ssh as TUIUI_THEME: apply it to this
     // daemon's config as soon as we attach.
@@ -649,6 +654,21 @@ mod tests {
         let g = reconcile_images(&frame_with(Vec::new()), &mut transmitted, &mut active);
         assert!(g.contains("a=d,d=i,i=7"), "stale placement deleted: {g:?}");
         assert!(active.is_empty());
+    }
+
+    #[test]
+    fn terminal_client_caps_returns_correct_values() {
+        use crate::protocol::CLIENT_PROTO;
+        let msg = terminal_client_caps(false);
+        match msg {
+            ClientMsg::ClientCaps { proto, client, touch, kitty_graphics } => {
+                assert_eq!(proto, CLIENT_PROTO);
+                assert_eq!(client, "terminal");
+                assert!(!touch);
+                assert!(!kitty_graphics);
+            }
+            _ => panic!("expected ClientCaps message"),
+        }
     }
 }
 

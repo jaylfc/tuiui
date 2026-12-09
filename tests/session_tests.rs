@@ -1,5 +1,5 @@
 use tuiui::chrome::DockKind;
-use tuiui::session::{SessionCore, ClientMsg};
+use tuiui::session::{SessionCore, ClientMsg, ClientCapsInfo};
 use tuiui::config::{AppEntry, Config};
 use tuiui::geometry::Point;
 
@@ -841,4 +841,62 @@ fn frame_flags_carry_client_proto() {
     let flags = core.frame_flags();
     assert_eq!(flags.proto, tuiui::protocol::CLIENT_PROTO);
     assert_eq!(tuiui::protocol::CLIENT_PROTO, 1);
+}
+
+/// Test that applying `ClientMsg::ClientCaps` stores caps and the accessor reports them.
+#[test]
+fn client_caps_stored_and_retrieved() {
+    let mut core = SessionCore::new(80, 24, Config::default());
+    core.apply(ClientMsg::ClientCaps {
+        proto: 1,
+        client: "pocketcommander".into(),
+        touch: true,
+        kitty_graphics: true,
+    });
+    let caps = core.client_caps();
+    assert_eq!(caps.proto, 1);
+    assert_eq!(caps.client, "pocketcommander");
+    assert!(caps.touch);
+    assert!(caps.kitty_graphics);
+    core.shutdown();
+}
+
+/// Test that a client string with a newline and 100 chars is stored without the newline
+/// and at most 64 chars.
+#[test]
+fn client_caps_sanitises_long_name_with_newline() {
+    let mut core = SessionCore::new(80, 24, Config::default());
+    let name_with_newline = format!("{}\n", "a".repeat(100));
+    core.apply(ClientMsg::ClientCaps {
+        proto: 1,
+        client: name_with_newline,
+        touch: false,
+        kitty_graphics: false,
+    });
+    let caps = core.client_caps();
+    let client_client = &caps.client;
+    // No newline should be present
+    assert!(!client_client.contains('\n'), "client name should not contain newline");
+    // Should be at most 64 chars
+    assert_eq!(client_client.chars().count(), 64, "client name should be capped at 64 chars: {:?}", client_client);
+    core.shutdown();
+}
+
+/// Test that after the detach/takeover path the accessor is back to Default.
+#[test]
+fn client_caps_reset_after_detach() {
+    let mut core = SessionCore::new(80, 24, Config::default());
+    // First attach a client with caps
+    core.apply(ClientMsg::ClientCaps {
+        proto: 1,
+        client: "pocketcommander".into(),
+        touch: true,
+        kitty_graphics: true,
+    });
+    assert_eq!(core.client_caps().client, "pocketcommander");
+    // Simulate detach/takeover
+    core.apply(ClientMsg::DetachClient);
+    // Accessor should be back to Default
+    assert_eq!(core.client_caps(), &ClientCapsInfo::default());
+    core.shutdown();
 }
