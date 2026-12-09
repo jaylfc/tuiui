@@ -487,6 +487,11 @@ pub struct SessionCore {
     /// Set when the user clicks the menubar quit button; polled by the loop.
     /// In daemon mode this means "detach", not "shut down".
     quit: bool,
+    /// Why the attached client is being detached: `Some("takeover")` when
+    /// another client took over via `tuiui attach --takeover`, `None` for a
+    /// normal user detach. Shipped in `Flags::detach_reason` on the final
+    /// frame; cleared together with `quit` by [`clear_quit`](Self::clear_quit).
+    detach_reason: Option<String>,
     /// Set by `ClientMsg::Shutdown` — the daemon should exit and kill all apps.
     shutdown: bool,
     /// Set by `ClientMsg::Reload` — the daemon should restart the frontend only,
@@ -592,6 +597,7 @@ impl SessionCore {
             drag_armed: false,
             cursor: Point::new(w / 2, h / 2),
             quit: false,
+            detach_reason: None,
             shutdown: false,
             reload: false,
             launcher,
@@ -1337,6 +1343,7 @@ impl SessionCore {
     /// so the next client doesn't immediately detach again.
     pub fn clear_quit(&mut self) {
         self.quit = false;
+        self.detach_reason = None;
         self.switch_to = None;
     }
 
@@ -1505,6 +1512,12 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// Whether the user has requested quit (Exit from the power menu).
     /// The render loop polls this each tick and exits when it returns `true`.
     pub fn quit_requested(&self) -> bool { self.quit }
+
+    /// Why the client is being detached: `Some("takeover")` for a takeover,
+    /// `None` for a normal user detach.
+    pub fn detach_reason(&self) -> Option<String> {
+        self.detach_reason.clone()
+    }
 
     /// Whether the top-right power menu (dropdown or confirm dialog) is open.
     pub fn power_menu_open(&self) -> bool { self.power_menu.is_open() }
@@ -2154,7 +2167,10 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::LaunchWarnNo => self.launch_warn.cancel(),
             ClientMsg::Shutdown => self.shutdown = true,
             ClientMsg::Reload => self.reload = true,
-            ClientMsg::DetachClient => self.quit = true,
+            ClientMsg::DetachClient => {
+                self.quit = true;
+                self.detach_reason = Some("takeover".to_string());
+            }
             ClientMsg::AttachStatus => {}
             ClientMsg::ClientCaps { kitty_graphics, .. } => {
                 crate::dbg_log(&format!("client caps: kitty_graphics={kitty_graphics}"));
@@ -3741,6 +3757,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             detach: self.quit_requested(),
             reload: self.reload_requested(),
             app_area: self.app_mouse_area(),
+            detach_reason: self.detach_reason(),
         }
     }
 

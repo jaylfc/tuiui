@@ -73,7 +73,7 @@ pub struct ImageBlob {
 /// against a newer `Flags` can still parse frames from an older daemon (missing
 /// fields default to `false`) instead of dropping every frame and rendering a
 /// blank desktop.
-#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct Flags {
     /// The daemon's client protocol version ([`CLIENT_PROTO`]). 0 (the serde
@@ -106,6 +106,11 @@ pub struct Flags {
     pub desktop_editing: bool,
     /// The daemon asked the client to detach (e.g. the Quit button was clicked).
     pub detach: bool,
+    /// Why the daemon asked this client to detach: `Some("takeover")` when another
+    /// client took over (`tuiui attach --takeover`), `None` for a normal user
+    /// detach. Serialized only when set, so older peers never see the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detach_reason: Option<String>,
     /// The daemon is reloading the frontend; the client should reconnect (not
     /// fully detach). Apps stay alive in the apphost.
     pub reload: bool,

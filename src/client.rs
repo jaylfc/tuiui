@@ -26,6 +26,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The line a taken-over client prints to stderr after restoring its terminal.
+/// `None` for any other detach reason, which keeps the existing silent exit.
+pub fn takeover_message(reason: Option<&str>) -> Option<&'static str> {
+    (reason == Some("takeover")).then_some(
+        "tuiui moved to another terminal; run `tuiui open` to bring it back",
+    )
+}
+
 /// Attach to the daemon over `stream` and run until the user detaches.
 pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
     let term = Terminal::enter()?;
@@ -85,7 +93,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                     }
                     Ok(_) => {
                         if let Ok(mut msg) = serde_json::from_slice::<FrameMsg>(line.trim_ascii()) {
-                            *flags.lock().unwrap() = msg.flags;
+                            *flags.lock().unwrap() = msg.flags.clone();
                             if let Some(text) = msg.clipboard.take() {
                                 // OSC 52: set the host terminal's clipboard
                                 // (Ghostty/Kitty/WezTerm; forwarded over ssh).
@@ -140,7 +148,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
             break;
         }
         if event::poll(Duration::from_millis(16))? {
-            let f = *flags.lock().unwrap();
+            let f = flags.lock().unwrap().clone();
             match event::read()? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -401,6 +409,13 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
     // Detach: dropping `term` restores the screen; dropping the socket signals
     // the daemon, which keeps the session alive.
     drop(term);
+    // A taken-over client says where tuiui went after leaving raw mode and the
+    // alternate screen (printing earlier would swallow the line). A normal user
+    // detach stays silent and exits as before.
+    let reason = flags.lock().unwrap().detach_reason.clone();
+    if let Some(line) = takeover_message(reason.as_deref()) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
     if let Some(spec) = switch.lock().unwrap().take() {
         return Ok(ClientExit::Switch(spec));
     }

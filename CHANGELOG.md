@@ -10,6 +10,9 @@ carry user-visible feature work and the occasional breaking config change.
 - **Client handshake**: `ClientMsg::ClientCaps` gains `proto`, `client` and `touch`, and every daemon frame reports `Flags.proto`, so a native phone client can tell which daemon protocol it talks to.
 - **`tuiui open`**: start the daemon if needed, then attach, taking over from
   any client attached elsewhere (desk-to-phone hand-off).
+  The terminal it took over from restores its screen and prints `tuiui moved
+  to another terminal; run tuiui open to bring it back` (a new
+  `Flags.detach_reason`, sent only on a takeover).
 
 ### Fixed
 - **The Shell app opens your login shell** (read from passwd) when `$SHELL` is
