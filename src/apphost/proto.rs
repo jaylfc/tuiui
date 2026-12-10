@@ -37,6 +37,23 @@ pub enum HostReq {
     /// skips unparseable lines), so callers MUST check the roster `proto >= 4`
     /// before sending it or they will wait forever.
     ReadText { req_id: u64, app: u64, from: u32, count: u32 },
+    /// (v5+) Replace the program running inside `app`'s PTY without changing
+    /// its `AppId`, so the daemon window, its position, label and dock entry
+    /// all survive. `cmd`/`args`/`cwd` of `None` reuse the app's previous
+    /// launch values. The apphost spawns the new child first and only swaps it
+    /// in once the spawn succeeds, so the slot never appears dead; on failure
+    /// the old child is untouched and `HostEvt::SpawnFailed` is sent instead.
+    /// Replies with `HostEvt::Respawned` (only to the requesting connection).
+    Respawn {
+        req_id: u64,
+        app: u64,
+        #[serde(default)]
+        cmd: Option<String>,
+        #[serde(default)]
+        args: Option<Vec<String>>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
 }
 
 /// Most lines one `ReadText` reply carries; larger `count`s are clamped.
@@ -70,7 +87,14 @@ pub struct ImgBlob {
 /// pre-v4 apphost skips the unknown request variant (`recv` skips
 /// unparseable lines) and never answers, so callers must check the roster
 /// `proto >= 4` before sending `ReadText` or they will wait forever.
-pub const PROTO_VERSION: u32 = 4;
+///
+/// v5: adds `HostReq::Respawn` / `HostEvt::Respawned`: replace an app's child
+/// process in place under the same `AppId`, so its window, position, label
+/// and dock entry all survive. Purely additive, `MIN_COMPAT` stays put — the
+/// daemon never sends `Respawn`, and an older apphost skips the unparseable
+/// request line, so nothing breaks. An older daemon never sees `Respawned`
+/// because it is sent only to the requesting connection.
+pub const PROTO_VERSION: u32 = 5;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -157,6 +181,10 @@ pub enum HostEvt {
         #[serde(default)]
         pid: Option<u32>,
     },
+    /// (v5+) Reply to `HostReq::Respawn`: the child was swapped in place under
+    /// the same `AppId`; `pid` is the new child's OS pid (`None` if the
+    /// platform can't report one). Sent only to the requesting connection.
+    Respawned { req_id: u64, app: u64, #[serde(default)] pid: Option<u32> },
     /// Reply to `HostReq::ListApps`.
     AppList { apps: Vec<AppListEntry> },
     /// (v4+) Reply to `HostReq::ReadText`: plain text lines (trailing spaces
@@ -297,6 +325,12 @@ mod tests {
             HostReq::Watch { apps: vec![4, 5] },
             HostReq::Watch { apps: vec![] },
             HostReq::ReadText { req_id: 5, app: 3, from: 10, count: 50 },
+            // (v5+) Respawn with all fields present.
+            HostReq::Respawn { req_id: 9, app: 3, cmd: Some("sh".into()), args: Some(vec!["-c".into(), "sleep 5".into()]), cwd: Some("/tmp".into()) },
+            // (v5+) Respawn with everything omitted: serde must default each
+            // Option to None (an old client that predates these fields sends
+            // exactly this shape).
+            HostReq::Respawn { req_id: 10, app: 3, cmd: None, args: None, cwd: None },
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();
@@ -315,6 +349,42 @@ mod tests {
         let mut r = std::io::BufReader::new(&buf[..]);
         let back: HostEvt = recv(&mut r).unwrap().unwrap();
         assert_eq!(format!("{m:?}"), format!("{back:?}"));
+    }
+
+    #[test]
+    fn respawn_defaults_missing_fields_and_respawned_round_trips() {
+        // An old client that predates the cmd/args/cwd fields sends a Respawn
+        // without them; a v5 frontend must default each to None.
+        let legacy = br#"{"Respawn":{"req_id":1,"app":2}}
+"#;
+        let mut r = std::io::BufReader::new(&legacy[..]);
+        match recv::<HostReq, _>(&mut r).unwrap().unwrap() {
+            HostReq::Respawn { req_id, app, cmd, args, cwd } => {
+                assert_eq!((req_id, app), (1, 2));
+                assert_eq!((cmd, args, cwd), (None, None, None));
+            }
+            other => panic!("expected Respawn, got {other:?}"),
+        }
+        // Respawned round-trips, including a legacy reply that omits pid.
+        let evt = HostEvt::Respawned { req_id: 9, app: 3, pid: Some(777) };
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &evt).unwrap();
+        let mut r = std::io::BufReader::new(&buf[..]);
+        match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
+            HostEvt::Respawned { req_id, app, pid } => {
+                assert_eq!((req_id, app, pid), (9, 3, Some(777)));
+            }
+            _ => panic!("wrong variant"),
+        }
+        let legacy = br#"{"Respawned":{"req_id":1,"app":2}}
+"#;
+        let mut r = std::io::BufReader::new(&legacy[..]);
+        match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
+            HostEvt::Respawned { req_id, app, pid } => {
+                assert_eq!((req_id, app, pid), (1, 2, None));
+            }
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

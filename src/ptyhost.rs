@@ -430,6 +430,11 @@ impl AppInstance {
         self.spawned_at
     }
 
+    /// The PTY/emulator size this instance is running at, in cells.
+    pub fn dims(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
     /// Lock and return this app's captured Kitty-graphics state (placements +
     /// decoded images), for the session to turn into image placements.
     pub fn graphics(&self) -> std::sync::MutexGuard<'_, crate::kittygfx::GraphicsState> {
