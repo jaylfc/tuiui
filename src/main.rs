@@ -8,6 +8,8 @@
 //!   first, like `tmux attach -d`).
 //! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
 //! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
+//! - `tuiui send <id> [--enter] [--keys] [--] <text>` inject input into a hosted
+//!   app, like `tmux send-keys` (plain text, bracketed paste, or key names).
 //! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
@@ -77,6 +79,7 @@ fn main() -> std::io::Result<()> {
         Some("kill-app") => kill_app(&rest),
         Some("ps") => ps(&rest),
         Some("text") => text(&rest),
+        Some("send") => send(&rest),
         Some("view") => match tuiui::viewer::parse_args(&rest) {
             Ok(opts) => std::process::exit(tuiui::viewer::run(opts)?),
             Err(e) => {
@@ -724,6 +727,100 @@ fn text(args: &[String]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// `tuiui send <app-id> [--enter] [--keys] [--] <text...>`: inject input into a
+/// hosted app, like `tmux send-keys`. Connects to the apphost socket (as
+/// `tuiui text` does) and sends `HostReq::Input { app, bytes }`. Never touches
+/// the terminal; every read is bounded by a 3s timeout.
+///
+/// Plain mode: the text (words joined with spaces) is sent as UTF-8, wrapped in
+/// bracketed paste (`\x1b[200~` + text + `\x1b[201~`) when it contains a
+/// newline or is longer than 256 bytes. `--enter` appends `\r`.
+///
+/// Keys mode (`--keys`): each word is a key name (Enter, Tab, Esc, Space,
+/// BSpace, Up, Down, Left, Right, Home, End, PageUp, PageDown, C-<letter>,
+/// M-<char>). An unknown key name exits 2 without sending anything.
+fn send(args: &[String]) -> std::io::Result<()> {
+    use tuiui::apphost::proto::{recv, HostEvt, HostReq};
+    use tuiui::sendkeys::{encode, KeysMode};
+
+    let usage = || -> ! {
+        eprintln!("usage: tuiui send <app-id> [--enter] [--keys] [--] <text...>");
+        std::process::exit(2);
+    };
+
+    let mut app: Option<u64> = None;
+    let mut enter = false;
+    let mut keys = false;
+    let mut text: Vec<String> = Vec::new();
+    let mut after_dash_dash = false;
+    for a in args {
+        match a.as_str() {
+            "--enter" if !after_dash_dash => enter = true,
+            "--keys" if !after_dash_dash => keys = true,
+            "--" => after_dash_dash = true,
+            v if v.starts_with('-') && !after_dash_dash => usage(),
+            v => {
+                if app.is_none() {
+                    app = Some(v.parse::<u64>().unwrap_or_else(|_| {
+                        eprintln!("tuiui send: '{v}' is not a numeric app id");
+                        std::process::exit(2);
+                    }));
+                } else {
+                    text.push(v.into());
+                }
+            }
+        }
+    }
+    let Some(app) = app else { usage() };
+
+    let joined = text.join(" ");
+    let bytes = match encode(
+        &joined,
+        if keys {
+            KeysMode::Keys
+        } else {
+            KeysMode::Plain
+        },
+        enter,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("tuiui send: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    // The apphost must be running and the app must exist before anything is sent.
+    let (_, apps) = fetch_app_list()?;
+    if !apps.iter().any(|a| a.app == app) {
+        eprintln!("tuiui: no app {app}");
+        std::process::exit(1);
+    }
+
+    let json = args.iter().any(|a| a == "--json");
+    let path = tuiui::protocol::apphost_socket_path();
+    let mut s = UnixStream::connect(&path).unwrap_or_else(|_| {
+        eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+        std::process::exit(1);
+    });
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+    // Drain the on-connect roster so the connection is clean, then send Input.
+    let _ = recv::<HostEvt, _>(&mut r);
+    tuiui::apphost::proto::send(&mut s, &HostReq::Input { app, bytes })?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({ "app": app, "bytes": bytes.len() }))
+                .map_err(std::io::Error::other)?
+        );
+    } else {
+        println!("tuiui send: {} byte(s) to app {app}", bytes.len());
+    }
+    Ok(())
 }
 
 fn kill_app(args: &[String]) -> std::io::Result<()> {

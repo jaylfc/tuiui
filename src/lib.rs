@@ -50,6 +50,7 @@ pub mod claude;
 pub mod viewer;
 pub mod pslist;
 pub mod places;
+pub mod sendkeys;
 pub mod usershell;
 
 /// The crate version (from Cargo.toml).
