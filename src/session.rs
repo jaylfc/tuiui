@@ -4740,4 +4740,35 @@ mod tests {
         let origins: Vec<(i32, i32)> = images.iter().map(|p| (p.rect.x, p.rect.y)).collect();
         assert_eq!(origins, vec![(0, 0), (99, 29)]);
     }
+
+    /// (e) A window bound to an app is still present after the apphost respawns
+    /// the app in place and `reap_dead` runs: the slot never looks dead, so the
+    /// window, its position, label and dock entry all survive.
+    #[test]
+    fn respawned_app_window_survives_reap_dead() {
+        let mut core = SessionCore::new(80, 24, Config::load());
+        let aid = core
+            .apphost
+            .spawn("sh", &["-c".into(), "sleep 30".into()], None, 80, 24)
+            .unwrap();
+        let old_pid = core.apphost.pid(aid).expect("spawned app has a pid");
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        assert!(core.contents.contains_key(&win));
+        assert!(core.apphost.is_alive(aid), "app must be alive before respawn");
+        let new_pid = core
+            .apphost
+            .respawn(aid, None, None, None)
+            .unwrap()
+            .expect("respawned app has a pid");
+        assert_ne!(new_pid, old_pid, "respawn must start a new child");
+        assert!(core.apphost.is_alive(aid), "app must be alive after respawn");
+        core.reap_dead();
+        assert!(
+            core.contents.contains_key(&win),
+            "window bound to a respawned app must not be reaped"
+        );
+        assert_eq!(core.window_count(), 1);
+        core.apphost.kill(aid);
+    }
 }

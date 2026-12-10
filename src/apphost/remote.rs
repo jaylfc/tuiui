@@ -190,6 +190,10 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             // Reply to HostReq::ReadText; only the `tuiui text` CLI asks, on
             // its own connection, so the remote handle never expects one.
         }
+        HostEvt::Respawned { .. } => {
+            // Reply to HostReq::Respawn; only the `tuiui restart` CLI asks,
+            // on its own connection, so the remote handle never expects one.
+        }
         HostEvt::AppList { .. } => {
             // Reply to HostReq::ListApps (used by `tuiui ps` / `tuiui kill-app`).
             // The remote handle isn't the consumer — those CLI commands open a

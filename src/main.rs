@@ -8,6 +8,8 @@
 //!   first, like `tmux attach -d`).
 //! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
 //! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
+//! - `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]` replace an
+//!   app's program in place without losing its pane (apphost proto 5+).
 //! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
@@ -24,6 +26,7 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::time::Duration;
 use tuiui::protocol::socket_path;
 
@@ -77,6 +80,7 @@ fn main() -> std::io::Result<()> {
         Some("kill-app") => kill_app(&rest),
         Some("ps") => ps(&rest),
         Some("text") => text(&rest),
+        Some("restart") => restart(&rest),
         Some("view") => match tuiui::viewer::parse_args(&rest) {
             Ok(opts) => std::process::exit(tuiui::viewer::run(opts)?),
             Err(e) => {
@@ -172,7 +176,7 @@ fn main() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, launch, tile, theme, msg, service, --daemon)"
             );
             Ok(())
         }
@@ -726,6 +730,163 @@ fn text(args: &[String]) -> std::io::Result<()> {
     }
 }
 
+/// Outcome of `tuiui restart`, returned by `restart_inner` so both the CLI
+/// and tests can drive it without `std::process::exit` inside.
+#[derive(Debug)]
+enum RestartOutcome {
+    /// The app was respawned in place; `pid` is the new child's OS pid.
+    Restarted { app: u64, pid: Option<u32> },
+    /// The apphost replied `SpawnFailed`; `error` is its message.
+    SpawnFailed { error: String },
+    /// The running apphost is too old for restart.
+    TooOld { proto: u32 },
+    /// No apphost is running.
+    NoApphost,
+}
+
+/// The apphost protocol version required for `restart`; bumped together with
+/// [`crate::apphost::proto::PROTO_VERSION`].
+const RESPAWN_MIN_PROTO: u32 = 5;
+/// A fixed request id is fine here: `restart_inner` opens a short-lived
+/// connection and sends a single `Respawn`.
+const RESPAWN_REQ_ID: u64 = 1;
+
+/// `tuiui restart <app-id> [--cwd DIR] [--json] [-- <cmd> [args...]]` — core
+/// logic, separated from the CLI so tests can point it at a fake apphost.
+/// Never touches the terminal.
+fn restart_inner(args: &[String], path: &Path) -> std::io::Result<RestartOutcome> {
+    use tuiui::apphost::proto::{recv, send, HostEvt, HostReq};
+    let usage = || -> ! {
+        eprintln!("usage: tuiui restart <app-id> [--cwd DIR] [--json] [-- <cmd> [args...]]");
+        std::process::exit(2);
+    };
+    let mut app: Option<u64> = None;
+    let mut cwd: Option<String> = None;
+    let mut cmd: Option<String> = None;
+    let mut cmd_args: Vec<String> = Vec::new();
+    let mut saw_dash_dash = false;
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--cwd" => match rest.next() {
+                Some(v) => cwd = Some(v.clone()),
+                None => usage(),
+            },
+            "--json" => {}
+            "--" => {
+                saw_dash_dash = true;
+                break;
+            }
+            v => {
+                if app.is_some() {
+                    usage(); // one app id only
+                }
+                app = Some(v.parse().unwrap_or_else(|_| usage()));
+            }
+        }
+    }
+    if saw_dash_dash {
+        cmd = rest.next().map(|v| v.clone());
+        cmd_args = rest.cloned().collect();
+    }
+    let Some(app) = app else { usage() };
+    let s = match UnixStream::connect(path) {
+        Ok(s) => s,
+        // A missing apphost is a clear, expected failure: the user starts it
+        // with `tuiui`.
+        Err(_) => return Ok(RestartOutcome::NoApphost),
+    };
+    // One overall deadline: frames for other apps must not keep extending it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let arm = |s: &UnixStream| -> bool {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        !left.is_zero() && s.set_read_timeout(Some(left)).is_ok()
+    };
+    let timed_out = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
+    let mut r = std::io::BufReader::new(s.try_clone()?);
+    // The apphost sends Roster on every accepted connection before it answers
+    // commands; read it first to learn the protocol version.
+    let proto = match recv::<HostEvt, _>(&mut r) {
+        Ok(Some(HostEvt::Roster { proto, .. })) => proto,
+        Ok(_) => 0,
+        Err(e) if timed_out(&e) => return Ok(RestartOutcome::NoApphost),
+        Err(e) => return Err(e),
+    };
+    // A pre-v5 apphost skips Respawn and never answers: refuse up front.
+    if proto < RESPAWN_MIN_PROTO {
+        return Ok(RestartOutcome::TooOld { proto });
+    }
+    if !arm(r.get_ref()) {
+        return Ok(RestartOutcome::NoApphost);
+    }
+    send(
+        &mut r.get_mut(),
+        &HostReq::Respawn {
+            req_id: RESPAWN_REQ_ID,
+            app,
+            cmd,
+            args: if saw_dash_dash { Some(cmd_args) } else { None },
+            cwd,
+        },
+    )?;
+    loop {
+        if !arm(r.get_ref()) {
+            return Ok(RestartOutcome::NoApphost);
+        }
+        match recv::<HostEvt, _>(&mut r) {
+            Ok(Some(HostEvt::Respawned { req_id, app: a, pid }))
+                if req_id == RESPAWN_REQ_ID && a == app =>
+            {
+                return Ok(RestartOutcome::Restarted { app, pid });
+            }
+            Ok(Some(HostEvt::SpawnFailed { req_id, error }))
+                if req_id == RESPAWN_REQ_ID =>
+            {
+                return Ok(RestartOutcome::SpawnFailed { error });
+            }
+            Ok(Some(_)) => continue, // Frames for other apps, Gone, etc.
+            Ok(None) => return Ok(RestartOutcome::NoApphost),
+            Err(e) if timed_out(&e) => return Ok(RestartOutcome::NoApphost),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `tuiui restart <app-id> [--cwd DIR] [--json] [-- <cmd> [args...]]`:
+/// replace the program running in an app's pane without losing its window,
+/// position, label or dock entry. Needs an apphost speaking proto 5+.
+fn restart(args: &[String]) -> std::io::Result<()> {
+    let path = tuiui::protocol::apphost_socket_path();
+    match restart_inner(args, &path)? {
+        RestartOutcome::Restarted { app, pid } => {
+            let json = args.iter().any(|a| a == "--json");
+            if json {
+                let doc = serde_json::json!({ "app": app, "pid": pid });
+                println!("{}", serde_json::to_string(&doc).map_err(std::io::Error::other)?);
+            } else {
+                let pid_s = pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into());
+                println!("restarted app {app} (pid {pid_s})");
+            }
+        }
+        RestartOutcome::SpawnFailed { error } => {
+            eprintln!("tuiui restart: {error}");
+            std::process::exit(1);
+        }
+        RestartOutcome::TooOld { proto } => {
+            eprintln!(
+                "tuiui: the running app server is too old for restart (proto {proto}, needs {RESPAWN_MIN_PROTO}). \
+                 It updates the next time the app server starts, for example after tuiui kill (this closes all apps)."
+            );
+            std::process::exit(1);
+        }
+        RestartOutcome::NoApphost => {
+            eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
 fn kill_app(args: &[String]) -> std::io::Result<()> {
     use tuiui::apphost::proto::{send, HostReq};
     let target = match args.first().map(String::as_str) {
@@ -802,5 +963,44 @@ mod dispatch_tests {
         assert_eq!(parse_mode(&with_cmd("attach", &["--takeover".into()])), Some((false, true)));
         assert_eq!(parse_mode(&with_cmd("attach", &["-d".into()])), Some((false, true)));
         assert_eq!(parse_mode(&with_cmd("attach", &[])), Some((false, false)));
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::restart_inner;
+    use super::RestartOutcome;
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+    use tuiui::apphost::proto::{send, HostEvt};
+
+    /// (f) `tuiui restart` against an apphost reporting proto 4 exits with the
+    /// too-old message instead of sending `Respawn`.
+    #[test]
+    fn restart_refuses_pre_v5_apphost() {
+        let dir = tuiui::protocol::socket_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("apphost-restart-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        // Fake apphost: accept one connection, report proto 4, then go away.
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = send(
+                    &mut stream,
+                    &HostEvt::Roster { apps: vec![], proto: 4 },
+                );
+                let _ = stream.flush();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let outcome = restart_inner(&["999".into()], &path).expect("restart_inner must not IO-error");
+        match outcome {
+            RestartOutcome::TooOld { proto } => assert_eq!(proto, 4, "expected proto-4 too-old"),
+            other => panic!("expected TooOld {{ proto: 4 }}, got {other:?}"),
+        }
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -250,6 +250,13 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
             host.kill(AppId(app));
             None
         }
+        HostReq::Respawn { req_id, app, cmd, args, cwd } => {
+            let cwd_path = cwd.as_deref().map(std::path::Path::new);
+            Some(match host.respawn(AppId(app), cmd.as_deref(), args.as_deref(), cwd_path) {
+                Ok(pid) => HostEvt::Respawned { req_id, app, pid },
+                Err(e) => HostEvt::SpawnFailed { req_id, error: e.to_string() },
+            })
+        }
         HostReq::ReadText { req_id, app, from, count } => {
             let count = count.min(MAX_READ_LINES);
             let (lines, total) = host.read_text(AppId(app), from, count).unwrap_or_default();
