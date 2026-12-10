@@ -105,10 +105,13 @@ tuiui kill && tuiui     # restart the daemon onto the new build
 
 ### Updating tuiui in containers and servers
 
-The in-app updater and `install.sh` install to `~/.local/bin` (override with
-`TUIUI_BIN_DIR`, see `install.sh`), so a system-wide copy such as
-`/usr/local/bin/tuiui` is NOT updated by them. To refresh a system-wide copy,
-re-run the installer as root (or the owning user) with `TUIUI_BIN_DIR` set:
+`install.sh` installs to `~/.local/bin` unless `TUIUI_BIN_DIR` says
+otherwise, so running it again does NOT update a system-wide copy such as
+`/usr/local/bin/tuiui`. The in-app updater (Settings) replaces the binary
+where the running one lives, but a root-owned directory like `/usr/local/bin`
+is not writable by your user, so that update fails there. To refresh a
+system-wide copy, re-run the installer as root (or the owning user) with
+`TUIUI_BIN_DIR` set:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jaylfc/tuiui/main/install.sh | TUIUI_BIN_DIR=/usr/local/bin sh
