@@ -6,6 +6,8 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.2.17] - 2026-12-10
+
 ### Added
 - **Client handshake**: `ClientMsg::ClientCaps` gains `proto`, `client` and `touch`, and every daemon frame reports `Flags.proto`, so a native phone client can tell which daemon protocol it talks to.
 - **Daemon remembers the attached client**: the terminal client now announces itself (`client=terminal`, current protocol), and the daemon keeps the attached client's name, protocol and touch support (name sanitised, at most 64 characters), logs one `client: <name> proto=<n> touch=<b> kitty=<b>` line, and forgets them on detach or takeover.
