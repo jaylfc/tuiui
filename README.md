@@ -103,6 +103,20 @@ cargo install --git https://github.com/jaylfc/tuiui --force
 tuiui kill && tuiui     # restart the daemon onto the new build
 ```
 
+### Updating tuiui in containers and servers
+
+The in-app updater and `install.sh` install to `~/.local/bin` (override with
+`TUIUI_BIN_DIR`, see `install.sh`), so a system-wide copy such as
+`/usr/local/bin/tuiui` is NOT updated by them. To refresh a system-wide copy,
+re-run the installer as root (or the owning user) with `TUIUI_BIN_DIR` set:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jaylfc/tuiui/main/install.sh | TUIUI_BIN_DIR=/usr/local/bin sh
+```
+
+Then `tuiui reload` (apps keep running) picks up the release; check with
+`tuiui --version`.
+
 ### Run from a clone (for development)
 
 ```bash

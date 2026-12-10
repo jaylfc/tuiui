@@ -43,11 +43,34 @@ fn with_cmd(cmd: &str, rest: &[String]) -> Vec<String> {
     std::iter::once(cmd.to_string()).chain(rest.iter().cloned()).collect()
 }
 
+/// `tuiui --version`, `tuiui -V` and `tuiui version` print `tuiui <version>`;
+/// `tuiui version --json` also emits the client and apphost protocol versions.
+/// Runs before any config load, socket or terminal work.
+fn version(json: bool) -> std::io::Result<()> {
+    let ver = env!("CARGO_PKG_VERSION");
+    if json {
+        let doc = serde_json::json!({
+            "version": ver,
+            "client_proto": tuiui::protocol::CLIENT_PROTO,
+            "apphost_proto": tuiui::apphost::proto::PROTO_VERSION,
+        });
+        println!(
+            "{}",
+            serde_json::to_string(&doc).map_err(std::io::Error::other)?
+        );
+    } else {
+        println!("tuiui {ver}");
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
     match cmd.as_deref() {
+        Some("--version") | Some("-V") => version(false),
+        Some("version") => version(rest.iter().any(|a| a == "--json")),
         Some("--daemon") => server_exit(tuiui::daemon::run()),
         Some("--apphost") => server_exit(tuiui::apphost::server::run()),
         Some("kill") => kill(),
