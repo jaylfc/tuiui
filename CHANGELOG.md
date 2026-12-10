@@ -5,6 +5,7 @@ All notable changes to tuiui are recorded here. The project uses
 carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
+- **`tuiui --version`, `tuiui -V`, `tuiui version`**: print `tuiui <CARGO_PKG_VERSION>`; `tuiui version --json` prints `{"version":"x.y.z","client_proto":N,"apphost_proto":N}`.
 
 ## [0.2.17] - 2026-12-10
 
