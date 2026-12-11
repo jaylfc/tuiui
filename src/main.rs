@@ -21,7 +21,7 @@
 //! The daemon owns the windows and child processes and persists across client
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
 
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
@@ -68,9 +68,20 @@ fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
+    // Nothing touches the terminal or a socket before this point: no config
+    // load, no dbg_init, no terminal setup (those live inside attach/client).
+    // When stdin is not a TTY, bare `tuiui` / `open` / `attach` refuse to run
+    // (they need a real terminal); every other subcommand keeps working over
+    // sockets, which are all timeboxed (see fetch_app_list, send_and_drain,
+    // attach_status, text).
+    let stdin_is_tty = io::stdin().is_terminal();
     match cmd.as_deref() {
         Some("--version") | Some("-V") => version(false),
         Some("version") => version(rest.iter().any(|a| a == "--json")),
+        None | Some("open") | Some("attach") if !stdin_is_tty => {
+            eprintln!("tuiui: needs a terminal (stdin is not a TTY)");
+            std::process::exit(2);
+        }
         Some("--daemon") => server_exit(tuiui::daemon::run()),
         Some("--apphost") => server_exit(tuiui::apphost::server::run()),
         Some("kill") => kill(),

@@ -341,6 +341,7 @@ mod tests {
             alive,
             meta: Vec::new(),
             title: None,
+            cwd: None,
         }
     }
 

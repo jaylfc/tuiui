@@ -156,6 +156,11 @@ impl AppHost for LocalAppHost {
         self.apps.get(&id).map(|a| a.spawned_at())
     }
 
+    /// The directory the app was spawned in, if known.
+    fn cwd(&self, id: AppId) -> Option<std::path::PathBuf> {
+        self.apps.get(&id).and_then(|a| a.cwd().map(|p| p.to_path_buf()))
+    }
+
     fn launch_cmd(&self, id: AppId) -> Option<(String, Vec<String>)> {
         self.launch_cmd(id).map(|(c, a)| (c.to_string(), a.to_vec()))
     }

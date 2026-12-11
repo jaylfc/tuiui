@@ -84,6 +84,10 @@ pub trait AppHost: Send {
     /// `None` (the remote host doesn't surface this to its in-process callers).
     fn spawn_time(&self, _id: AppId) -> Option<std::time::Instant> { None }
 
+    /// The directory the app was spawned in, if the host knows it (default
+    /// `None`). Used by `tuiui ps --json` for the `cwd` column.
+    fn cwd(&self, _id: AppId) -> Option<std::path::PathBuf> { None }
+
     /// The original `cmd` + `args` used to launch the app, if the host tracks
     /// them. Default returns `None`. `LocalAppHost` returns them for apps it
     /// spawned; `RemoteAppHost` returns them for apps this frontend spawned

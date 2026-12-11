@@ -283,6 +283,7 @@ fn list_apps(host: &mut LocalAppHost) -> Vec<AppListEntry> {
             alive: host.is_alive(id),
             meta: host.meta(id).unwrap_or_default(),
             title: AppHost::title(host, id),
+            cwd: host.cwd(id).and_then(|p| p.to_str().map(String::from)),
         });
     }
     apps.sort_by_key(|a| a.app);

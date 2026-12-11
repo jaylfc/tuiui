@@ -2872,6 +2872,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     alive,
                     meta: Vec::new(),
                     title: None,
+                    cwd: None,
                 }
             })
             .collect();

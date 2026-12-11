@@ -111,6 +111,9 @@ pub struct AppInstance {
     /// Wall-clock instant the child was spawned. Used by the activity monitor to
     /// show how long each app has been running.
     spawned_at: Instant,
+    /// Directory the child was spawned in (the requested cwd, else the user's
+    /// home when none was given). Reported by `tuiui ps --json`.
+    cwd: Option<std::path::PathBuf>,
 }
 
 impl AppInstance {
@@ -153,13 +156,13 @@ impl AppInstance {
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
         // Start in the requested working directory, else the user's home.
-        match cwd {
+        let eff_cwd = match cwd {
+            Some(d) => Some(d.to_path_buf()),
+            None => dirs::home_dir().map(|p| p.to_path_buf()),
+        };
+        match &eff_cwd {
             Some(d) => builder.cwd(d),
-            None => {
-                if let Some(home) = dirs::home_dir() {
-                    builder.cwd(home);
-                }
-            }
+            None => {}
         }
 
         let child = pair
@@ -234,7 +237,7 @@ impl AppInstance {
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now() })
+        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), cwd: eff_cwd })
     }
 
     /// Bell rings since the last call (drained).
@@ -428,6 +431,11 @@ impl AppInstance {
     /// The wall-clock instant this instance was spawned.
     pub fn spawned_at(&self) -> Instant {
         self.spawned_at
+    }
+
+    /// The directory the child was spawned in, if known.
+    pub fn cwd(&self) -> Option<&std::path::Path> {
+        self.cwd.as_deref()
     }
 
     /// Lock and return this app's captured Kitty-graphics state (placements +
