@@ -539,7 +539,7 @@ mod tests {
         // Poll until the output has landed (total reaches the 200 lines).
         let mut got: Option<(Vec<String>, u32)> = None;
         for i in 0..100u64 {
-            send(&mut writer, &HostReq::ReadText { req_id: 100 + i, app, from: 0, count: 50 }).unwrap();
+            send(&mut writer, &HostReq::ReadText { req_id: 100 + i, app, from: 0, count: 50, from_end: false }).unwrap();
             if let Ok(HostEvt::Text { app: a, lines, total, .. }) = rx.recv_timeout(Duration::from_secs(2)) {
                 assert_eq!(a, app);
                 if total >= 200 {
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(lines, want, "lines 1..50 in order, from the oldest line");
 
         // Out of range: empty lines, real total, no error.
-        send(&mut writer, &HostReq::ReadText { req_id: 7, app, from: 1_000_000, count: 10 }).unwrap();
+        send(&mut writer, &HostReq::ReadText { req_id: 7, app, from: 1_000_000, count: 10, from_end: false }).unwrap();
         match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
             HostEvt::Text { req_id, lines, total: t, .. } => {
                 assert_eq!(req_id, 7);
@@ -567,10 +567,120 @@ mod tests {
         }
 
         // Unknown app: empty and total 0.
-        send(&mut writer, &HostReq::ReadText { req_id: 8, app: 9999, from: 0, count: 10 }).unwrap();
+        send(&mut writer, &HostReq::ReadText { req_id: 8, app: 9999, from: 0, count: 10, from_end: false }).unwrap();
         match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
             HostEvt::Text { req_id, app: a, lines, total } => {
                 assert_eq!((req_id, a, total), (8, 9999, 0));
+                assert!(lines.is_empty());
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        send(&mut writer, &HostReq::Shutdown).unwrap();
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// `ReadText` with `from_end` returns the last `count` lines ending at the
+    /// bottom of the screen, used by `tuiui capture`.
+    #[test]
+    fn loopback_read_text_from_end() {
+        use crate::apphost::proto::{send, HostEvt, HostReq};
+        use std::io::BufReader;
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let dir = DirGuard(std::env::temp_dir().join(format!("tuiui-rfe-{}-{nanos}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let path = dir.0.join("apphost.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use crate::apphost::LocalAppHost;
+            let local = Arc::new(Mutex::new(LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut r = BufReader::new(writer.try_clone().unwrap());
+        send(
+            &mut writer,
+            &HostReq::Spawn {
+                req_id: 1,
+                cmd: "sh".into(),
+                args: vec!["-c".into(), "seq 1 100; sleep 5".into()],
+                cwd: None,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop {
+            match crate::apphost::proto::recv::<HostEvt, _>(&mut r) {
+                Ok(Some(e @ (HostEvt::Spawned { .. } | HostEvt::Text { .. }))) => {
+                    let _ = tx.send(e);
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        });
+        let app = match rx.recv_timeout(Duration::from_secs(3)).expect("Spawned") {
+            HostEvt::Spawned { app, .. } => app,
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+
+        let mut total = 0u32;
+        for _ in 0..100 {
+            send(&mut writer, &HostReq::ReadText { req_id: 42, app, from: 0, count: 200, from_end: false }).unwrap();
+            if let Ok(HostEvt::Text { app: a, lines: _, total: t, .. }) = rx.recv_timeout(Duration::from_secs(2)) {
+                assert_eq!(a, app);
+                total = t;
+                if t >= 100 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(total >= 100, "scrollback never reached 100 lines, got {total}");
+
+        // Last 5 lines ending at the bottom: 96..100.
+        send(&mut writer, &HostReq::ReadText { req_id: 1, app, from: 0, count: 5, from_end: true }).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
+            HostEvt::Text { req_id, lines, .. } => {
+                assert_eq!(req_id, 1);
+                assert_eq!(lines, (96..=100).map(|n| n.to_string()).collect::<Vec<_>>(), "last 5 lines");
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        // Default-ish: at most the screen's rows (24) lines.
+        send(&mut writer, &HostReq::ReadText { req_id: 2, app, from: 0, count: 24, from_end: true }).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
+            HostEvt::Text { lines, total: t, .. } => {
+                assert!(t >= 100);
+                assert!(lines.len() <= 24, "at most rows lines, got {}", lines.len());
+                assert_eq!(lines.last(), Some(&"100".to_string()), "ends at the bottom of the screen");
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        // Unknown app: empty and total 0.
+        send(&mut writer, &HostReq::ReadText { req_id: 3, app: 9999, from: 0, count: 5, from_end: true }).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).expect("Text") {
+            HostEvt::Text { req_id, app: a, lines, total } => {
+                assert_eq!((req_id, a, total), (3, 9999, 0));
                 assert!(lines.is_empty());
             }
             other => panic!("expected Text, got {other:?}"),

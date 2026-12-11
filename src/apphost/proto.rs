@@ -36,7 +36,10 @@ pub enum HostReq {
     /// [`MAX_READ_LINES`]. A pre-v4 apphost skips this unknown variant (`recv`
     /// skips unparseable lines), so callers MUST check the roster `proto >= 4`
     /// before sending it or they will wait forever.
-    ReadText { req_id: u64, app: u64, from: u32, count: u32 },
+    /// (v5+) When `from_end` is set, return the last `count` lines ending at
+    /// the bottom of the screen instead of starting at `from` (`from` is
+    /// ignored). `#[serde(default)]` so a v4 peer sees a normal `ReadText`.
+    ReadText { req_id: u64, app: u64, from: u32, count: u32, #[serde(default)] from_end: bool },
 }
 
 /// Most lines one `ReadText` reply carries; larger `count`s are clamped.
@@ -70,7 +73,13 @@ pub struct ImgBlob {
 /// pre-v4 apphost skips the unknown request variant (`recv` skips
 /// unparseable lines) and never answers, so callers must check the roster
 /// `proto >= 4` before sending `ReadText` or they will wait forever.
-pub const PROTO_VERSION: u32 = 4;
+///
+/// v5: adds `HostReq::ReadText.from_end`: when set, return the last `count`
+/// lines ending at the bottom of the screen (used by `tuiui capture`).
+/// Purely additive via `#[serde(default)]`; `MIN_COMPAT` stays put. Callers
+/// must check `proto >= 5` before sending `from_end` or an older apphost will
+/// silently ignore it and return lines from `from` instead.
+pub const PROTO_VERSION: u32 = 5;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -296,7 +305,7 @@ mod tests {
             HostReq::Shutdown,
             HostReq::Watch { apps: vec![4, 5] },
             HostReq::Watch { apps: vec![] },
-            HostReq::ReadText { req_id: 5, app: 3, from: 10, count: 50 },
+            HostReq::ReadText { req_id: 5, app: 3, from: 10, count: 50, from_end: false },
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();
@@ -315,6 +324,23 @@ mod tests {
         let mut r = std::io::BufReader::new(&buf[..]);
         let back: HostEvt = recv(&mut r).unwrap().unwrap();
         assert_eq!(format!("{m:?}"), format!("{back:?}"));
+    }
+
+    #[test]
+    fn read_text_from_end_round_trips_and_defaults_false() {
+        let modern = HostReq::ReadText { req_id: 9, app: 2, from: 0, count: 5, from_end: true };
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &modern).unwrap();
+        let mut r = std::io::BufReader::new(&buf[..]);
+        let back: HostReq = recv(&mut r).unwrap().unwrap();
+        assert_eq!(format!("{modern:?}"), format!("{back:?}"));
+        // A peer that predates the field omits it; a v5 frontend defaults it.
+        let legacy = br#"{"ReadText":{"req_id":1,"app":2,"from":0,"count":5}}"#;
+        let mut r = std::io::BufReader::new(&legacy[..]);
+        match recv::<HostReq, _>(&mut r).unwrap().unwrap() {
+            HostReq::ReadText { from_end, .. } => assert!(!from_end, "missing from_end defaults to false"),
+            other => panic!("wrong variant {other:?}"),
+        }
     }
 
     #[test]

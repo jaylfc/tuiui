@@ -690,7 +690,7 @@ fn text(args: &[String]) -> std::io::Result<()> {
         std::process::exit(1);
     }
     send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] })?;
-    send(&mut r.get_mut(), &HostReq::ReadText { req_id: 1, app, from, count })?;
+    send(&mut r.get_mut(), &HostReq::ReadText { req_id: 1, app, from, count, from_end: false })?;
     loop {
         if !arm(r.get_ref()) {
             busy();
@@ -708,6 +708,166 @@ fn text(args: &[String]) -> std::io::Result<()> {
                         // e.g. piped into `head`: stop quietly.
                         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
                         Err(e) => return Err(e),
+                    }
+                }
+                return Ok(());
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                eprintln!("tuiui: apphost closed before replying");
+                std::process::exit(1);
+            }
+            Err(e) if timed_out(&e) => {
+                eprintln!("{}", tuiui::pslist::BUSY_HINT);
+                std::process::exit(1);
+            }
+                Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `tuiui capture <id> [--lines N] [--json]`: print the last N lines of an
+/// app's screen, ending at the bottom of the visible screen (default N = the
+/// app's rows), trailing blank lines trimmed. `--json` emits
+/// `{"app":id,"lines":[...]}`. Never touches the terminal; talks to the
+/// apphost socket directly, like `tuiui text` / `tuiui ps`. Needs an apphost
+/// speaking proto 5+.
+fn capture(args: &[String]) -> std::io::Result<()> {
+    use tuiui::apphost::proto::{recv, send, HostEvt, HostReq};
+    const READ_TEXT_MIN_PROTO: u32 = 5;
+    let usage = || -> ! {
+        eprintln!("usage: tuiui capture <app-id> [--lines N] [--json]");
+        std::process::exit(2);
+    };
+    let mut app: Option<u64> = None;
+    let mut line_count: Option<u32> = None;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--lines" => {
+                let v = it.next().unwrap_or_else(|| usage());
+                line_count = Some(v.parse().unwrap_or_else(|_| usage()));
+            }
+            "--json" => json = true,
+            v => {
+                if app.is_some() {
+                    usage(); // one app id only
+                }
+                app = Some(v.parse().unwrap_or_else(|_| usage()));
+            }
+        }
+    }
+    let Some(app) = app else { usage() };
+    let s = UnixStream::connect(tuiui::protocol::apphost_socket_path()).unwrap_or_else(|_| {
+        eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+        std::process::exit(1);
+    });
+    // One overall deadline: frames for other apps must not keep extending it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let arm = |s: &UnixStream| -> bool {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        !left.is_zero() && s.set_read_timeout(Some(left)).is_ok()
+    };
+    let busy = || -> ! {
+        eprintln!("{}", tuiui::pslist::BUSY_HINT);
+        std::process::exit(1);
+    };
+    if !arm(&s) {
+        busy();
+    }
+    let mut r = std::io::BufReader::new(s.try_clone()?);
+    let timed_out = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
+    let proto = match recv::<HostEvt, _>(&mut r) {
+        Ok(Some(HostEvt::Roster { proto, .. })) => proto,
+        Ok(_) => 0,
+        Err(e) if timed_out(&e) => {
+            eprintln!("{}", tuiui::pslist::BUSY_HINT);
+            std::process::exit(1);
+        }
+        Err(e) => return Err(e),
+    };
+    // A pre-v5 apphost ignores `from_end` and would return lines from `from`
+    // instead of the last N: refuse up front with a clear error.
+    if proto < READ_TEXT_MIN_PROTO {
+        eprintln!(
+            "tuiui: apphost speaks protocol v{proto}; 'capture' requires v{READ_TEXT_MIN_PROTO}+ \
+             (restart the app server to update it; this closes its apps)"
+        );
+        std::process::exit(1);
+    }
+    // Discover the app's row count for the default line count (the screen).
+    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] })?;
+    send(&mut r.get_mut(), &HostReq::ListApps)?;
+    let mut rows: Option<u32> = None;
+    let mut found = false;
+    loop {
+        if !arm(r.get_ref()) {
+            busy();
+        }
+        match recv::<HostEvt, _>(&mut r) {
+            Ok(Some(HostEvt::AppList { apps })) => {
+                for a in &apps {
+                    if a.app == app {
+                        rows = Some(a.rows as u32);
+                        found = true;
+                    }
+                }
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                eprintln!("tuiui: apphost closed before replying");
+                std::process::exit(1);
+            }
+            Err(e) if timed_out(&e) => {
+                eprintln!("{}", tuiui::pslist::BUSY_HINT);
+                std::process::exit(1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !found {
+        eprintln!("tuiui capture: no such app {app} (see `tuiui ps`)");
+        std::process::exit(1);
+    }
+    let count = line_count.unwrap_or_else(|| rows.unwrap_or(0));
+    send(
+        &mut r.get_mut(),
+        &HostReq::ReadText { req_id: 1, app, from: 0, count, from_end: true },
+    )?;
+    loop {
+        if !arm(r.get_ref()) {
+            busy();
+        }
+        match recv::<HostEvt, _>(&mut r) {
+            Ok(Some(HostEvt::Text { req_id: 1, lines, total, .. })) => {
+                if total == 0 {
+                    eprintln!("tuiui capture: no app {app} (see `tuiui ps`)");
+                    std::process::exit(1);
+                }
+                // Trim trailing blank lines so a mostly-empty screen prints
+                // as its real content rather than padding.
+                let mut lines = lines;
+                while let Some(last) = lines.last() {
+                    if last.is_empty() {
+                        lines.pop();
+                    } else {
+                        break;
+                    }
+                }
+                if json {
+                    let doc = serde_json::json!({ "app": app, "lines": lines });
+                    println!("{}", serde_json::to_string(&doc).map_err(std::io::Error::other)?);
+                } else {
+                    let mut out = std::io::stdout().lock();
+                    for l in &lines {
+                        match writeln!(out, "{l}") {
+                            Ok(()) => {}
+                            // e.g. piped into `head`: stop quietly.
+                            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 return Ok(());

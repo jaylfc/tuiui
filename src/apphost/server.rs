@@ -250,9 +250,9 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
             host.kill(AppId(app));
             None
         }
-        HostReq::ReadText { req_id, app, from, count } => {
+        HostReq::ReadText { req_id, app, from, count, from_end } => {
             let count = count.min(MAX_READ_LINES);
-            let (lines, total) = host.read_text(AppId(app), from, count).unwrap_or_default();
+            let (lines, total) = host.read_text(AppId(app), from, count, from_end).unwrap_or_default();
             Some(HostEvt::Text { req_id, app, lines, total })
         }
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),

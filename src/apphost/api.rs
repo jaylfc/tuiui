@@ -32,9 +32,11 @@ pub trait AppHost: Send {
 
     /// Plain text of lines `from..from+count` (0 = oldest scrollback line,
     /// through the end of the screen) plus the total line count. `None` for
-    /// an unknown app or a host without text access (the default).
-    fn read_text(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<String>, u32)> {
-        let _ = (id, from, count);
+    /// an unknown app or a host without text access (the default). When
+    /// `from_end` is set, return the last `count` lines ending at the bottom
+    /// of the screen instead (`from` is ignored).
+    fn read_text(&self, id: AppId, from: u32, count: u32, from_end: bool) -> Option<(Vec<String>, u32)> {
+        let _ = (id, from, count, from_end);
         None
     }
 

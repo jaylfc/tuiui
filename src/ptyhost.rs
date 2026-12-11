@@ -308,16 +308,23 @@ impl AppInstance {
     /// retained scrollback line (0) through the last screen row, plus the
     /// total line count. Independent of the display offset. Trailing spaces
     /// are trimmed and wide-char spacer cells skipped. `from` past the end
-    /// yields no lines (never an error).
-    pub fn read_text(&self, from: u32, count: u32) -> (Vec<String>, u32) {
+    /// yields no lines (never an error). When `from_end` is set, return the
+    /// last `count` lines ending at the bottom of the screen instead (`from`
+    /// is ignored).
+    pub fn read_text(&self, from: u32, count: u32, from_end: bool) -> (Vec<String>, u32) {
         use alacritty_terminal::grid::Dimensions;
         let t = self.term.lock().unwrap();
         let grid = t.grid();
         let total = grid.total_lines();
         let top = grid.topmost_line().0;
-        let end = (from as usize).saturating_add(count as usize).min(total);
+        let from = if from_end {
+            total.saturating_sub(count as usize)
+        } else {
+            from as usize
+        };
+        let end = from.saturating_add(count as usize).min(total);
         let mut lines = Vec::new();
-        for n in (from as usize)..end {
+        for n in from..end {
             let line = &grid[Line(top + n as i32)];
             let mut s = String::new();
             for x in 0..grid.columns() {
@@ -545,7 +552,7 @@ mod tests {
         let app = AppInstance::spawn("sh", &["-c".into(), "printf 'a\\tb'; sleep 5".into()], 20, 3, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let line = loop {
-            let (lines, _) = app.read_text(0, 50);
+            let (lines, _) = app.read_text(0, 50, false);
             if let Some(l) = lines.into_iter().find(|l| l.ends_with('b')) {
                 break l;
             }
