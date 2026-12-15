@@ -358,7 +358,8 @@ fn start(json: bool) -> std::io::Result<()> {
         return Ok(());
     }
     spawn_daemon()?;
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         if attach_status().is_some() {
             say(true, "tuiui: started");
             return Ok(());
