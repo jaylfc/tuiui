@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Fixed
+- **Scripted CLI never hangs or dumps**: every `tuiui` subcommand now bounds its socket reads and writes (3s), fails with one clear stderr line and a non-zero exit when no daemon or apphost answers (`launch`, `tile`, `theme`, `msg`, `reload` used to exit 0), and never prints a raw `Error: Os {..}` dump. Bare `tuiui`, `open`, `attach` and `view` with stdin not a TTY exit 2 up front with `needs a terminal`, before spawning or connecting. `tuiui ps --json` rows gain `name` (the label scripts should target) and `cwd` (the app's spawn directory; apphost protocol v5, additive).
+
 ### Added
 - **`tuiui start [--json]`**: start the daemon headless (no terminal, safe with stdin on /dev/null) and return once it answers, like `tmux new -d`. Idempotent: prints `tuiui: already running` if a daemon is up. Exits 1 if it is not ready within 5s. The daemon is now spawned in its own session (`setsid`).
 

@@ -21,17 +21,24 @@ pub struct LocalAppHost {
     /// (`tuiui ps`, the in-app panel) can display what was actually launched
     /// even after the `AppInstance`'s internal state changes.
     cmds: HashMap<AppId, (String, Vec<String>)>,
+    /// Working directory each app was spawned in (requested, else $HOME).
+    cwds: HashMap<AppId, String>,
     next: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), next: 1 }
     }
 
     /// The original `cmd` + `args` used to spawn the app, if known.
     pub fn launch_cmd(&self, id: AppId) -> Option<(&str, &[String])> {
         self.cmds.get(&id).map(|(c, a)| (c.as_str(), a.as_slice()))
+    }
+
+    /// The working directory the app was spawned in, if known.
+    pub fn cwd(&self, id: AppId) -> Option<&str> {
+        self.cwds.get(&id).map(String::as_str)
     }
 
     /// The requested terminal size for the app, if it has a snapshot.
@@ -76,6 +83,11 @@ impl AppHost for LocalAppHost {
         self.next += 1;
         self.apps.insert(id, app);
         self.cmds.insert(id, (cmd.to_string(), args.to_vec()));
+        // Mirror AppInstance::spawn: no cwd means the user's home.
+        let eff = cwd.map(Path::to_path_buf).or_else(dirs::home_dir);
+        if let Some(d) = eff {
+            self.cwds.insert(id, d.to_string_lossy().into_owned());
+        }
         Ok(id)
     }
 
@@ -146,6 +158,7 @@ impl AppHost for LocalAppHost {
         self.apps.remove(&id);
         self.meta.remove(&id);
         self.cmds.remove(&id);
+        self.cwds.remove(&id);
     }
 
     fn pid(&self, id: AppId) -> Option<u32> {

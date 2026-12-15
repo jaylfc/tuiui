@@ -383,3 +383,21 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
 - `tuiui kill-app <id>`: close one hosted app.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
+
+**No terminal, no waiting.** Only bare `tuiui`, `tuiui open`, `tuiui attach`
+and `tuiui view` are interactive: with stdin not a TTY they exit 2 at once with
+`tuiui: needs a terminal (stdin is not a TTY); use tuiui start / tuiui launch
+from scripts`, before spawning a daemon or connecting to anything. Every other
+subcommand reads and writes its sockets with a 3 second timeout, so it cannot
+hang.
+
+Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
+busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
+error or a missing terminal.
+
+`tuiui ps --json` prints `{"proto":N,"apps":[...]}`. Besides the existing keys
+(`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`, `rows`, `group`,
+`label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`) each
+row has `name`, the window label scripts should target (the label, else the
+dock group, else the command basename; never empty), and `cwd`, the directory
+the app was spawned in (`null` when the apphost predates protocol v5).

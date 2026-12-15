@@ -87,7 +87,7 @@ fn current_exe() -> io::Result<String> {
 
 /// Whether a usable systemd `--user` instance is available.
 fn has_user_systemd() -> bool {
-    match Command::new("systemctl")
+    match Command::new("systemctl").stdin(std::process::Stdio::null())
         .args(["--user", "show-environment"])
         .output()
     {
@@ -142,15 +142,15 @@ pub fn install() -> io::Result<()> {
             let domain = format!("gui/{uid}");
             let ps = path.to_string_lossy();
             // Replace any existing instance.
-            let _ = Command::new("launchctl")
+            let _ = Command::new("launchctl").stdin(std::process::Stdio::null())
                 .args(["bootout", &domain, &ps])
                 .status();
-            let st = Command::new("launchctl")
+            let st = Command::new("launchctl").stdin(std::process::Stdio::null())
                 .args(["bootstrap", &domain, &ps])
                 .status()?;
             if !st.success() {
                 // Older macOS fallback.
-                let _ = Command::new("launchctl").args(["load", "-w", &ps]).status();
+                let _ = Command::new("launchctl").stdin(std::process::Stdio::null()).args(["load", "-w", &ps]).status();
             }
             println!("tuiui: apphost service installed (launchd: {LAUNCHD_LABEL}).");
             Ok(())
@@ -161,10 +161,10 @@ pub fn install() -> io::Result<()> {
                 std::fs::create_dir_all(p)?;
             }
             std::fs::write(&path, systemd_unit(&exe, &env))?;
-            let _ = Command::new("systemctl")
+            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
                 .args(["--user", "daemon-reload"])
                 .status();
-            let st = Command::new("systemctl")
+            let st = Command::new("systemctl").stdin(std::process::Stdio::null())
                 .args(["--user", "enable", "--now", SYSTEMD_UNIT])
                 .status()?;
             if !st.success() {
@@ -207,7 +207,7 @@ pub fn uninstall() -> io::Result<()> {
         Backend::Launchd => {
             if let Some(path) = launchd_plist_path() {
                 let uid = unsafe { libc::getuid() };
-                let _ = Command::new("launchctl")
+                let _ = Command::new("launchctl").stdin(std::process::Stdio::null())
                     .args(["bootout", &format!("gui/{uid}"), &path.to_string_lossy()])
                     .status();
                 let _ = std::fs::remove_file(&path);
@@ -216,13 +216,13 @@ pub fn uninstall() -> io::Result<()> {
             Ok(())
         }
         Backend::Systemd => {
-            let _ = Command::new("systemctl")
+            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
                 .args(["--user", "disable", "--now", SYSTEMD_UNIT])
                 .status();
             if let Some(path) = systemd_unit_path() {
                 let _ = std::fs::remove_file(&path);
             }
-            let _ = Command::new("systemctl")
+            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
                 .args(["--user", "daemon-reload"])
                 .status();
             println!("tuiui: apphost service removed (systemd --user).");
@@ -263,7 +263,7 @@ pub fn ensure_started() -> bool {
             // `kickstart` starts the agent if it isn't running (and is a no-op if
             // it already is). No `-k`, so a running apphost is left untouched.
             matches!(
-                Command::new("launchctl").args(["kickstart", &label]).status(),
+                Command::new("launchctl").stdin(std::process::Stdio::null()).args(["kickstart", &label]).status(),
                 Ok(s) if s.success()
             )
         }
@@ -275,7 +275,7 @@ pub fn ensure_started() -> bool {
                 return false;
             }
             matches!(
-                Command::new("systemctl").args(["--user", "start", SYSTEMD_UNIT]).status(),
+                Command::new("systemctl").stdin(std::process::Stdio::null()).args(["--user", "start", SYSTEMD_UNIT]).status(),
                 Ok(s) if s.success()
             )
         }
@@ -310,7 +310,7 @@ pub fn status() -> io::Result<()> {
             if let Some(p) = systemd_unit_path() {
                 println!("  unit:     {} (installed: {})", p.display(), p.exists());
             }
-            let _ = Command::new("systemctl")
+            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
                 .args(["--user", "--no-pager", "status", SYSTEMD_UNIT])
                 .status();
         }
