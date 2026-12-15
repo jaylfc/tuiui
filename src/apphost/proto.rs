@@ -70,7 +70,11 @@ pub struct ImgBlob {
 /// pre-v4 apphost skips the unknown request variant (`recv` skips
 /// unparseable lines) and never answers, so callers must check the roster
 /// `proto >= 4` before sending `ReadText` or they will wait forever.
-pub const PROTO_VERSION: u32 = 4;
+///
+/// v5: adds `AppListEntry.cwd`, the app's spawn working directory, so
+/// `tuiui ps --json` can report where each app was launched from. Additive
+/// (`#[serde(default)]`), `MIN_COMPAT` stays put.
+pub const PROTO_VERSION: u32 = 5;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -99,6 +103,9 @@ pub struct AppListEntry {
     pub cmd: String,
     pub args: Vec<String>,
     pub pid: Option<u32>,
+    /// The app's spawn working directory, if the apphost knows it (v5+).
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub cols: i32,
     pub rows: i32,
     pub age_secs: u64,

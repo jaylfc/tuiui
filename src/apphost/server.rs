@@ -277,6 +277,7 @@ fn list_apps(host: &mut LocalAppHost) -> Vec<AppListEntry> {
             cmd,
             args,
             pid: host.pid(id),
+            cwd: host.cwd(id),
             cols,
             rows,
             age_secs,

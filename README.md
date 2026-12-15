@@ -154,6 +154,15 @@ tuiui theme nord           # switch theme
 tuiui msg '"MaximizeFocused"'   # raw control message (ClientMsg JSON)
 ```
 
+Socket-driven commands (`ps`, `ps --json`, `launch`, `tile`, `theme`, `msg`,
+`kill`, `reload`, `kill-app`, `text`, `places`, `service`, `version`) never
+touch the terminal and every socket call carries a timeout, so they script
+cleanly from SSH / `incus exec` / cron where stdin is not a TTY. The terminal
+commands (`tuiui`, `tuiui open`, `tuiui attach`) require a TTY and exit `2`
+with `tuiui: needs a terminal (stdin is not a TTY)` otherwise. `ps --json`
+rows carry `name` (dock label) and `cwd` (spawn directory). See
+[docs/protocol.md](docs/protocol.md) for exit codes and the scripting contract.
+
 Detach with **`Ctrl+Space` then `q`** (apps keep running); to fully stop, **shut
 down** from the top-right host-name menu (`▾`), `tuiui kill`, or `Ctrl+Space` then
 `Q`. That same menu also has **Restart** (reload the UI, apps stay alive — see

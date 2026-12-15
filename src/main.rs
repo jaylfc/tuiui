@@ -21,7 +21,7 @@
 //! The daemon owns the windows and child processes and persists across client
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
 
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
@@ -68,6 +68,17 @@ fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
+
+    // Bare `tuiui`, `tuiui open` and `tuiui attach` drive a live terminal
+    // (they call `attach` -> `Terminal::enter`), so they require stdin to be a
+    // TTY. Everything else is socket-driven (`ps`, `msg`, `launch`, …) and must
+    // not touch or wait on the terminal, so it is allowed to run without one.
+    let attach_like = matches!(cmd.as_deref(), None | Some("open") | Some("attach"));
+    if attach_like && !io::stdin().is_terminal() {
+        eprintln!("tuiui: needs a terminal (stdin is not a TTY)");
+        std::process::exit(2);
+    }
+
     match cmd.as_deref() {
         Some("--version") | Some("-V") => version(false),
         Some("version") => version(rest.iter().any(|a| a == "--json")),

@@ -41,8 +41,14 @@ pub struct PsRow {
     /// from the app's title, else the app's title (Claude glyph stripped),
     /// else the group.
     pub label: String,
+    /// Window title / label shown in the dock — the `ps --json` `name`
+    /// field, reused from the dock `label` (which itself derives from
+    /// `app_title` where the app set an OSC title).
+    pub name: String,
     /// The app's raw OSC 0/2 title, if it set one.
     pub app_title: Option<String>,
+    /// The app's spawn working directory, if the apphost recorded it (v5+).
+    pub cwd: Option<String>,
     pub user_renamed: bool,
     /// A desktop window exists for the app (it stored window metadata).
     pub on_desktop: bool,
@@ -96,8 +102,10 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 cols: a.cols,
                 rows: a.rows,
                 group,
+                name: label.clone(),
                 label,
                 app_title: a.title.clone(),
+                cwd: a.cwd.clone(),
                 user_renamed: meta.as_ref().map(|m| m.user_renamed).unwrap_or(false),
                 on_desktop: meta.is_some(),
                 minimized: meta.as_ref().map(|m| m.minimized).unwrap_or(false),
@@ -134,6 +142,7 @@ mod tests {
             alive: true,
             meta: meta.as_bytes().to_vec(),
             title: title.map(str::to_string),
+            cwd: None,
         }
     }
 
@@ -183,5 +192,26 @@ mod tests {
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["proto"], 3);
         assert!(v["apps"].is_array());
+    }
+
+    #[test]
+    fn rows_name_reuses_dock_label() {
+        // `name` is the dock label (derived from `label`/`app_title`).
+        let out = rows(&[entry(3, "claude", META, Some("✳ Session x"))], |_| None);
+        assert_eq!(out[0].name, "Renamed");
+        // Falls back to group when there is no label.
+        let out = rows(&[entry(2, "btop", "", None)], |_| None);
+        assert_eq!(out[0].name, "btop");
+    }
+
+    #[test]
+    fn rows_carries_spawn_cwd() {
+        let mut e = entry(5, "claude", "", Some("Session x"));
+        e.cwd = Some("/home/taos/proj".into());
+        let out = rows(&[e], |_| None);
+        assert_eq!(out[0].cwd.as_deref(), Some("/home/taos/proj"));
+        // cwd is None when the apphost did not record one.
+        let out = rows(&[entry(1, "sh", "", None)], |_| None);
+        assert_eq!(out[0].cwd, None);
     }
 }

@@ -368,3 +368,59 @@ that a slow client's writes stall the daemon's render loop.
 On a write error the client is dropped: `if writer.write_all(&buf).is_err() {
 return; }` (`src/daemon.rs:serve_client`), `serve_client` ends, the session and
 its apps keep running, and the client may re-attach (section 10).
+
+## 13. Scripting tuiui
+
+The socket-driven CLI subcommands (`ps`, `kill-app`, `text`, `view`, `launch`,
+`tile`, `theme`, `msg`, `kill`, `reload`, `places`, `service`, `version`) are
+safe to script from non-interactive contexts (SSH, `incus exec`, `su -c`,
+cron): none of them touch or wait on the terminal, and every socket connect or
+read carries a timeout (the 3s pattern used by `fetch_app_list`), so a
+non-responsive daemon or apphost fails fast instead of hanging.
+
+Exit codes:
+- `0` — success.
+- `1` — the daemon or apphost is not reachable, or the requested operation
+  failed (one clear line on `stderr`).
+- `2` — usage error (bad arguments) or, for the terminal-owning commands,
+  stdin is not a TTY.
+
+The terminal-owning commands (`tuiui` bare, `tuiui open`, `tuiui attach`)
+require stdin to be a terminal; without one they print
+
+```
+tuiui: needs a terminal (stdin is not a TTY)
+```
+
+to `stderr` and exit `2`. This is what makes `incus exec <ct> -- su - taos -c
+"tuiui ps"` return immediately instead of hanging: `ps` is socket-driven, so
+it does not need a TTY at all.
+
+`tuiui ps --json` emits a `{"proto":N,"apps":[...]}` document. Each row keeps
+the existing fields (`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`,
+`rows`, `group`, `label`, `app_title`, `user_renamed`, `on_desktop`,
+`minimized`, `claude`) and gains:
+- `name`: the window title / label shown in the dock (reuses `label`, which
+  derives from `app_title` where the app set an OSC title).
+- `cwd`: the app's spawn working directory, if the apphost recorded it
+  (protocol v5+; `null` when unknown).
+`state` stays `alive`/`dead` (from `alive`).
+
+See `src/pslist.rs` for the exact row shape and `src/main.rs:ps` for the CLI.
+
+There is no backpressure protocol and no frame queue. The render loop sends
+exactly one frame per tick (`std::thread::sleep(Duration::from_millis(16))` in
+`src/daemon.rs:serve_client`), and each frame is `comp.diff()` (every cell that
+differs from the last committed front buffer, `src/compositor.rs:diff`),
+serialised to one JSON line and written with a blocking `write_all`
+(`src/daemon.rs:serve_client`). After the write succeeds, `comp.commit()`
+promotes the back buffer to front (`src/compositor.rs:commit`), so the "last
+sent" state is always the latest state: if a slow client falls behind, the
+render loop blocks in `write_all` so no further frame is produced until the
+write completes, and the next `diff()` is taken against the last committed
+frame. No frames are queued or overwritten and no backlog builds; the cost is
+that a slow client's writes stall the daemon's render loop.
+
+On a write error the client is dropped: `if writer.write_all(&buf).is_err() {
+return; }` (`src/daemon.rs:serve_client`), `serve_client` ends, the session and
+its apps keep running, and the client may re-attach (section 10).
