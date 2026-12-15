@@ -91,6 +91,7 @@ pub fn run() -> std::io::Result<()> {
                 name: app.name.clone(),
                 command: app.command.clone(),
                 args: app.args.clone(),
+                cwd: None,
             });
         }
     } else {

@@ -146,7 +146,8 @@ tuiui kill-app <id|all>  # kill one (or every) hosted app
 tuiui kill       # shut the daemon down (closes all windows)
 
 # Control a running desktop from any shell (also how the AI assistant drives it):
-tuiui launch btop          # open a new window running btop
+tuiui launch btop          # open a new window running btop (prints `launched app <id>`)
+tuiui launch --cwd ~/src --name Seat --json claude  # start in a directory, name the window, print {"app":id,"pid":pid}
 tuiui places [--json]      # list places from the places_command hook (see Configuration)
 tuiui launch --place <id> btop   # run it in a place via the remote_launch hook
 tuiui tile                 # tile all windows into the grid

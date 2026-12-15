@@ -21,6 +21,7 @@
 //! The daemon owns the windows and child processes and persists across client
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -41,6 +42,61 @@ fn server_exit(r: std::io::Result<()>) -> std::io::Result<()> {
 /// included); `rest` has the subcommand stripped, so put it back.
 fn with_cmd(cmd: &str, rest: &[String]) -> Vec<String> {
     std::iter::once(cmd.to_string()).chain(rest.iter().cloned()).collect()
+}
+
+/// Options understood by `tuiui launch`. Flags are read only before the command:
+/// everything after it belongs to the child, even when it looks like a flag.
+#[derive(Debug, PartialEq, Eq)]
+struct LaunchOpts {
+    place: Option<String>,
+    cwd: Option<String>,
+    name: Option<String>,
+    json: bool,
+    command: String,
+    args: Vec<String>,
+}
+
+impl LaunchOpts {
+    /// The window/dock name: explicit `--name`, else the command's basename.
+    fn window_name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| {
+            self.command.rsplit('/').next().unwrap_or(&self.command).to_string()
+        })
+    }
+}
+
+fn parse_launch_args(argv: &[String]) -> Result<LaunchOpts, ()> {
+    let mut place = None;
+    let mut cwd = None;
+    let mut name = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let flag = argv[i].as_str();
+        match flag {
+            "--place" | "--cwd" | "--name" => {
+                i += 1;
+                let Some(value) = argv.get(i) else { return Err(()) };
+                match flag {
+                    "--place" => place = Some(value.clone()),
+                    "--cwd" => cwd = Some(value.clone()),
+                    _ => name = Some(value.clone()),
+                }
+            }
+            "--json" => json = true,
+            _ => break,
+        }
+        i += 1;
+    }
+    let Some(command) = argv.get(i) else { return Err(()) };
+    Ok(LaunchOpts {
+        place,
+        cwd,
+        name,
+        json,
+        command: command.clone(),
+        args: argv[i + 1..].to_vec(),
+    })
 }
 
 /// `tuiui --version`, `tuiui -V` and `tuiui version` print `tuiui <version>`;
@@ -110,44 +166,55 @@ fn main() -> std::io::Result<()> {
         },
         Some("places") => places(&rest),
         Some("launch") => {
-            let mut rest = std::env::args().skip(2).peekable();
-            let mut place: Option<String> = None;
-            if rest.peek().map(String::as_str) == Some("--place") {
-                rest.next();
-                match rest.next() {
-                    Some(id) => place = Some(id),
-                    None => {
-                        eprintln!("usage: tuiui launch [--place <id>] <command> [args…]");
-                        std::process::exit(2);
-                    }
+            let argv: Vec<String> = std::env::args().skip(2).collect();
+            let opts = match parse_launch_args(&argv) {
+                Ok(opts) => opts,
+                Err(()) => {
+                    eprintln!("usage: tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--json] <command> [args…]");
+                    std::process::exit(2);
                 }
+            };
+            // Snapshot before sending: the new app is an id absent from this roster.
+            let before: HashSet<u64> = fetch_app_list()?.1.into_iter().map(|a| a.app).collect();
+            let mut spawned = opts.command.clone();
+            let msg = if let Some(place) = opts.place.as_ref() {
+                let cfg = tuiui::config::Config::load();
+                let Some(template) = cfg.remote_launch else {
+                    eprintln!("tuiui launch --place: `remote_launch` is not set in config.toml");
+                    std::process::exit(1);
+                };
+                let Some((program, pargs)) =
+                    tuiui::places::remote_argv(&template, place, &opts.command, &opts.args)
+                else {
+                    eprintln!("tuiui launch --place: invalid place id or empty `remote_launch`");
+                    std::process::exit(1);
+                };
+                tuiui::dbg_log(&format!("launch --place {place}: {program} {pargs:?}"));
+                spawned = program.clone();
+                let name = if opts.name.is_some() {
+                    opts.window_name()
+                } else {
+                    format!("{} @ {place}", opts.window_name())
+                };
+                tuiui::session::ClientMsg::Launch {
+                    name,
+                    command: program,
+                    args: pargs,
+                    cwd: opts.cwd.clone(),
+                }
+            } else {
+                tuiui::session::ClientMsg::Launch {
+                    name: opts.window_name(),
+                    command: opts.command.clone(),
+                    args: opts.args.clone(),
+                    cwd: opts.cwd.clone(),
+                }
+            };
+            if !send_control(&msg)? {
+                eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+                std::process::exit(1);
             }
-            let Some(command) = rest.next() else {
-                eprintln!("usage: tuiui launch [--place <id>] <command> [args…]");
-                std::process::exit(2);
-            };
-            let args: Vec<String> = rest.collect();
-            let Some(place) = place else {
-                let name = command.rsplit('/').next().unwrap_or(&command).to_string();
-                return ctl(&tuiui::session::ClientMsg::Launch { name, command, args });
-            };
-            let cfg = tuiui::config::Config::load();
-            let Some(template) = cfg.remote_launch else {
-                eprintln!("tuiui launch --place: `remote_launch` is not set in config.toml");
-                std::process::exit(1);
-            };
-            let Some((program, pargs)) = tuiui::places::remote_argv(&template, &place, &command, &args)
-            else {
-                eprintln!("tuiui launch --place: invalid place id or empty `remote_launch`");
-                std::process::exit(1);
-            };
-            let base = command.rsplit('/').next().unwrap_or(&command);
-            tuiui::dbg_log(&format!("launch --place {place}: {program} {pargs:?}"));
-            ctl(&tuiui::session::ClientMsg::Launch {
-                name: format!("{base} @ {place}"),
-                command: program,
-                args: pargs,
-            })
+            report_launched_app(&spawned, &before, opts.json)
         }
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
         Some("theme") => match std::env::args().nth(2) {
@@ -189,6 +256,36 @@ fn ctl(msg: &tuiui::session::ClientMsg) -> std::io::Result<()> {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
     }
     Ok(())
+}
+
+/// Whether an apphost row is the app a `launch` just spawned. The daemon wraps
+/// a bare catalog CLI tool in `sh -lc`, so its argv still names the command.
+fn launch_cmd_matches(app: &tuiui::apphost::AppListEntry, command: &str) -> bool {
+    app.cmd == command
+        || (app.cmd == "sh" && app.args.iter().any(|a| a.contains(command)))
+}
+
+/// Poll the roster for up to 5 s for the new app and print its id. No terminal
+/// work: `send_control` has already woken an unattached daemon.
+fn report_launched_app(command: &str, before: &HashSet<u64>, json: bool) -> std::io::Result<()> {
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(100));
+        let (_, apps) = fetch_app_list()?;
+        if let Some(app) = apps
+            .iter()
+            .find(|a| !before.contains(&a.app) && launch_cmd_matches(a, command))
+        {
+            if json {
+                let doc = serde_json::json!({ "app": app.app, "pid": app.pid });
+                println!("{}", serde_json::to_string(&doc).map_err(std::io::Error::other)?);
+            } else {
+                println!("launched app {}", app.app);
+            }
+            return Ok(());
+        }
+    }
+    eprintln!("tuiui launch: no new app running {command} after 5s (see `tuiui ps`)");
+    std::process::exit(1);
 }
 
 /// Connect to the daemon and run a client. If `spawn_if_missing`, start a daemon
@@ -788,7 +885,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod dispatch_tests {
-    use super::with_cmd;
+    use super::{parse_launch_args, with_cmd};
     use tuiui::open_mode::parse_mode;
 
     // main strips the subcommand into `rest`; these pin that dispatch puts it back.
@@ -802,5 +899,52 @@ mod dispatch_tests {
         assert_eq!(parse_mode(&with_cmd("attach", &["--takeover".into()])), Some((false, true)));
         assert_eq!(parse_mode(&with_cmd("attach", &["-d".into()])), Some((false, true)));
         assert_eq!(parse_mode(&with_cmd("attach", &[])), Some((false, false)));
+    }
+
+    #[test]
+    fn launch_flags_are_parsed_before_the_command() {
+        let opts = parse_launch_args(&[
+            "--cwd".into(), "/tmp/project".into(),
+            "--name".into(), "My Seat".into(),
+            "--place".into(), "pi".into(),
+            "--json".into(),
+            "echo".into(), "--json".into(), "a b".into(),
+        ])
+        .expect("flags parse");
+        assert_eq!(opts.cwd.as_deref(), Some("/tmp/project"));
+        assert_eq!(opts.window_name(), "My Seat");
+        assert_eq!(opts.place.as_deref(), Some("pi"));
+        assert!(opts.json);
+        assert_eq!(opts.command, "echo");
+        assert_eq!(opts.args, vec!["--json", "a b"]);
+    }
+
+    #[test]
+    fn launch_args_after_the_command_pass_through_untouched() {
+        let opts = parse_launch_args(&["echo".into(), "--json".into(), "--cwd".into(), "/tmp".into()])
+            .expect("command parse");
+        assert!(!opts.json);
+        assert_eq!(opts.cwd, None);
+        assert_eq!(opts.window_name(), "echo");
+        assert_eq!(opts.command, "echo");
+        assert_eq!(opts.args, vec!["--json", "--cwd", "/tmp"]);
+    }
+
+    #[test]
+    fn launch_name_flag_sets_the_window_name() {
+        let opts = parse_launch_args(&["--name".into(), "My Seat".into(), "sh".into()])
+            .expect("name parse");
+        let mut core = tuiui::session::SessionCore::new(
+            80, 24,
+            tuiui::config::Config { apps: vec![], desktop_enabled: false, ..Default::default() },
+        );
+        core.apply(tuiui::session::ClientMsg::Launch {
+            name: opts.window_name(),
+            command: opts.command,
+            args: opts.args,
+            cwd: opts.cwd,
+        });
+        assert_eq!(core.focused_label_for_test(), "My Seat");
+        core.shutdown();
     }
 }

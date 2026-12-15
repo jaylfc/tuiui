@@ -24,6 +24,7 @@ fn find(buf: &tuiui::buffer::CellBuffer, s: &str) -> Option<(i32, i32)> {
 fn focused_pty_window_paints_its_text_cursor() {
     let mut core = SessionCore::new(80, 24, Config::default());
     core.apply(ClientMsg::Launch {
+        cwd: None,
         name: "cur".into(),
         command: "sh".into(),
         args: vec!["-c".into(), "printf 'zq'; sleep 5".into()],

@@ -138,7 +138,9 @@ Input:
 - `ScrollAt { p, lines }`: scroll the scrollback of the PTY window under `p`.
 
 Window ops:
-- `Launch { name, command, args }`: spawn a new PTY-backed app window.
+- `Launch { name, command, args, cwd }`: spawn a new PTY-backed app window.
+  `cwd` is `Option<String>` with a serde default; old clients omit it and the
+  apphost uses its default directory (section 13).
 - `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
 - `SnapFocused(SnapZone)`: snap to a screen half.
 - `TileAll`, `ToggleAutoTile`: tile all windows / toggle auto-tile.
@@ -368,3 +370,29 @@ that a slow client's writes stall the daemon's render loop.
 On a write error the client is dropped: `if writer.write_all(&buf).is_err() {
 return; }` (`src/daemon.rs:serve_client`), `serve_client` ends, the session and
 its apps keep running, and the client may re-attach (section 10).
+
+## 13. Scripting tuiui
+
+`tuiui launch` sends a `ClientMsg::Launch` over the control socket, so a script
+can open a seat without attaching a client or touching the terminal. Flags are
+read only before the command; every token after the command is passed to the
+child verbatim, even `--json` (`src/main.rs:parse_launch_args`).
+
+```
+tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--json] <command> [args...]
+```
+
+- `--cwd DIR` sets `Launch.cwd`. The daemon passes it to `AppHost::spawn` and the
+  apphost starts the child there (`src/session.rs:SessionCore::apply`,
+  `src/apphost/remote.rs`). Omitting it keeps the apphost default.
+  The field is `#[serde(default)]`, so an old daemon ignores it and neither
+  `PROTO_VERSION` nor `MIN_COMPAT` changes.
+- `--name NAME` sets the window and dock label. Without it the label is the
+  command's basename, plus ` @ <place>` when `--place` is used.
+- Before sending, the CLI snapshots the apphost roster the same way `tuiui ps`
+  does (`src/main.rs:fetch_app_list`). After sending it polls that roster every
+  100 ms for up to 5 s for an app id absent from the snapshot whose command
+  matches. It then prints `launched app <id>`, or `{"app":id,"pid":pid}` with
+  `--json`. On timeout it prints a clear line to stderr and exits 1.
+  `send_control` wakes a daemon even with no client attached, so the whole flow
+  works from a script.

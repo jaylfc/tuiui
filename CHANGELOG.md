@@ -6,6 +6,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 - **`tuiui --version`, `tuiui -V`, `tuiui version`**: print `tuiui <CARGO_PKG_VERSION>`; `tuiui version --json` prints `{"version":"x.y.z","client_proto":N,"apphost_proto":N}`.
+- **`tuiui launch`**: `--cwd DIR` starts the app in that directory, `--name NAME` sets the window/dock label, and the new app id is reported as `launched app <id>` or, with `--json`, `{"app":id,"pid":pid}`.
 
 ## [0.2.17] - 2026-12-10
 
