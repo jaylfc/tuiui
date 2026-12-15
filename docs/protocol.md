@@ -380,6 +380,11 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
 - `tuiui launch <cmd> [args...]`: open an app window in the running desktop.
 - `tuiui ps --json`: list hosted apps.
 - `tuiui text <id> [--from N] [--count N]`: print an app's scrollback as text.
+- `tuiui capture <id> [--lines N] [--json]`: print the last N lines of an
+  app's screen (default: the app's current rows), trailing blank lines
+  trimmed, like `tmux capture-pane -p`. With `--json`,
+  `{"app":ID,"lines":[...]}`. Exit 0; 1 for no apphost, an unknown app id, an
+  apphost older than protocol v4 or a timeout; 2 for bad arguments.
 - `tuiui kill-app <id>`: close one hosted app.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
