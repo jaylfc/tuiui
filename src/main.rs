@@ -922,7 +922,7 @@ fn capture(args: &[String]) -> std::io::Result<()> {
     print_lines(&lines)
 }
 
-/// `tuiui kill-app <id|all>` — send `HostReq::Kill` for one (or all dead)
+/// `tuiui kill-app <id|all>`: send `HostReq::Kill` for one (or all dead)
 /// hosted apps. `<id>` may be the apphost's numeric AppId. `all` is a safe
 /// cleanup target: it kills only apps in the `dead` state (already exited);
 /// live apps need an explicit id. Errors clearly when the apphost isn't
