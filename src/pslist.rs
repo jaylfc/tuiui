@@ -4,11 +4,12 @@
 //! dock group / label. Keep keys stable — external clients parse them.
 //!
 //! ```json
-//! {"proto":3,"apps":[{"id":3,"pid":4100,"cmd":"claude","args":[],"alive":true,
+//! {"proto":5,"apps":[{"id":3,"pid":4100,"cmd":"claude","args":[],"alive":true,
 //!   "age_secs":620,"cols":120,"rows":40,"group":"Claude Code",
 //!   "label":"Prism bugs","app_title":"✳ Prism bugs","user_renamed":false,
 //!   "on_desktop":true,"minimized":false,
-//!   "claude":{"session_id":"ffad21dc-…","name":"Prism bugs"}}]}
+//!   "claude":{"session_id":"ffad21dc-…","name":"Prism bugs"},
+//!   "name":"Prism bugs","cwd":"/home/me/src/prism"}]}
 //! ```
 
 use crate::apphost::AppListEntry;
@@ -49,6 +50,12 @@ pub struct PsRow {
     pub minimized: bool,
     /// The Claude Code session running in the app's process tree, if any.
     pub claude: Option<PsClaude>,
+    /// What scripts should target: the window label, else the dock group,
+    /// else the command basename. Never empty.
+    pub name: String,
+    /// The working directory the app was spawned in (`null` = unknown, e.g.
+    /// an apphost older than protocol v5).
+    pub cwd: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -86,6 +93,11 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 .filter(|l| !l.is_empty())
                 .or(from_title)
                 .unwrap_or_else(|| group.clone());
+            let name = [&label, &group, &base]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("app-{}", a.app));
             PsRow {
                 id: a.app,
                 pid: a.pid,
@@ -102,6 +114,8 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 on_desktop: meta.is_some(),
                 minimized: meta.as_ref().map(|m| m.minimized).unwrap_or(false),
                 claude: claude(a).map(|s| PsClaude { session_id: s.session_id, name: s.name }),
+                name,
+                cwd: a.cwd.clone(),
             }
         })
         .collect()
@@ -134,7 +148,27 @@ mod tests {
             alive: true,
             meta: meta.as_bytes().to_vec(),
             title: title.map(str::to_string),
+            cwd: Some("/work/x".into()),
         }
+    }
+
+    #[test]
+    fn name_and_cwd_fill_with_fallbacks() {
+        // Label wins.
+        let r = &rows(&[entry(3, "claude", META, Some("t"))], |_| None)[0];
+        assert_eq!((r.name.as_str(), r.cwd.as_deref()), ("Renamed", Some("/work/x")));
+        // No meta, no title: the group, which is the command basename.
+        let r = &rows(&[entry(2, "/usr/bin/btop", "", None)], |_| None)[0];
+        assert_eq!(r.name, "btop");
+        // Even an empty cmd never yields an empty name.
+        let r = &rows(&[entry(5, "", "", None)], |_| None)[0];
+        assert!(!r.name.is_empty());
+        // Old entries without cwd parse.
+        let old = r#"{"app":1,"cmd":"sh","args":[],"pid":null,"cols":1,"rows":1,"age_secs":0,"alive":true}"#;
+        let e: AppListEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e.cwd, None);
+        let v = serde_json::to_value(&rows(&[e], |_| None)[0]).unwrap();
+        assert!(v["cwd"].is_null() && v["name"] == "sh");
     }
 
     const META: &str = r#"{"rect":{"x":1,"y":2,"w":40,"h":12},"title":"Renamed","z":3,"minimized":true,"app_key":"Claude Code","user_renamed":true}"#;

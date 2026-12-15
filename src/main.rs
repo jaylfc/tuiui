@@ -65,7 +65,35 @@ fn version(json: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-fn main() -> std::io::Result<()> {
+/// Every CLI I/O failure ends here: one clear line, exit 1, never the
+/// `Error: Os { .. }` debug dump a bare `io::Result` from `main` prints.
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("tuiui: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Interactive modes need a real terminal. Scripts get a clear refusal
+/// (exit 2) before anything is spawned or connected.
+fn need_terminal() {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        eprintln!("tuiui: needs a terminal (stdin is not a TTY); use tuiui start / tuiui launch from scripts");
+        std::process::exit(2);
+    }
+}
+
+/// How long any CLI socket read or write may block.
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Give a CLI socket read and write timeouts so no subcommand can hang.
+fn bound(s: &UnixStream) {
+    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+}
+
+fn run() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
@@ -80,21 +108,30 @@ fn main() -> std::io::Result<()> {
         Some("ps") => ps(&rest),
         Some("text") => text(&rest),
         Some("view") => match tuiui::viewer::parse_args(&rest) {
-            Ok(opts) => std::process::exit(tuiui::viewer::run(opts)?),
+            Ok(opts) => {
+                need_terminal();
+                std::process::exit(tuiui::viewer::run(opts)?)
+            }
             Err(e) => {
                 eprintln!("tuiui view: {e}");
                 std::process::exit(2);
             }
         },
         Some("open") => match tuiui::open_mode::parse_mode(&with_cmd("open", &rest)) {
-            Some((spawn, takeover)) => attach(spawn, takeover),
+            Some((spawn, takeover)) => {
+                need_terminal();
+                attach(spawn, takeover)
+            }
             None => {
                 eprintln!("usage: tuiui open");
                 std::process::exit(2);
             }
         },
         Some("attach") => match tuiui::open_mode::parse_mode(&with_cmd("attach", &rest)) {
-            Some((spawn, takeover)) => attach(spawn, takeover),
+            Some((spawn, takeover)) => {
+                need_terminal();
+                attach(spawn, takeover)
+            }
             None => {
                 eprintln!("usage: tuiui attach [--takeover|-d]");
                 std::process::exit(2);
@@ -107,7 +144,7 @@ fn main() -> std::io::Result<()> {
             Some("status") | None => tuiui::service::status(),
             Some(other) => {
                 eprintln!("tuiui service: unknown '{other}' (try: install, uninstall, status)");
-                Ok(())
+                std::process::exit(2);
             }
         },
         Some("places") => places(&rest),
@@ -156,7 +193,7 @@ fn main() -> std::io::Result<()> {
             Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name)),
             None => {
                 eprintln!("usage: tuiui theme <{}>", tuiui::theme::PRESETS.join("|"));
-                Ok(())
+                std::process::exit(2);
             }
         },
         Some("msg") => match std::env::args().nth(2) {
@@ -164,21 +201,24 @@ fn main() -> std::io::Result<()> {
                 Ok(msg) => ctl(&msg),
                 Err(e) => {
                     eprintln!("tuiui msg: not a valid ClientMsg: {e}");
-                    Ok(())
+                    std::process::exit(2);
                 }
             },
             None => {
                 eprintln!("usage: tuiui msg '<ClientMsg JSON>'  e.g.  tuiui msg '\"MaximizeFocused\"'");
-                Ok(())
+                std::process::exit(2);
             }
         },
         Some(other) => {
             eprintln!(
                 "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
             );
-            Ok(())
+            std::process::exit(2);
         }
-        None => attach(true, false),
+        None => {
+            need_terminal();
+            attach(true, false)
+        }
     }
 }
 
@@ -189,6 +229,7 @@ fn ctl(msg: &tuiui::session::ClientMsg) -> std::io::Result<()> {
         println!("tuiui: sent");
     } else {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -379,9 +420,9 @@ fn start(json: bool) -> std::io::Result<()> {
 /// connection open (until the daemon acts and closes its end) removes the race.
 fn send_and_drain(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Read;
+    bound(stream);
     stream.write_all(bytes)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut sink = [0u8; 256];
     loop {
         match stream.read(&mut sink) {
@@ -418,6 +459,7 @@ fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
         if let Ok(mut s) = UnixStream::connect(socket_path()) {
             // Best-effort wake poke: write and close without draining so we don't
             // block when the daemon is busy serving an attached client.
+            bound(&s);
             let _ = s.write_all(&buf);
             let _ = s.shutdown(std::net::Shutdown::Write);
             reached = true;
@@ -432,6 +474,7 @@ fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
 fn attach_status() -> Option<bool> {
     let mut s = UnixStream::connect(tuiui::protocol::daemon_ctl_path()).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = serde_json::to_vec(&tuiui::session::ClientMsg::AttachStatus).ok()?;
     buf.push(b'\n');
     s.write_all(&buf).ok()?;
@@ -448,7 +491,8 @@ fn reload() -> std::io::Result<()> {
     if send_control(&tuiui::session::ClientMsg::Reload)? {
         println!("tuiui: reload requested");
     } else {
-        println!("tuiui: no daemon running");
+        eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -523,8 +567,8 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
     // A pre-v2 apphost that predates the `proto` field reports `0`.
     // Never hang: a pre-v3 apphost serves one frontend at a time and the
     // daemon stays connected for its whole life, so we'd queue forever.
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+    bound(&s);
+    let mut r = std::io::BufReader::new(s.try_clone()?);
     let first = match tuiui::apphost::proto::recv::<HostEvt, _>(&mut r) {
         Ok(evt) => evt,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
@@ -559,8 +603,15 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
     }
     // v3+: no frame stream on this connection (an older apphost skips the
     // unknown request and we drain its frames below instead).
-    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] })?;
-    send(&mut r.get_mut(), &HostReq::ListApps)?;
+    let write_err = |e: std::io::Error| -> std::io::Error {
+        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+            eprintln!("{}", tuiui::pslist::BUSY_HINT);
+            std::process::exit(1);
+        }
+        e
+    };
+    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] }).map_err(write_err)?;
+    send(&mut r.get_mut(), &HostReq::ListApps).map_err(write_err)?;
     // Bound the drain: a v3 apphost returns AppList within 1-2 non-AppList
     // events (Roster already consumed + a Frame or two). 64 is a generous
     // ceiling that still aborts in well under a second on a misbehaving peer.
@@ -711,6 +762,7 @@ fn text(args: &[String]) -> std::io::Result<()> {
     if !arm(&s) {
         busy();
     }
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
     let mut r = std::io::BufReader::new(s.try_clone()?);
     let timed_out = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
     let proto = match recv::<HostEvt, _>(&mut r) {
@@ -817,6 +869,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
                 std::process::exit(1);
             }
         };
+        bound(&s);
         send(&mut s, &HostReq::Kill { app: *id })?;
     }
     if to_kill.len() == 1 {
