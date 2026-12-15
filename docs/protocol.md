@@ -368,3 +368,18 @@ that a slow client's writes stall the daemon's render loop.
 On a write error the client is dropped: `if writer.write_all(&buf).is_err() {
 return; }` (`src/daemon.rs:serve_client`), `serve_client` ends, the session and
 its apps keep running, and the client may re-attach (section 10).
+
+## 13. Scripting tuiui
+
+The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
+
+- `tuiui start [--json]`: start the daemon detached and headless. Idempotent.
+  Exit 0 and prints `tuiui: started` (or `tuiui: already running`); with
+  `--json`, `{"started":true|false,"running":true}`. Exit 1 with a message on
+  stderr if the daemon does not answer within 5 seconds.
+- `tuiui launch <cmd> [args...]`: open an app window in the running desktop.
+- `tuiui ps --json`: list hosted apps.
+- `tuiui text <id> [--from N] [--count N]`: print an app's scrollback as text.
+- `tuiui kill-app <id>`: close one hosted app.
+- `tuiui version [--json]`: print the version and protocol numbers.
+- `tuiui kill`: stop the daemon and the apphost.

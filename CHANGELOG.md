@@ -5,6 +5,10 @@ All notable changes to tuiui are recorded here. The project uses
 carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
+
+### Added
+- **`tuiui start [--json]`**: start the daemon headless (no terminal, safe with stdin on /dev/null) and return once it answers, like `tmux new -d`. Idempotent: prints `tuiui: already running` if a daemon is up. Exits 1 if it is not ready within 5s. The daemon is now spawned in its own session (`setsid`).
+
 - **`tuiui --version`, `tuiui -V`, `tuiui version`**: print `tuiui <CARGO_PKG_VERSION>`; `tuiui version --json` prints `{"version":"x.y.z","client_proto":N,"apphost_proto":N}`.
 
 ## [0.2.17] - 2026-12-10

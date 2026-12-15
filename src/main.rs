@@ -9,6 +9,7 @@
 //! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
 //! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
 //! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
+//! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
 //! - `tuiui reload`     restart the frontend only; apps keep running.
@@ -73,6 +74,7 @@ fn main() -> std::io::Result<()> {
         Some("version") => version(rest.iter().any(|a| a == "--json")),
         Some("--daemon") => server_exit(tuiui::daemon::run()),
         Some("--apphost") => server_exit(tuiui::apphost::server::run()),
+        Some("start") => start(rest.iter().any(|a| a == "--json")),
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
         Some("ps") => ps(&rest),
@@ -314,19 +316,57 @@ fn run_switch(spec: &tuiui::systems::SwitchSpec) {
     }
 }
 
-/// Spawn the daemon detached into its own process group so it survives the
-/// client exiting (and SSH disconnects).
+/// Spawn the daemon fully detached: its own session (`setsid`, which also
+/// makes it a new process group leader and drops any controlling TTY), with
+/// stdin/stdout/stderr on /dev/null. It survives the client exiting, SSH
+/// disconnects and terminal hangups.
 fn spawn_daemon() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     tuiui::dbg_log(&format!("daemon: spawning {} --daemon", exe.display()));
-    std::process::Command::new(exe)
-        .arg("--daemon")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid is async-signal-safe and touches no Rust state; it runs
+    // in the forked child before exec. Failure (already a group leader) is
+    // not fatal, so its result is ignored.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()?;
     Ok(())
+}
+
+/// `tuiui start [--json]`: start the daemon with no terminal and no attach,
+/// like `tmux new -d`. Idempotent. Readiness is judged on the control socket
+/// (`attach_status`), never by connecting to the main socket, which the daemon
+/// would treat as a client attach.
+fn start(json: bool) -> std::io::Result<()> {
+    let say = |started: bool, text: &str| {
+        if json {
+            println!("{{\"started\":{started},\"running\":true}}");
+        } else {
+            println!("{text}");
+        }
+    };
+    if attach_status().is_some() {
+        say(false, "tuiui: already running");
+        return Ok(());
+    }
+    spawn_daemon()?;
+    for _ in 0..100 {
+        if attach_status().is_some() {
+            say(true, "tuiui: started");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("tuiui: daemon did not start within 5s (see ~/tuiui-debug.log)");
+    std::process::exit(1);
 }
 
 /// Send one newline-framed message, then keep the connection open reading to EOF
