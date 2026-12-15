@@ -96,6 +96,17 @@ Either way the `tuiui` binary lands on your `PATH`, so you can just run:
 tuiui            # start the daemon (if needed) and attach
 ```
 
+### Run tuiui like tmux
+
+```bash
+tuiui start              # start the daemon headless (idempotent, no terminal needed)
+tuiui launch htop        # open an app in the running desktop, no client attached
+tuiui ps                 # list hosted apps (--json for scripts)
+tuiui attach             # attach (or `tuiui open` to take over from another client)
+                         # Ctrl+Space then q detaches; everything keeps running
+tuiui kill               # stop the daemon and its apps
+```
+
 Update later from inside the app (**Settings → Updates → Check / Update**), or manually:
 
 ```bash
