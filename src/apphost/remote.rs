@@ -21,6 +21,7 @@ struct Cached {
     images: HashMap<u32, Vec<u8>>,
     alive: bool,
     mouse: crate::mouse::AppMouse,
+    bracketed_paste: bool,
     /// The emulator cursor `(col, row)` as of the last frame (v3+ apphosts).
     cursor: Option<(u16, u16)>,
     /// Bell rings accumulated since the frontend last drained them.
@@ -148,7 +149,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 let _ = tx.send(Err(error));
             }
         }
-        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor } => {
+        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste } => {
             let mut c = cache.lock().unwrap();
             let entry = c.apps.entry(AppId(app)).or_default();
             entry.grid = Some(grid);
@@ -156,6 +157,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             entry.placements = placements;
             entry.alive = alive;
             entry.mouse = mouse;
+            entry.bracketed_paste = bracketed_paste;
             entry.cursor = cursor;
             entry.bells = entry.bells.saturating_add(bells);
             if clip.is_some() {
@@ -328,6 +330,9 @@ impl AppHost for RemoteAppHost {
         self.cache.lock().unwrap().apps.get(&id).and_then(|c| c.cursor)
     }
 
+    fn bracketed_paste(&self, id: AppId) -> bool {
+        self.cache.lock().unwrap().apps.get(&id).map(|c| c.bracketed_paste).unwrap_or(false)
+    }
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.cache.lock().unwrap().apps.get(&id).map(|c| c.mouse).unwrap_or_default()
     }

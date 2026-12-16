@@ -99,6 +99,10 @@ pub trait AppHost: Send {
     /// The app's current terminal mouse mode (default = no mouse).
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse { let _ = id; crate::mouse::AppMouse::default() }
 
+    /// The app enabled bracketed paste (DECSET 2004). Default false, so
+    /// hosts/fakes without the mode get plain text.
+    fn bracketed_paste(&self, id: AppId) -> bool { let _ = id; false }
+
     /// Stop the underlying app host process, if any (default no-op for the
     /// in-process host). The frontend calls this on full shutdown.
     fn shutdown_host(&mut self) {}

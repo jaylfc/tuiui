@@ -73,7 +73,11 @@ pub struct ImgBlob {
 ///
 /// v5: list entries carry the app's spawn cwd (`AppListEntry.cwd`); additive,
 /// MIN_COMPAT unchanged.
-pub const PROTO_VERSION: u32 = 5;
+///
+/// v6: `HostEvt::Frame.bracketed_paste` carries the app's DECSET 2004 state so
+/// the daemon only forwards paste markers to apps that asked for them; additive,
+/// MIN_COMPAT unchanged (an old apphost reads as false, so markers get stripped).
+pub const PROTO_VERSION: u32 = 6;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -143,6 +147,9 @@ pub enum HostEvt {
         /// The emulator cursor `(col, row)` when visible (v3+).
         #[serde(default)]
         cursor: Option<(u16, u16)>,
+        /// The app enabled bracketed paste, DECSET 2004 (v6+).
+        #[serde(default)]
+        bracketed_paste: bool,
     },
     /// The app's child exited.
     Gone { app: u64 },
@@ -339,13 +346,15 @@ mod tests {
             clip: Some("copied".into()),
             title: Some("✳ my session".into()),
             cursor: Some((3, 1)),
+            bracketed_paste: true,
         };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
         let mut r = std::io::BufReader::new(&buf[..]);
         let back: HostEvt = recv(&mut r).unwrap().unwrap();
         match back {
-            HostEvt::Frame { app, grid: g, placements, images, alive, mouse, bells, clip, title, cursor } => {
+            HostEvt::Frame { app, grid: g, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste } => {
+                assert!(bracketed_paste);
                 assert_eq!(title.as_deref(), Some("✳ my session"));
                 assert_eq!(cursor, Some((3, 1)));
                 assert_eq!(app, 5);
@@ -368,7 +377,7 @@ mod tests {
         let grid = CellBuffer::new(1, 1);
         send(&mut buf, &HostEvt::Frame {
             app: 1, grid, placements: vec![], images: vec![], alive: true,
-            mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None,
+            mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false,
         }).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
         let f = v.get_mut("Frame").unwrap().as_object_mut().unwrap();
@@ -419,6 +428,7 @@ mod tests {
             clip: None,
             title: None,
             cursor: None,
+            bracketed_paste: false,
         };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
@@ -433,4 +443,22 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
+
+    #[test]
+    fn old_frame_without_bracketed_paste_parses_as_false() {
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &HostEvt::Frame {
+            app: 1, grid: CellBuffer::new(1, 1), placements: vec![], images: vec![], alive: true,
+            mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None,
+            bracketed_paste: true,
+        }).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        v.get_mut("Frame").unwrap().as_object_mut().unwrap().remove("bracketed_paste");
+        let line = format!("{}\n", v);
+        let mut r = std::io::BufReader::new(line.as_bytes());
+        match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
+            HostEvt::Frame { bracketed_paste, .. } => assert!(!bracketed_paste),
+            _ => panic!("wrong variant"),
+        }
+    }
 }

@@ -181,6 +181,9 @@ impl AppHost for LocalAppHost {
         self.apps.get(&id).map(|a| a.read_text(from, count))
     }
 
+    fn bracketed_paste(&self, id: AppId) -> bool {
+        self.apps.get(&id).map(|a| a.bracketed_paste()).unwrap_or(false)
+    }
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.apps.get(&id).map(|a| a.mouse_mode()).unwrap_or_default()
     }
