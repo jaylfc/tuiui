@@ -13,6 +13,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Fixed
 - **The mouse wheel did not scroll an app's history** (seen with agy in kitty): the wheel moved the app's scrollback offset, but the screen snapshot ignored it, so nothing changed on screen. Apps that run inline on the main screen with no mouse mode (agy, most shells and REPLs) now page back through their history. A full-screen app on the alternate screen that asked for no mouse reporting now gets the wheel as Up/Down keys even when its window is not focused, as kitty and xterm do. Needs the app server restarted to take effect (it holds the apps).
+- **Home, End, PageUp, PageDown, Delete and Shift+Tab never reached apps on the desktop**: the desktop's key encoder dropped them (only `tuiui view` sent them). They now arrive as the usual xterm sequences, and Shift+PageUp/PageDown as `ESC [5;2~`/`ESC [6;2~`.
 - **A headless `tuiui reload` left no daemon running**: with no client attached nothing respawned the daemon after it exited for the reload. `tuiui reload` now respawns it itself (apps keep running) and prints `tuiui: reloaded`.
 - **CLI robustness**: `tuiui version`, `--version` and `-V` reject unknown arguments with a usage line (exit 2); a closed pipe (`tuiui ps --json | head`) ends quietly instead of panicking; `tuiui start` serialises daemon spawns with a lock so racing starts spawn one daemon (the loser says "already running"), and reports what failed (lock, spawn, daemon timeout) instead of one generic message, while a slow app server only warns.
 

@@ -161,16 +161,7 @@ fn handle_key(leader: &mut bool, code: KeyCode, mods: KeyModifiers) -> KeyOutcom
 }
 
 fn encoded(code: KeyCode, mods: KeyModifiers) -> KeyOutcome {
-    let mut bytes = match code {
-        // A few keys the desktop's minimal encoder leaves out.
-        KeyCode::Home => b"\x1b[H".to_vec(),
-        KeyCode::End => b"\x1b[F".to_vec(),
-        KeyCode::PageUp => b"\x1b[5~".to_vec(),
-        KeyCode::PageDown => b"\x1b[6~".to_vec(),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
-        _ => crate::client::encode_key(code, mods),
-    };
+    let mut bytes = crate::client::encode_key(code, mods);
     if bytes.is_empty() {
         return KeyOutcome::Nothing;
     }
