@@ -28,7 +28,11 @@ directory (`$XDG_RUNTIME_DIR` or the temp dir, named `tuiui-$USER` or
 also binds `daemon_ctl_path()` (`src/protocol.rs:daemon_ctl_path`), the same
 directory joined with `daemon-ctl.sock`: an out-of-band control socket that
 works even while a client is attached, because the main socket is served
-serially (`src/daemon.rs:run`). The apphost socket lives at
+serially (`src/daemon.rs:run`). With no client attached the daemon sits in
+`accept()` on the main socket, so the CLI follows a control message with an
+empty "wake poke" connection there (`src/main.rs:send_control`); the poke
+carries the message only when the control socket could not be reached. The
+apphost socket lives at
 `apphost_socket_path()` (`src/protocol.rs:apphost_socket_path`), joined with
 `apphost.sock`.
 

@@ -137,6 +137,10 @@ pub fn run() -> std::io::Result<()> {
             attached.store(true, Ordering::SeqCst);
             serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue);
             attached.store(false, Ordering::SeqCst);
+            // A CLI that saw us attached skipped its wake poke; apply anything
+            // it queued now rather than waiting for the next connection.
+            apply_ctl(&ctl, &ctl_queue, &mut core);
+            core.sync_app_meta();
         }
         core.clear_quit();
         if core.shutdown_requested() {

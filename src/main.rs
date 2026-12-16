@@ -525,13 +525,21 @@ fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
     // client is attached the control thread already has the message, and a
     // poke would sit in the accept queue until that client detaches — then be
     // served as if it were a client, re-applying the message.
+    let delivered = reached;
     let attached = if reached { attach_status() } else { None };
     if attached != Some(true) {
         if let Ok(mut s) = UnixStream::connect(socket_path()) {
-            // Best-effort wake poke: write and close without draining so we don't
-            // block when the daemon is busy serving an attached client.
+            // Best-effort wake poke: close without draining so we don't block
+            // when the daemon is busy. Once the control socket has the message
+            // the poke must carry NOTHING: one wake can drain several queued
+            // messages, and a later poke then gets served as a client, which
+            // re-applied the message it carried (a headless `tuiui launch` x5
+            // gave 6 apps). An empty poke served as a client is just an EOF.
+            // Only a daemon with no control socket gets the message this way.
             bound(&s);
-            let _ = s.write_all(&buf);
+            if !delivered {
+                let _ = s.write_all(&buf);
+            }
             let _ = s.shutdown(std::net::Shutdown::Write);
             reached = true;
         }
