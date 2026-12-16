@@ -434,6 +434,11 @@ impl AppInstance {
         self.child.process_id()
     }
 
+    /// The PTY/emulator size in cells, `(cols, rows)`.
+    pub fn dims(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
     /// The wall-clock instant this instance was spawned.
     pub fn spawned_at(&self) -> Instant {
         self.spawned_at

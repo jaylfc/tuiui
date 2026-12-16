@@ -8,6 +8,8 @@
 //!   first, like `tmux attach -d`).
 //! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
 //! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
+//! - `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]` replace an
+//!   app's program in place, keeping its window (apphost proto 7+).
 //! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
 //! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
@@ -108,6 +110,7 @@ fn run() -> std::io::Result<()> {
         Some("ps") => ps(&rest),
         Some("text") => text(&rest),
         Some("capture") => capture(&rest),
+        Some("restart") => restart(&rest),
         Some("view") => match tuiui::viewer::parse_args(&rest) {
             Ok(opts) => {
                 need_terminal();
@@ -173,7 +176,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, launch, tile, theme, msg, service, --daemon)"
             );
             std::process::exit(2);
         }
@@ -808,30 +811,51 @@ impl HostConn {
     /// Connect, read the Roster for the protocol, refuse an apphost older
     /// than `min_proto` (naming `cmd`), and subscribe to no frames.
     fn open(cmd: &str, min_proto: u32) -> std::io::Result<HostConn> {
+        Self::open_with(IO_TIMEOUT, min_proto, |proto| {
+            format!(
+                "tuiui: apphost speaks protocol v{proto}; '{cmd}' requires v{min_proto}+ \
+                 (restart the app server to update it; this closes its apps)"
+            )
+        })
+    }
+
+    /// `open` with an explicit overall `timeout` and the message to print
+    /// (exit 1) for an apphost older than `min_proto`. The read timeout is
+    /// armed before the first read, so a peer that accepts and never sends
+    /// the Roster cannot hang the command. Only NotFound / ConnectionRefused
+    /// mean "no apphost running"; any other connect error is reported as is,
+    /// and a missing or non-Roster first event is a connection error.
+    fn open_with(
+        timeout: Duration,
+        min_proto: u32,
+        too_old: impl FnOnce(u32) -> String,
+    ) -> std::io::Result<HostConn> {
         use tuiui::apphost::proto::{recv, send, HostEvt, HostReq};
-        let s = UnixStream::connect(tuiui::protocol::apphost_socket_path()).unwrap_or_else(|_| {
-            eprintln!("tuiui: no apphost running (start it with `tuiui`)");
-            std::process::exit(1);
-        });
+        let s = match UnixStream::connect(tuiui::protocol::apphost_socket_path()) {
+            Ok(s) => s,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+                eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+                std::process::exit(1);
+            }
+            Err(e) => return Err(e),
+        };
         let _ = s.set_write_timeout(Some(IO_TIMEOUT));
         let mut c = HostConn {
             r: std::io::BufReader::new(s.try_clone()?),
-            deadline: std::time::Instant::now() + IO_TIMEOUT,
+            deadline: std::time::Instant::now() + timeout,
             next_req: 1,
         };
         c.arm();
         let proto = match recv::<HostEvt, _>(&mut c.r) {
             Ok(Some(HostEvt::Roster { proto, .. })) => proto,
-            Ok(_) => 0,
+            Ok(Some(_)) => return Err(std::io::Error::other("apphost did not send a roster first")),
+            Ok(None) => return Err(std::io::Error::other("apphost closed the connection before its roster")),
             Err(e) if timed_out(&e) => host_busy(),
             Err(e) => return Err(e),
         };
         // An older apphost would skip the request and never answer.
         if proto < min_proto {
-            eprintln!(
-                "tuiui: apphost speaks protocol v{proto}; '{cmd}' requires v{min_proto}+ \
-                 (restart the app server to update it; this closes its apps)"
-            );
+            eprintln!("{}", too_old(proto));
             std::process::exit(1);
         }
         send(&mut c.r.get_mut(), &HostReq::Watch { apps: vec![] })?;
@@ -888,6 +912,27 @@ impl HostConn {
         use tuiui::apphost::proto::{HostEvt, HostReq};
         self.ask(HostReq::ListApps, |e| match e {
             HostEvt::AppList { apps } => Some(apps),
+            _ => None,
+        })
+    }
+
+    /// Replace the program in `app`'s pane; `Ok(Err(msg))` is the apphost's
+    /// `SpawnFailed` text (unknown app, bad command). Frames and replies for
+    /// other requests are ignored while waiting for our `req_id`.
+    fn respawn(&mut self, a: &tuiui::restartargs::RestartArgs) -> std::io::Result<Result<Option<u32>, String>> {
+        use tuiui::apphost::proto::{HostEvt, HostReq};
+        let req_id = self.next_req;
+        self.next_req += 1;
+        let req = HostReq::Respawn {
+            req_id,
+            app: a.app,
+            cmd: a.cmd.clone(),
+            args: a.args.clone(),
+            cwd: a.cwd.clone(),
+        };
+        self.ask(req, |e| match e {
+            HostEvt::Respawned { req_id: r, app, pid } if r == req_id && app == a.app => Some(Ok(pid)),
+            HostEvt::SpawnFailed { req_id: r, error } if r == req_id => Some(Err(error)),
             _ => None,
         })
     }
@@ -993,6 +1038,28 @@ fn capture(args: &[String]) -> std::io::Result<()> {
         return print_lines(&[serde_json::to_string(&doc).map_err(std::io::Error::other)?]);
     }
     print_lines(&lines)
+}
+
+/// `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace the
+/// program in an app's pane, keeping its window, id, label and dock entry.
+/// Needs an apphost speaking proto 7+. Five seconds overall.
+fn restart(args: &[String]) -> std::io::Result<()> {
+    use tuiui::restartargs as ra;
+    let parsed = ra::parse(args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let mut c = HostConn::open_with(Duration::from_secs(5), ra::MIN_PROTO, ra::too_old_message)?;
+    match c.respawn(&parsed)? {
+        Ok(pid) => {
+            let line = if parsed.json { ra::json_line(parsed.app, pid) } else { ra::plain_line(parsed.app, pid) };
+            print_lines(&[line])
+        }
+        Err(error) => {
+            eprintln!("tuiui restart: {error}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// `tuiui kill-app <id|all>`: send `HostReq::Kill` for one (or all dead)

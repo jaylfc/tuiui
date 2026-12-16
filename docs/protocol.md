@@ -410,6 +410,19 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   `{"app":ID,"lines":[...]}`. An app with no text yet prints nothing.
   Exit 0; 1 for no apphost, an unknown app id, an
   apphost older than protocol v4 or a timeout; 2 for bad arguments.
+- `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace
+  the program in an app's pane, keeping its window, app id, label and dock
+  entry. `--json` and `--cwd` are recognised only BEFORE `--`; everything
+  after it is the new command, passed through untouched (`tuiui restart 5 --
+  echo --json` gives `echo` the `--json`). With no command, or a bare `--`,
+  the app's previous command, arguments and directory are reused; `--cwd`
+  alone relaunches the previous command somewhere else. It prints `restarted
+  app <id> (pid <pid>)` (`-` when the pid is unknown) or, with `--json`,
+  `{"app":ID,"pid":PID|null}`. Exit 0; 1 for no apphost, an unknown app id
+  (`no app <id>`), a command that cannot start (the old program keeps
+  running), an apphost older than protocol v7 (`tuiui: the running app server
+  is too old for restart (proto N, needs 7). ...`), a bad or missing roster,
+  or the 5 second deadline; 2 for bad arguments. See "Respawn" below.
 - `tuiui kill-app <id>`: close one hosted app.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
@@ -431,3 +444,24 @@ error or a missing terminal.
 row has `name`, the window label scripts should target (the label, else the
 dock group, else the command basename; never empty), and `cwd`, the directory
 the app was spawned in (`null` when the apphost predates protocol v5).
+
+### Respawn (apphost protocol v7)
+
+`tuiui restart` talks to the apphost directly with `HostReq::Respawn { req_id,
+app, cmd, args, cwd }`, where each of `cmd`, `args` and `cwd` is optional
+(`#[serde(default)]`) and `None` means "reuse the previous launch value". The
+reply goes only to the requesting connection: `HostEvt::Respawned { req_id,
+app, pid }` on success, or the existing `HostEvt::SpawnFailed { req_id, error }`
+(`no app <id>` for an unknown app, or the spawn error).
+
+The apphost spawns the new child first, at the app's current size. Only if
+that succeeds does it swap the new PTY and a fresh emulator into the SAME
+`AppId` slot (scrollback starts empty), update the stored command and
+directory (what `ps` and the roster show), then kill the old child and wait up
+to 2 seconds for it to exit. All of this happens under the host lock, so no
+connection sees the app as dead and the daemon's `reap_dead` does not close its
+window. Window metadata is untouched.
+
+`PROTO_VERSION` is 7 and `MIN_COMPAT` is unchanged: the daemon never sends
+`Respawn`, and an apphost older than v7 skips the unparseable request line and
+never answers, so the CLI checks the roster `proto >= 7` before sending it.

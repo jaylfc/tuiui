@@ -20,6 +20,22 @@ pub trait AppHost: Send {
         rows: i32,
     ) -> std::io::Result<AppId>;
 
+    /// Replace the app's child process in place, keeping the same `AppId` so
+    /// the daemon's window, label and dock entry survive. `None` reuses the
+    /// previous launch value. Spawns the new child first; only if that
+    /// succeeds is the old one killed and the new PTY swapped in. Returns the
+    /// new child's pid. Unknown app or failed spawn: `Err`, old child
+    /// untouched. Default: unsupported.
+    fn respawn(
+        &mut self,
+        _id: AppId,
+        _cmd: Option<&str>,
+        _args: Option<&[String]>,
+        _cwd: Option<&Path>,
+    ) -> std::io::Result<Option<u32>> {
+        Err(std::io::Error::other("respawn not supported by this host"))
+    }
+
     /// Forward bytes to the app's PTY (no-op if unknown).
     fn input(&mut self, id: AppId, bytes: &[u8]);
 

@@ -10,6 +10,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AppId(pub u64);
 
+/// How long `respawn` waits for the killed old child to exit before moving on.
+const REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Owns the live [`AppInstance`] map plus an opaque per-app metadata blob.
 ///
 /// The metadata is never interpreted here — it is window state the frontend
@@ -89,6 +92,55 @@ impl AppHost for LocalAppHost {
             self.cwds.insert(id, d.to_string_lossy().into_owned());
         }
         Ok(id)
+    }
+
+    fn respawn(
+        &mut self,
+        id: AppId,
+        cmd: Option<&str>,
+        args: Option<&[String]>,
+        cwd: Option<&Path>,
+    ) -> std::io::Result<Option<u32>> {
+        // Every step below runs under the caller's host lock (the server locks
+        // the whole `LocalAppHost` per request), so no other connection can
+        // observe the slot half-swapped or ever see `is_alive == false`.
+        let (cols, rows) = match self.apps.get(&id) {
+            Some(app) => app.dims(),
+            None => return Err(std::io::Error::other(format!("no app {}", id.0))),
+        };
+        // None means "reuse the previous launch value".
+        let (prev_cmd, prev_args) = self.cmds.get(&id).cloned().unwrap_or_default();
+        let cmd = cmd.map(str::to_string).unwrap_or(prev_cmd);
+        let args = args.map(<[String]>::to_vec).unwrap_or(prev_args);
+        let cwd = cwd.map(Path::to_path_buf).or_else(|| self.cwds.get(&id).map(std::path::PathBuf::from));
+        // Spawn the new child FIRST, at the app's current size. A failure
+        // returns here with the old child and all bookkeeping untouched.
+        let new_app = AppInstance::spawn(&cmd, &args, cols as i32, rows as i32, cwd.as_deref())?;
+        let pid = new_app.process_id();
+        // Swap the new PTY and a fresh emulator into the SAME slot in one
+        // map operation, then retire the old child. The window meta is not
+        // touched, so the daemon's window survives.
+        let old = self.apps.insert(id, new_app);
+        self.cmds.insert(id, (cmd, args));
+        let eff = cwd.or_else(dirs::home_dir);
+        if let Some(d) = eff {
+            self.cwds.insert(id, d.to_string_lossy().into_owned());
+        }
+        if let Some(mut old) = old {
+            old.kill();
+            // Reap, but never spin forever under the lock on a child that
+            // ignores the kill: give up after REAP_TIMEOUT (the slot is
+            // already swapped, so nothing depends on the old child exiting).
+            let deadline = std::time::Instant::now() + REAP_TIMEOUT;
+            while old.is_alive() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if old.is_alive() {
+                crate::dbg_log(&format!("apphost: respawn app {}: old child did not exit within {REAP_TIMEOUT:?}", id.0));
+            }
+        }
+        crate::dbg_log(&format!("apphost: respawn app {} -> pid {pid:?}", id.0));
+        Ok(pid)
     }
 
     fn input(&mut self, id: AppId, bytes: &[u8]) {
@@ -280,5 +332,136 @@ mod tests {
         host.set_meta(id, vec![1]);
         host.remove(id);
         assert!(host.meta(id).is_none());
+    }
+
+    // ---- respawn (tuiui restart) ----
+
+    fn sh(script: &str) -> Vec<String> {
+        vec!["-c".into(), script.into()]
+    }
+
+    /// Poll `read_text` until a line equal to `want` appears (3 s cap).
+    fn wait_for_line(host: &LocalAppHost, id: AppId, want: &str) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let (lines, _) = host.read_text(id, 0, 50).unwrap_or_default();
+            if lines.iter().any(|l| l.trim_end() == want) {
+                return lines;
+            }
+            assert!(std::time::Instant::now() < deadline, "never saw {want:?}; screen: {lines:?}");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
+    fn pid_exists(pid: u32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// (b) Same AppId, new pid, old pid gone and reaped, new emulator shows
+    /// only the new output, and the app is NEVER observed dead by another
+    /// thread sampling `is_alive` in a tight loop while the respawn runs.
+    #[test]
+    fn respawn_swaps_in_place_and_never_looks_dead() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        let mut host = LocalAppHost::new();
+        let id = host.spawn("sh", &sh("echo one; sleep 30"), None, 80, 24).unwrap();
+        let old_pid = host.pid(id).unwrap();
+        wait_for_line(&host, id, "one");
+        let host = Arc::new(Mutex::new(host));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_dead = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(AtomicU64::new(0));
+        let sampler = {
+            let (host, stop, saw_dead, samples) = (host.clone(), stop.clone(), saw_dead.clone(), samples.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if !host.lock().unwrap().is_alive(id) {
+                        saw_dead.store(true, Ordering::Relaxed);
+                    }
+                    samples.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        // Let the sampler get going so samples straddle the respawn.
+        while samples.load(Ordering::Relaxed) < 50 {
+            std::thread::yield_now();
+        }
+        let new_pid = host
+            .lock()
+            .unwrap()
+            .respawn(id, Some("sh"), Some(&sh("echo two; sleep 30")), None)
+            .unwrap()
+            .expect("pid");
+        let at_swap = samples.load(Ordering::Relaxed);
+        while samples.load(Ordering::Relaxed) < at_swap + 50 {
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+        assert!(!saw_dead.load(Ordering::Relaxed), "app looked dead during respawn");
+
+        let mut host = host.lock().unwrap();
+        assert_ne!(new_pid, old_pid);
+        assert_eq!(host.pid(id), Some(new_pid));
+        assert_eq!(host.list(), vec![id], "same AppId slot, no new app");
+        assert!(!pid_exists(old_pid), "old child must be killed and reaped");
+        assert!(pid_exists(new_pid));
+        let lines = wait_for_line(&host, id, "two");
+        assert!(!lines.iter().any(|l| l.trim_end() == "one"), "old output leaked: {lines:?}");
+        host.kill(id);
+    }
+
+    /// (c) A failing spawn leaves the old child alive with the same pid.
+    #[test]
+    fn respawn_bad_command_keeps_old_child() {
+        let mut host = LocalAppHost::new();
+        let id = host.spawn("sh", &sh("sleep 30"), None, 80, 24).unwrap();
+        let old_pid = host.pid(id).unwrap();
+        let before = host.launch_cmd(id).map(|(c, a)| (c.to_string(), a.to_vec()));
+        let err = host.respawn(id, Some("/nonexistent/cmd-xyz"), Some(&[]), None).unwrap_err();
+        assert!(!err.to_string().contains("not supported"), "must be a real spawn error: {err}");
+        assert!(host.is_alive(id));
+        assert_eq!(host.pid(id), Some(old_pid));
+        assert!(pid_exists(old_pid));
+        let after = host.launch_cmd(id).map(|(c, a)| (c.to_string(), a.to_vec()));
+        assert_eq!(before, after, "stored command must not change on failure");
+        host.kill(id);
+    }
+
+    #[test]
+    fn respawn_unknown_app_is_an_error() {
+        let mut host = LocalAppHost::new();
+        let err = host.respawn(AppId(99), None, None, None).unwrap_err();
+        assert_eq!(err.to_string(), "no app 99");
+    }
+
+    /// (d) All None relaunches the previous command in the previous cwd, and
+    /// keeps the app's current size.
+    #[test]
+    fn respawn_all_none_reuses_command_cwd_and_size() {
+        let dir = std::env::temp_dir().join(format!("tuiui-respawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let mut host = LocalAppHost::new();
+        let id = host.spawn("sh", &sh("pwd; echo again; sleep 30"), Some(&dir), 80, 24).unwrap();
+        host.resize(id, 100, 30);
+        let old_pid = host.pid(id).unwrap();
+        let new_pid = host.respawn(id, None, None, None).unwrap().unwrap();
+        assert_ne!(new_pid, old_pid);
+        assert_eq!(host.dims(id), Some((100, 30)));
+        assert_eq!(host.cwd(id), Some(dir.to_str().unwrap()));
+        let lines = wait_for_line(&host, id, "again");
+        assert!(lines.iter().any(|l| l.trim_end() == dir.to_str().unwrap()), "cwd not reused: {lines:?}");
+        // An explicit new cwd + command updates what ps reports.
+        let other = std::env::temp_dir().canonicalize().unwrap();
+        host.respawn(id, Some("sh"), Some(&sh("pwd; sleep 30")), Some(&other)).unwrap();
+        assert_eq!(host.cwd(id), Some(other.to_str().unwrap()));
+        let (c, a) = host.launch_cmd(id).unwrap();
+        assert_eq!((c, a), ("sh", &sh("pwd; sleep 30")[..]));
+        host.kill(id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
