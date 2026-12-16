@@ -74,13 +74,21 @@ fn apphost_starts_with_instance_tag() {
     let mut s = std::os::unix::net::UnixStream::connect(&sock).expect("connect apphost");
     send(&mut s, &HostReq::Watch { apps: vec![] }).expect("send Watch");
     let mut r = BufReader::new(s.try_clone().expect("clone stream"));
+    // The first event after Watch must be a Roster; surface recv errors so a
+    // transport failure is diagnosable instead of masked as a miss.
+    let mut first_err: Option<std::io::Error> = None;
     let roster = (0..64).any(|_| {
-        matches!(
-            tuiui::apphost::proto::recv::<HostEvt, _>(&mut r),
-            Ok(Some(HostEvt::Roster { .. }))
-        )
+        match tuiui::apphost::proto::recv::<HostEvt, _>(&mut r) {
+            Ok(Some(HostEvt::Roster { .. })) => true,
+            Ok(_) => false,
+            Err(e) => {
+                first_err.get_or_insert(e);
+                false
+            }
+        }
     });
-    assert!(roster, "apphost did not send a Roster");
+    assert!(roster, "apphost did not send a Roster{}",
+        first_err.map(|e| format!(" (first recv error: {e})")).unwrap_or_default());
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&sock);

@@ -241,9 +241,14 @@ mod tests {
 
     #[test]
     fn document_is_an_object_with_apps() {
-        let doc = PsList { proto: 3, instance: PathBuf::new(), apps: rows(&[entry(1, "sh", "", None)], |_| None) };
+        let doc = PsList {
+            proto: 3,
+            instance: PathBuf::from("/run/user/1000/tuiui-jay"),
+            apps: rows(&[entry(1, "sh", "", None)], |_| None),
+        };
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["proto"], 3);
+        assert_eq!(v["instance"], "/run/user/1000/tuiui-jay");
         assert!(v["apps"].is_array());
     }
 }
