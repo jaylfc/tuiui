@@ -907,17 +907,20 @@ fn capture(args: &[String]) -> std::io::Result<()> {
     // The grid ends with the screen's rows, often blank below the cursor:
     // read `n` plus a screen's worth, trim the blanks, then keep the last n.
     let want = (n as u32).saturating_add(entry.rows.max(0) as u32);
+    // A listed app with no retained text yet (just launched) is not an error:
+    // it prints nothing and exits 0, so scripts can poll a fresh app.
     let (_, total) = c.read_text(app, 0, 0)?;
-    if total == 0 {
-        no_app();
-    }
-    let (from, count) = tuiui::capture::tail_window(total, want, MAX_READ_LINES);
-    let (lines, _) = c.read_text(app, from, count)?;
-    let lines = tuiui::capture::keep_last(tuiui::capture::trim_trailing_blank(lines), n);
+    let lines = if total == 0 {
+        Vec::new()
+    } else {
+        let (from, count) = tuiui::capture::tail_window(total, want, MAX_READ_LINES);
+        let (lines, _) = c.read_text(app, from, count)?;
+        tuiui::capture::keep_last(tuiui::capture::trim_trailing_blank(lines), n)
+    };
     if json {
         let doc = serde_json::json!({ "app": app, "lines": lines });
-        println!("{}", serde_json::to_string(&doc).map_err(std::io::Error::other)?);
-        return Ok(());
+        // Same broken-pipe-tolerant writer as the plain output.
+        return print_lines(&[serde_json::to_string(&doc).map_err(std::io::Error::other)?]);
     }
     print_lines(&lines)
 }
