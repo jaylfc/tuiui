@@ -3,6 +3,19 @@ use tuiui::compositor::CellChange;
 use tuiui::cell::{Cell, Rgba};
 
 #[test]
+fn detect_uses_orig_term_for_kitty_graphics_after_fallback() {
+    // With the missing-terminfo fallback, TERM is rewritten to xterm-256color
+    // while the original (xterm-kitty) is preserved in TUIUI_ORIG_TERM.
+    // Graphics detection must still see the original terminal.
+    std::env::set_var("TUIUI_ORIG_TERM", "xterm-kitty");
+    std::env::set_var("TERM", "xterm-256color");
+    let caps = Caps::detect();
+    assert!(caps.kitty_graphics, "kitty graphics must survive the xterm-256color fallback, got {caps:?}");
+    std::env::remove_var("TUIUI_ORIG_TERM");
+    std::env::remove_var("TERM");
+}
+
+#[test]
 fn truecolor_change_emits_sgr_and_glyph() {
     let caps = Caps { truecolor: true, pixel_mouse: false, kitty_graphics: false };
     let changes = vec![CellChange { x: 2, y: 1, cell: Cell { ch: 'A', fg: Rgba::rgb(255,0,0), bg: Rgba::rgb(0,0,0), attrs: Default::default() } }];

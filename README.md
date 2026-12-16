@@ -233,6 +233,7 @@ This project is currently developed and tested on **macOS** using **[Ghostty](ht
   ```bash
   infocmp -x xterm-ghostty | ssh user@host -- tic -x -
   ```
+- **Missing terminfo (containers):** `tuiui attach` (and bare `tuiui` / `tuiui open`) never fails on a missing terminfo entry. When `TERM` (e.g. `xterm-kitty` from Kitty or `foot` from Foot) has no terminfo entry in the container, tuiui falls back to `xterm-256color` for the client and any daemon it spawns, and logs `term: no terminfo for <term>, using xterm-256color` to `~/tuiui-debug.log`. The original `TERM` is preserved in `TUIUI_ORIG_TERM` so Kitty graphics keep working; set `TERM=xterm-256color` by hand only if you want to skip the fallback.
 
 Persistent remote sessions work today: the daemon + apphost run on the host and keep your apps alive, so you can SSH in, `tuiui attach`, detach (or just drop the connection), and reattach later — from the same terminal, a different one, or another machine — and find everything exactly where you left it.
 
