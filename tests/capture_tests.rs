@@ -98,7 +98,7 @@ fn capture_lines_json_default_and_errors() {
 
     let o = env.run(&["capture"]);
     assert_eq!(o.status.code(), Some(2), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("usage: tuiui capture <app-id> [--lines N] [--json]"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("usage: tuiui capture <app> [--lines N] [--json]"));
 }
 
 #[test]

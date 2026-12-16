@@ -53,6 +53,7 @@ pub mod assistant;
 pub mod claude;
 pub mod viewer;
 pub mod pslist;
+pub mod target;
 pub mod capture;
 pub mod launchargs;
 pub mod restartargs;
