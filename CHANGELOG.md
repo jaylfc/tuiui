@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Fixed
+- **A headless `tuiui reload` left no daemon running**: with no client attached nothing respawned the daemon after it exited for the reload. `tuiui reload` now respawns it itself (apps keep running) and prints `tuiui: reloaded`.
+
 ## [0.2.19] - 2026-12-16
 
 ### Added

@@ -623,7 +623,31 @@ fn attach_status() -> Option<bool> {
 /// Tell a running daemon to reload its frontend (apps keep running via the
 /// apphost). An attached client reconnects on its own.
 fn reload() -> std::io::Result<()> {
+    // With a client attached, that client respawns the daemon. Headless
+    // (`tuiui start`, agent seats) nobody would, so respawn it here.
+    let attached = attach_status();
     if send_control(&tuiui::session::ClientMsg::Reload)? {
+        if attached == Some(false) {
+            let wait = |up: bool| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while attach_status().is_some() != up && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                attach_status().is_some() == up
+            };
+            if !wait(false) {
+                eprintln!("tuiui: the daemon did not exit for the reload within 5s");
+                std::process::exit(1);
+            }
+            tuiui::dbg_log("reload: headless, respawning the daemon");
+            spawn_daemon()?;
+            if !wait(true) {
+                eprintln!("tuiui: the reloaded daemon did not come up within 5s (see ~/tuiui-debug.log)");
+                std::process::exit(1);
+            }
+            println!("tuiui: reloaded");
+            return Ok(());
+        }
         println!("tuiui: reload requested");
     } else {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
