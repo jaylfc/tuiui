@@ -8,6 +8,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Added
 - `tuiui view --read-only <app>` watches one app full-screen through an allowlist sink (only `Watch`/`ReadText` forwarded; no input, paste, mouse, resize, or control requests).
+- `tuiui ps --json` rows gain `state` (`working`/`idle`/`blocked`/`exited`/`unknown` from the Claude session file, never a screen-text guess), `state_since` (ms) and `waiting_for`; new `tuiui wait <app> --for ...` verb polls until a state is reached (exit 0), the app exits (exit 4), or the default 600 s timeout fires (exit 3), with `--after MS` to ignore stale states.
 
 ### Fixed
 - **A headless `tuiui reload` left no daemon running**: with no client attached nothing respawned the daemon after it exited for the reload. `tuiui reload` now respawns it itself (apps keep running) and prints `tuiui: reloaded`.

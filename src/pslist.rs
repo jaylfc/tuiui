@@ -13,6 +13,7 @@
 //! ```
 
 use crate::apphost::AppListEntry;
+use crate::agentstate::State;
 use crate::claude::SessionRef;
 use serde::Serialize;
 
@@ -56,6 +57,14 @@ pub struct PsRow {
     /// The working directory the app was spawned in (`null` = unknown, e.g.
     /// an apphost older than protocol v5).
     pub cwd: Option<String>,
+    /// Agent state: `working`, `idle`, `blocked`, `exited` or `unknown`
+    /// (from the app's Claude session, never a screen-text guess).
+    pub state: State,
+    /// When the state was last established: the session's `statusUpdatedAt`
+    /// in ms, or 0 when unknown.
+    pub state_since: u64,
+    /// What a `waiting` Claude session is waiting for (e.g. `"input needed"`).
+    pub waiting_for: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -98,6 +107,10 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 .find(|s| !s.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| format!("app-{}", a.app));
+            let session = claude(a);
+            let state = crate::agentstate::state_of(session.as_ref(), a.alive);
+            let state_since = crate::agentstate::state_since(session.as_ref(), a.alive);
+            let waiting_for = session.as_ref().and_then(|s| s.waiting_for.clone());
             PsRow {
                 id: a.app,
                 pid: a.pid,
@@ -113,9 +126,12 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 user_renamed: meta.as_ref().map(|m| m.user_renamed).unwrap_or(false),
                 on_desktop: meta.is_some(),
                 minimized: meta.as_ref().map(|m| m.minimized).unwrap_or(false),
-                claude: claude(a).map(|s| PsClaude { session_id: s.session_id, name: s.name }),
+                claude: session.as_ref().map(|s| PsClaude { session_id: s.session_id.clone(), name: s.name.clone() }),
                 name,
                 cwd: a.cwd.clone(),
+                state,
+                state_since,
+                waiting_for,
             }
         })
         .collect()
@@ -183,7 +199,7 @@ mod tests {
     #[test]
     fn row_shape_from_desktop_meta() {
         let rows = rows(&[entry(3, "claude", META, Some("✳ Session x"))], |a| {
-            (a.app == 3).then(|| SessionRef { pid: 9, session_id: "sid".into(), name: Some("Session x".into()), status: None })
+            (a.app == 3).then(|| SessionRef { pid: 9, session_id: "sid".into(), name: Some("Session x".into()), status: None, waiting_for: None, status_at: 0 })
         });
         let v = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(v["id"], 3);

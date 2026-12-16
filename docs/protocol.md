@@ -472,6 +472,17 @@ except `tuiui view`, which renders full-screen in the current one.
   raw. `--keys` text is never wrapped. The `\r` from `--enter` goes after the
   closing marker.
 - `tuiui kill-app <app|all>`: close one hosted app (`all` reaps exited apps).
+- `tuiui wait <app> --for STATE[,STATE...]|change [--after MS] [--timeout SECS] [--json]`:
+  poll the app's agent state until a requested state is reached, print it,
+  and exit 0. `STATE` is one of `idle`, `blocked`, `working`, `exited`;
+  `change` returns on any state transition. `--after MS` makes a state count
+  only once its `state_since` (ms) is greater than MS, which avoids the
+  stale-idle trap right after `tuiui send`; without it, a state that already
+  holds returns at once. Exit 3 on timeout (default 600 s), exit 4 when the
+  app exits (unless `exited` was asked for), exit 1 for no such app or no
+  apphost, exit 2 on a usage error. Each poll opens a fresh short-lived
+  apphost connection; none is held open past the 3 s I/O bound. With
+  `--json`, prints `{"app":N,"state":..,"state_since":N}`.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
 
@@ -499,13 +510,18 @@ hang.
 Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
 busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
 error or a missing terminal.
-
 `tuiui ps --json` prints `{"proto":N,"apps":[...]}`. Besides the existing keys
 (`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`, `rows`, `group`,
-`label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`) each
-row has `name`, the window label scripts should target (the label, else the
-dock group, else the command basename; never empty), and `cwd`, the directory
-the app was spawned in (`null` when the apphost predates protocol v5).
+`label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`)
+each row has `name`, the window label scripts should target (the label, else
+the dock group, else the command basename; never empty), and `cwd`, the
+directory the app was spawned in (`null` when the apphost predates protocol
+v5). Each row also reports the app's agent state: `state` is `working`,
+`idle`, `blocked` or `exited` for a Claude Code session (from
+`~/.claude/sessions/<pid>.json`, never a screen-text guess) and `unknown`
+otherwise; `state_since` is the session's `statusUpdatedAt` in ms (0 when
+unknown); and `waiting_for` is what a `waiting` session is waiting for, or
+`null`.
 
 ### Respawn (apphost protocol v7)
 
