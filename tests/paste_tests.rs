@@ -137,3 +137,16 @@ fn app_without_2004_receives_plain_text() {
     assert!(t.contains("hello"), "text missing:\n{t}");
     assert!(!t.contains("^[[200~"), "markers leaked:\n{t}");
 }
+
+#[test]
+fn huge_paste_is_clipped_on_a_char_boundary_and_fits_the_client_line_cap() {
+    use tuiui::paste::{paste_bytes, MAX_PASTE_BYTES};
+    // Multi-byte chars so a naive byte cut would split one.
+    let text = "é".repeat(MAX_PASTE_BYTES);
+    let bytes = paste_bytes(&text);
+    let inner = &bytes[6..bytes.len() - 6];
+    assert!(inner.len() <= MAX_PASTE_BYTES);
+    assert!(std::str::from_utf8(inner).is_ok(), "clip must land on a char boundary");
+    let msg = serde_json::to_string(&tuiui::session::ClientMsg::Key(bytes)).unwrap();
+    assert!(msg.len() < tuiui::protocol::MAX_CLIENT_LINE, "framed paste line {} must fit the 1 MiB cap", msg.len());
+}

@@ -9,8 +9,32 @@ use crate::protocol::Flags;
 const START: &[u8] = b"\x1b[200~";
 const END: &[u8] = b"\x1b[201~";
 
-/// Frame pasted text as a single bracketed-paste write.
+/// Largest paste forwarded in one write. `ClientMsg::Key` carries its bytes as
+/// a JSON number array (up to 4 chars per byte) and the daemon drops a client
+/// line over `MAX_CLIENT_LINE` (1 MiB), so a bigger paste would disconnect the
+/// client. Longer pastes are cut at a char boundary and the cut is logged.
+pub const MAX_PASTE_BYTES: usize = 192 * 1024;
+
+/// Cut `text` to at most `MAX_PASTE_BYTES`, on a char boundary.
+pub fn clip_paste(text: &str) -> &str {
+    if text.len() <= MAX_PASTE_BYTES {
+        return text;
+    }
+    let mut end = MAX_PASTE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Frame pasted text as a single bracketed-paste write (clipped to
+/// `MAX_PASTE_BYTES`).
 pub fn paste_bytes(text: &str) -> Vec<u8> {
+    let clipped = clip_paste(text);
+    if clipped.len() < text.len() {
+        crate::dbg_log(&format!("paste: clipped {} bytes to {}", text.len(), clipped.len()));
+    }
+    let text = clipped;
     let mut v = Vec::with_capacity(text.len() + START.len() + END.len());
     v.extend_from_slice(START);
     v.extend_from_slice(text.as_bytes());
