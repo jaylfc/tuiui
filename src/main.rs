@@ -1124,6 +1124,22 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
         eprintln!("tuiui send: {e}");
         std::process::exit(2);
     };
+    // Refuse bad or oversized input before connecting or probing, so a usage
+    // error is instant and never depends on the apphost.
+    let keys_bytes = if parsed.keys {
+        Some(sendkeys::encode_keys(&parsed.text).unwrap_or_else(|e| usage_err(e)))
+    } else {
+        if parsed.text.len() > tuiui::paste::MAX_PASTE_BYTES {
+            usage_err(format!(
+                "text is {} bytes; the limit is {}",
+                parsed.text.len(),
+                tuiui::paste::MAX_PASTE_BYTES
+            ));
+        }
+        None
+    };
+    // min_proto 0: `Input` predates every protocol version. Reads and writes
+    // are still bounded by IO_TIMEOUT.
     let mut c = HostConn::open("send", 0)?;
     let app = parsed.app;
     match c.list_apps()?.into_iter().find(|a| a.app == app) {
@@ -1137,8 +1153,8 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
         }
         Some(_) => {}
     }
-    let mut bytes = if parsed.keys {
-        sendkeys::encode_keys(&parsed.text).unwrap_or_else(|e| usage_err(e))
+    let mut bytes = if let Some(k) = keys_bytes {
+        k
     } else {
         let bracketed = if sendkeys::wants_paste(&parsed.text) {
             c.watch(app)?;

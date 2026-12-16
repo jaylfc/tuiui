@@ -187,3 +187,19 @@ fn multiline_to_a_2004_app_is_bracketed() {
     let c = env.wait_capture(id, |c| c.contains("^[[201~"));
     assert!(c.contains("^[[200~"), "expected paste markers: {c}");
 }
+
+/// Bad key names and oversized input are usage errors (exit 2), refused before
+/// any connection: no daemon or apphost is running in this env.
+#[test]
+fn send_bad_input_exits_2_before_connecting() {
+    let env = Env::new("k");
+    let (out, _) = env.run(&["send", "5", "--keys", "NoSuchKey"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(stderr(&out).contains("unknown key"), "{}", stderr(&out));
+    // Many args, each under the OS per-argument limit, joined past the cap.
+    let words: Vec<String> = (0..tuiui::paste::MAX_PASTE_BYTES / 1000 + 2).map(|_| "Up ".repeat(333)).collect();
+    let mut args = vec!["send", "5", "--keys"];
+    args.extend(words.iter().map(String::as_str));
+    let (out, _) = env.run(&args);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

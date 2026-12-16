@@ -67,3 +67,11 @@ fn unknown_keys_error_without_bytes() {
     assert!(encode_keys("C-").is_err());
     assert!(encode_keys("M-").is_err());
 }
+
+#[test]
+fn oversized_key_list_is_refused() {
+    let big = "Up ".repeat(tuiui::paste::MAX_PASTE_BYTES / 3 + 10);
+    assert!(tuiui::sendkeys::encode_keys(&big).is_err());
+    // Just under the input cap still works if the output fits.
+    assert!(tuiui::sendkeys::encode_keys("Up Down C-c").is_ok());
+}

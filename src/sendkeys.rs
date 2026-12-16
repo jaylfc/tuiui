@@ -27,10 +27,17 @@ pub fn encode_text(text: &str, bracketed: bool) -> Result<Vec<u8>, String> {
 
 /// Encode whitespace-separated key names (`Enter`, `C-c`, `M-x`, `Up`, ...).
 /// An unknown name is an error and produces no bytes at all.
+/// Like `encode_text`, input or output over `MAX_PASTE_BYTES` is an error.
 pub fn encode_keys(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() > MAX_PASTE_BYTES {
+        return Err(format!("key list is {} bytes; the limit is {MAX_PASTE_BYTES}", text.len()));
+    }
     let mut out = Vec::new();
     for word in text.split_whitespace() {
         out.extend(encode_key(word)?);
+        if out.len() > MAX_PASTE_BYTES {
+            return Err(format!("keys encode to over {MAX_PASTE_BYTES} bytes"));
+        }
     }
     Ok(out)
 }
