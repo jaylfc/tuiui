@@ -157,6 +157,7 @@ tuiui ps --json  # same, machine-readable, with dock group + window label
 tuiui text <app>  # print an app's scrollback as plain text (--from N --count N)
 tuiui view <app>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --resize fits its PTY to this terminal if no desktop window shows it
+                 # --read-only watches without sending input or resizing (numeric id only)
 tuiui kill-app <app|all>  # kill one (or every) hosted app
 tuiui kill       # shut the daemon down (closes all windows)
 
