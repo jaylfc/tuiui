@@ -100,7 +100,12 @@ pub struct ImgBlob {
 /// an app's child process in place under the same `AppId`. Purely additive,
 /// MIN_COMPAT unchanged: the daemon never sends `Respawn`, and an older
 /// apphost skips the unparseable request line.
-pub const PROTO_VERSION: u32 = 7;
+///
+/// v8: `HostEvt::Frame.scroll_offset` carries how many lines the app's view is
+/// scrolled back into history (0 = live), so the daemon's keyboard scrollback
+/// decides from the apphost's real, clamped offset instead of an estimate.
+/// Additive, MIN_COMPAT unchanged (an old apphost reads as 0: live).
+pub const PROTO_VERSION: u32 = 8;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -173,6 +178,9 @@ pub enum HostEvt {
         /// The app enabled bracketed paste, DECSET 2004 (v6+).
         #[serde(default)]
         bracketed_paste: bool,
+        /// Lines the view is scrolled back into history, 0 = live (v8+).
+        #[serde(default)]
+        scroll_offset: u32,
     },
     /// The app's child exited.
     Gone { app: u64 },
@@ -409,13 +417,14 @@ mod tests {
             title: Some("✳ my session".into()),
             cursor: Some((3, 1)),
             bracketed_paste: true,
+            scroll_offset: 0,
         };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
         let mut r = std::io::BufReader::new(&buf[..]);
         let back: HostEvt = recv(&mut r).unwrap().unwrap();
         match back {
-            HostEvt::Frame { app, grid: g, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste } => {
+            HostEvt::Frame { app, grid: g, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste, .. } => {
                 assert!(bracketed_paste);
                 assert_eq!(title.as_deref(), Some("✳ my session"));
                 assert_eq!(cursor, Some((3, 1)));
@@ -439,7 +448,7 @@ mod tests {
         let grid = CellBuffer::new(1, 1);
         send(&mut buf, &HostEvt::Frame {
             app: 1, grid, placements: vec![], images: vec![], alive: true,
-            mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false,
+            mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
         }).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
         let f = v.get_mut("Frame").unwrap().as_object_mut().unwrap();
@@ -491,6 +500,7 @@ mod tests {
             title: None,
             cursor: None,
             bracketed_paste: false,
+            scroll_offset: 0,
         };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
@@ -513,6 +523,7 @@ mod tests {
             app: 1, grid: CellBuffer::new(1, 1), placements: vec![], images: vec![], alive: true,
             mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None,
             bracketed_paste: true,
+            scroll_offset: 0,
         }).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
         v.get_mut("Frame").unwrap().as_object_mut().unwrap().remove("bracketed_paste");
@@ -520,6 +531,28 @@ mod tests {
         let mut r = std::io::BufReader::new(line.as_bytes());
         match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
             HostEvt::Frame { bracketed_paste, .. } => assert!(!bracketed_paste),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    // A pre-v8 apphost sends no scroll_offset: the frame still parses and
+    // reads as live (0), so keyboard scrollback leaves Home/End to the app.
+    #[test]
+    fn old_frame_without_scroll_offset_parses_as_live() {
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &HostEvt::Frame {
+            app: 1, grid: CellBuffer::new(1, 1), placements: vec![], images: vec![], alive: true,
+            mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None,
+            bracketed_paste: false,
+            scroll_offset: 12,
+        }).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v["Frame"]["scroll_offset"], 12);
+        v.get_mut("Frame").unwrap().as_object_mut().unwrap().remove("scroll_offset");
+        let line = format!("{}\n", v);
+        let mut r = std::io::BufReader::new(line.as_bytes());
+        match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
+            HostEvt::Frame { scroll_offset, .. } => assert_eq!(scroll_offset, 0),
             _ => panic!("wrong variant"),
         }
     }
