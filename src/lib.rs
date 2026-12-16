@@ -1,4 +1,5 @@
 pub mod geometry;
+pub mod scrollkeys;
 pub mod cell;
 pub mod theme;
 pub mod buffer;

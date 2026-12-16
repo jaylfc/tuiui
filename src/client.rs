@@ -595,6 +595,15 @@ pub(crate) fn encode_key(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
         KeyCode::Down => b"\x1b[B".to_vec(),
         KeyCode::Right => b"\x1b[C".to_vec(),
         KeyCode::Left => b"\x1b[D".to_vec(),
+        KeyCode::Home => b"\x1b[H".to_vec(),
+        KeyCode::End => b"\x1b[F".to_vec(),
+        // Shift+PageUp/PageDown always page tuiui's scrollback (scrollkeys.rs).
+        KeyCode::PageUp if mods.contains(KeyModifiers::SHIFT) => b"\x1b[5;2~".to_vec(),
+        KeyCode::PageDown if mods.contains(KeyModifiers::SHIFT) => b"\x1b[6;2~".to_vec(),
+        KeyCode::PageUp => b"\x1b[5~".to_vec(),
+        KeyCode::PageDown => b"\x1b[6~".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
         _ => vec![],
     }
 }
@@ -676,6 +685,28 @@ mod tests {
             }
             _ => panic!("expected ClientCaps message"),
         }
+    }
+
+    // The page keys must leave the real client as the bytes scrollkeys.rs
+    // claims; session tests inject those bytes directly, so pin the encoder.
+    #[test]
+    fn page_keys_encode_as_scrollkeys_expects() {
+        use crate::scrollkeys::{classify, ScrollKey};
+        let none = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
+        let cases = [
+            (KeyCode::PageUp, none, ScrollKey::PageUp),
+            (KeyCode::PageDown, none, ScrollKey::PageDown),
+            (KeyCode::PageUp, shift, ScrollKey::ShiftPageUp),
+            (KeyCode::PageDown, shift, ScrollKey::ShiftPageDown),
+            (KeyCode::Home, none, ScrollKey::Home),
+            (KeyCode::End, none, ScrollKey::End),
+        ];
+        for (code, mods, want) in cases {
+            assert_eq!(classify(&encode_key(code, mods)), Some(want), "{code:?} {mods:?}");
+        }
+        assert_eq!(classify(&encode_key(KeyCode::Up, none)), None);
+        assert_eq!(encode_key(KeyCode::Delete, none), b"\x1b[3~");
     }
 }
 
