@@ -101,3 +101,23 @@ fn start_json_reports_started_then_running() {
     assert_eq!(v["started"], false);
     assert_eq!(v["running"], true);
 }
+
+/// A headless control message is applied exactly once. The wake poke on the
+/// main socket used to carry the message itself, and the unattached daemon
+/// served that poke as a client, re-applying it: 5 launches gave 6 apps.
+#[test]
+fn headless_launch_is_applied_exactly_once() {
+    let env = Env::new("once");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "start failed: {out:?}");
+    for _ in 0..5 {
+        let (out, _) = env.run(&["launch", "sleep", "60"]);
+        assert!(out.status.success(), "launch failed: {out:?}");
+    }
+    // Give any duplicate time to appear before counting.
+    std::thread::sleep(Duration::from_millis(1500));
+    let (out, _) = env.run(&["ps", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ps --json");
+    let n = doc["apps"].as_array().map(|a| a.len()).unwrap_or(0);
+    assert_eq!(n, 5, "5 headless launches must give 5 apps, got {n}: {doc}");
+}
