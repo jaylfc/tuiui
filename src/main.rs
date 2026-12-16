@@ -31,7 +31,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
-use tuiui::protocol::socket_path;
+use tuiui::protocol::{server_argv, socket_dir, socket_path};
 use tuiui::agentstate::{State, WaitStep};
 
 /// A server that fails to start (e.g. a socket dir we must not use) prints one
@@ -477,12 +477,12 @@ fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<Spawned> {
         return Ok(Spawned::AlreadyRunning);
     }
     let exe = std::env::current_exe()?;
-    tuiui::dbg_log(&format!("daemon: spawning {} --daemon", exe.display()));
+    tuiui::dbg_log(&format!("daemon: spawning {} --daemon --instance {}", exe.display(), socket_dir().display()));
     let mut cmd = std::process::Command::new(exe);
     if let Some(sz) = size {
         cmd.env("TUIUI_HEADLESS_SIZE", sz);
     }
-    cmd.arg("--daemon")
+    cmd.args(server_argv("--daemon", &socket_dir()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -954,7 +954,11 @@ fn ps(args: &[String]) -> std::io::Result<()> {
     let json = args.iter().any(|a| a == "--json");
     let (proto, apps) = fetch_app_list()?;
     if json {
-        let doc = tuiui::pslist::PsList { proto, apps: tuiui::pslist::rows(&apps, tuiui::pslist::claude_lookup()) };
+        let doc = tuiui::pslist::PsList {
+            proto,
+            instance: socket_dir(),
+            apps: tuiui::pslist::rows(&apps, tuiui::pslist::claude_lookup()),
+        };
         return put_line(&serde_json::to_string(&doc).map_err(std::io::Error::other)?);
     }
     if apps.is_empty() {

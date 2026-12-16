@@ -259,6 +259,21 @@ pub fn apphost_socket_path() -> PathBuf {
     socket_dir().join("apphost.sock")
 }
 
+/// Build the spawn arguments for a `tuiui --daemon` / `tuiui --apphost`
+/// server, tagged with `instance` (this instance's socket dir) as
+/// `--instance <dir>` so the spawned process is distinguishable in `ps` from
+/// every other tuiui instance. The tag is ignored by the parser (the
+/// `--daemon`/`--apphost` entry points do not read argv); old binaries never
+/// see it because the same binary spawns both sides. The caller prepends the
+/// executable path with `Command::new(exe).args(server_argv(...))`.
+pub fn server_argv(subcommand: &str, instance: &Path) -> Vec<String> {
+    vec![
+        subcommand.to_string(),
+        "--instance".to_string(),
+        instance.to_string_lossy().to_string(),
+    ]
+}
+
 /// Longest `ClientMsg` line the daemon accepts from a client: 1 MiB. Client
 /// messages are keystrokes, mouse events, resizes and short commands; the
 /// largest realistic one is a bracketed paste, far below this. Remote clients

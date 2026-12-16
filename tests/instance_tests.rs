@@ -1,0 +1,87 @@
+//! `--instance <socket-dir>` tagging: every spawned daemon and apphost carries
+//! its instance's socket dir on argv so cleanup can never pkill a real seat.
+
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tuiui::apphost::proto::{send, HostEvt, HostReq};
+use tuiui::protocol::server_argv;
+
+/// A runtime dir private to one test instance (mode 0700, owned by us).
+fn scratch(tag: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("instance-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("xdg")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(root.join("xdg"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    root.join("xdg")
+}
+
+/// A `tuiui` command run against `xdg` as `user`, with stdin closed and debug off.
+fn tuiui(xdg: &Path, user: &str) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_tuiui"));
+    c.env("XDG_RUNTIME_DIR", xdg)
+        .env("HOME", std::env::temp_dir())
+        .env("USER", user)
+        .env_remove("TUIUI_DEBUG")
+        .stdin(Stdio::null());
+    c
+}
+
+fn test_user() -> String {
+    format!("it{}", std::process::id())
+}
+
+#[test]
+fn server_argv_carries_the_instance_dir() {
+    let dir = scratch("argv");
+    let argv = server_argv("--daemon", &dir);
+    assert_eq!(
+        argv.as_slice(),
+        &["--daemon", "--instance", dir.to_str().unwrap()]
+    );
+    let argv = server_argv("--apphost", &dir);
+    assert_eq!(
+        argv.as_slice(),
+        &["--apphost", "--instance", dir.to_str().unwrap()]
+    );
+}
+
+/// `tuiui --apphost --instance <dir>` still starts a serving apphost whose
+/// socket lives in the instance's socket dir.
+#[test]
+fn apphost_starts_with_instance_tag() {
+    let user = test_user();
+    let xdg = scratch("apphost");
+    let instance = xdg.join(format!("tuiui-{user}"));
+    let sock = instance.join("apphost.sock");
+    let mut child = tuiui(&xdg, &user)
+        .args(["--apphost", "--instance", &instance.to_string_lossy()])
+        .spawn()
+        .expect("spawn apphost");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected, "apphost never accepted connections on {sock:?}");
+    // It speaks the apphost protocol: a connect yields a Roster before any reply.
+    let mut s = std::os::unix::net::UnixStream::connect(&sock).expect("connect apphost");
+    send(&mut s, &HostReq::Watch { apps: vec![] }).expect("send Watch");
+    let mut r = BufReader::new(s.try_clone().expect("clone stream"));
+    let roster = (0..64).any(|_| {
+        matches!(
+            tuiui::apphost::proto::recv::<HostEvt, _>(&mut r),
+            Ok(Some(HostEvt::Roster { .. }))
+        )
+    });
+    assert!(roster, "apphost did not send a Roster");
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&sock);
+}
