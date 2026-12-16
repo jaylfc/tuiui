@@ -971,3 +971,40 @@ fn restore_keeps_a_maximized_window_maximized() {
     assert!(r.w <= 120 && r.w >= 110, "a restored maximized window follows the work area, got {r:?}");
     core.shutdown();
 }
+
+fn frame_has(core: &SessionCore, needle: &str) -> bool {
+    core.build_frame().layers.iter().any(|l| {
+        (0..l.buf.height()).any(|y| {
+            let row: String = (0..l.buf.width()).map(|x| l.buf.get(x, y).map(|c| c.ch).unwrap_or(' ')).collect();
+            row.contains(needle)
+        })
+    })
+}
+
+// Jay 2026-12-16: the wheel over a plain (primary-screen, no mouse mode) app
+// like agy must page back through its scrollback.
+#[test]
+fn wheel_over_app_window_shows_its_scrollback() {
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], ..Config::default() });
+    let script = "seq -f 'OLDLINE %03g' 1 160; seq -f 'newline %03g' 161 200; sleep 5";
+    core.apply(ClientMsg::Launch {
+        name: "hist".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: None,
+        maximized: true,
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !frame_has(&core, "newline 200") && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(frame_has(&core, "newline 200"), "app output drawn");
+    assert!(!frame_has(&core, "OLDLINE"), "history not visible before scrolling");
+    core.apply(ClientMsg::ScrollAt { p: Point::new(60, 20), lines: 30 });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !frame_has(&core, "OLDLINE") && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(frame_has(&core, "OLDLINE"), "wheel-up should show scrollback");
+    core.shutdown();
+}

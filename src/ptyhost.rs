@@ -281,10 +281,13 @@ impl AppInstance {
     pub fn snapshot(&self) -> CellBuffer {
         let t = self.term.lock().unwrap();
         let grid = t.grid();
+        // `Line(0)` is the top of the LIVE screen; history is at negative
+        // lines. Shift by the display offset so a wheel scroll is visible.
+        let offset = grid.display_offset() as i32;
         let mut buf = CellBuffer::new(self.cols as i32, self.rows as i32);
         for y in 0..self.rows as i32 {
             for x in 0..self.cols as usize {
-                let cell = &grid[Line(y)][Column(x)];
+                let cell = &grid[Line(y - offset)][Column(x)];
                 let ch = if cell.c == '\0' { ' ' } else { cell.c };
                 let flags = cell.flags;
                 buf.set(
@@ -372,13 +375,26 @@ impl AppInstance {
     /// The next [`snapshot`](Self::snapshot) reflects it automatically, since
     /// the grid index honours the display offset. Returns the resulting offset
     /// (0 = pinned to the live bottom) so callers can show a scrollbar.
+    ///
+    /// On the alternate screen there is no scrollback, so (like xterm/kitty's
+    /// alternate-scroll mode, DECSET 1007, on by default) the wheel reaches an
+    /// app that did not ask for mouse reporting as cursor Up/Down keys instead.
     pub fn scroll(&mut self, lines: i32) -> usize {
-        if let Ok(mut t) = self.term.lock() {
-            t.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
-            t.grid().display_offset()
-        } else {
-            0
+        let keys = match self.term.lock() {
+            Ok(mut t) => match alt_scroll_keys(*t.mode(), lines) {
+                Some(keys) => keys,
+                None => {
+                    t.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+                    return t.grid().display_offset();
+                }
+            },
+            Err(_) => return 0,
+        };
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(&keys);
+            let _ = w.flush();
         }
+        0
     }
 
     /// Current scrollback position and total history depth, for the scrollbar:
@@ -536,8 +552,45 @@ fn idx_to_rgb(i: u8) -> Rgba {
     Rgba::rgb(s(r), s(g), s(b))
 }
 
+/// The bytes a wheel scroll of `lines` (positive = up) should type into an
+/// app in terminal `mode`, or `None` when it should scroll the scrollback
+/// instead: only on the alternate screen, with alternate-scroll on and no
+/// mouse reporting (a mouse app gets real wheel events via passthrough).
+/// Cursor keys follow DECCKM (`ESC O A` in application mode, else `ESC [ A`).
+pub fn alt_scroll_keys(mode: alacritty_terminal::term::TermMode, lines: i32) -> Option<Vec<u8>> {
+    use alacritty_terminal::term::TermMode;
+    if lines == 0
+        || !mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+        || mode.intersects(TermMode::MOUSE_MODE)
+    {
+        return None;
+    }
+    let prefix: &[u8] = if mode.contains(TermMode::APP_CURSOR) { b"\x1bO" } else { b"\x1b[" };
+    let dir = if lines > 0 { b'A' } else { b'B' };
+    let n = lines.unsigned_abs().min(100) as usize;
+    let mut out = Vec::with_capacity(n * 3);
+    for _ in 0..n {
+        out.extend_from_slice(prefix);
+        out.push(dir);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
+    use alacritty_terminal::term::TermMode;
+
+    #[test]
+    fn alt_scroll_keys_only_on_alt_screen_without_mouse() {
+        let alt = TermMode::default() | TermMode::ALT_SCREEN;
+        assert_eq!(alt_scroll_keys(alt, 2).unwrap(), b"\x1b[A\x1b[A".to_vec());
+        assert_eq!(alt_scroll_keys(alt, -1).unwrap(), b"\x1b[B".to_vec());
+        assert_eq!(alt_scroll_keys(alt | TermMode::APP_CURSOR, 1).unwrap(), b"\x1bOA".to_vec());
+        assert_eq!(alt_scroll_keys(alt, 0), None);
+        assert_eq!(alt_scroll_keys(TermMode::default(), 3), None, "primary screen scrolls history");
+        assert_eq!(alt_scroll_keys(alt | TermMode::MOUSE_REPORT_CLICK, 3), None, "mouse apps get wheel events");
+        assert_eq!(alt_scroll_keys(alt - TermMode::ALTERNATE_SCROLL, 3), None, "DECRST 1007 opts out");
+    }
     use super::*;
     use alacritty_terminal::vte::ansi::Processor;
 
