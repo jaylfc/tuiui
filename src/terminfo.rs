@@ -115,8 +115,8 @@ mod tests {
     fn finds_first_char_layout() {
         let root = std::env::temp_dir().join("tuiui-term-test-first-char");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("x").join("xterm-kitty")).unwrap();
-        std::fs::write(root.join("x").join("xterm-kitty").join("xterm-kitty"), b"").unwrap();
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::write(root.join("x").join("xterm-kitty"), b"").unwrap();
         let env = env_of(&[("TERMINFO", root.to_str().unwrap())]);
         assert!(terminfo_exists("xterm-kitty", &env));
         // a different term absent from both $TERMINFO and the system defaults
@@ -128,8 +128,8 @@ mod tests {
         let root = std::env::temp_dir().join("tuiui-term-test-hex");
         let _ = std::fs::remove_dir_all(&root);
         // 'x' = 0x78
-        std::fs::create_dir_all(root.join("78").join("xterm-kitty")).unwrap();
-        std::fs::write(root.join("78").join("xterm-kitty").join("xterm-kitty"), b"").unwrap();
+        std::fs::create_dir_all(root.join("78")).unwrap();
+        std::fs::write(root.join("78").join("xterm-kitty"), b"").unwrap();
         let env = env_of(&[("TERMINFO", root.to_str().unwrap())]);
         assert!(terminfo_exists("xterm-kitty", &env));
     }
@@ -138,8 +138,8 @@ mod tests {
     fn finds_in_home_terminfo() {
         let root = std::env::temp_dir().join("tuiui-term-test-home");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".terminfo").join("f").join("foot")).unwrap();
-        std::fs::write(root.join(".terminfo").join("f").join("foot").join("foot"), b"").unwrap();
+        std::fs::create_dir_all(root.join(".terminfo").join("f")).unwrap();
+        std::fs::write(root.join(".terminfo").join("f").join("foot"), b"").unwrap();
         let env = env_of(&[("HOME", root.to_str().unwrap())]);
         assert!(terminfo_exists("foot", &env));
     }
