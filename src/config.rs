@@ -61,6 +61,12 @@ pub struct Config {
     /// Open new app windows maximized (filling the work area).
     #[serde(default)]
     pub launch_maximized: bool,
+    /// Provisional desktop size ("COLSxROWS") the daemon uses until a client
+    /// attaches and reports its real terminal size. Cols 40..=1000, rows
+    /// 10..=500; anything else logs and falls back to 160x45. Read it via
+    /// [`Config::headless_size`].
+    #[serde(default = "default_headless_size")]
+    pub headless_size: String,
     /// Active color theme name (one of the preset names in `theme::PRESETS`).
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -155,6 +161,7 @@ impl Default for Config {
             tile_gap: 0,
             auto_tile: false,
             launch_maximized: false,
+            headless_size: default_headless_size(),
             theme: "midnight".into(),
             default_project_dir: None,
             recent_dirs: Vec::new(),
@@ -196,6 +203,23 @@ fn default_dock_badges() -> std::collections::BTreeMap<String, String> {
         .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+fn default_headless_size() -> String { "160x45".into() }
+
+/// Built-in headless desktop size, used when `headless_size` is invalid.
+pub const DEFAULT_HEADLESS_SIZE: (i32, i32) = (160, 45);
+
+/// Parse a strict "COLSxROWS" string; `None` unless both numbers are plain
+/// digits and within the headless bounds (cols 40..=1000, rows 10..=500).
+pub fn parse_size(s: &str) -> Option<(i32, i32)> {
+    let (c, r) = s.split_once('x')?;
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(c) || !digits(r) {
+        return None;
+    }
+    let (c, r): (i32, i32) = (c.parse().ok()?, r.parse().ok()?);
+    ((40..=1000).contains(&c) && (10..=500).contains(&r)).then_some((c, r))
+}
+
 fn default_theme() -> String { "midnight".into() }
 fn default_assistant_mode() -> String { "panel".into() }
 fn default_update_branch() -> String { "main".into() }
@@ -223,6 +247,18 @@ fn config_file_path(
 }
 
 impl Config {
+    /// The provisional headless desktop size as (cols, rows). An invalid
+    /// `headless_size` is logged and replaced by 160x45.
+    pub fn headless_size(&self) -> (i32, i32) {
+        parse_size(&self.headless_size).unwrap_or_else(|| {
+            crate::dbg_log(&format!(
+                "config: invalid headless_size {:?} (want COLSxROWS, cols 40-1000, rows 10-500); using 160x45",
+                self.headless_size
+            ));
+            DEFAULT_HEADLESS_SIZE
+        })
+    }
+
     /// Parse a `Config` from a TOML string.
     pub fn from_toml_str(s: &str) -> Result<Config, toml::de::Error> { toml::from_str(s) }
 

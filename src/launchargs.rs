@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--json] <command> [args...]";
+pub const USAGE: &str = "usage: tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--max] [--json] <command> [args...]";
 
 /// Parsed `tuiui launch` command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub struct LaunchArgs {
     pub cwd: Option<PathBuf>,
     pub name: Option<String>,
     pub json: bool,
+    /// Open the window maximized (`--max`).
+    pub maximized: bool,
     pub command: String,
     pub args: Vec<String>,
 }
@@ -27,6 +29,7 @@ pub fn parse_launch_args(args: &[String], cur_dir: &Path) -> Result<LaunchArgs, 
         cwd: None,
         name: None,
         json: false,
+        maximized: false,
         command: String::new(),
         args: Vec::new(),
     };
@@ -38,6 +41,7 @@ pub fn parse_launch_args(args: &[String], cur_dir: &Path) -> Result<LaunchArgs, 
     while let Some(a) = args.get(i) {
         match a.as_str() {
             "--json" => out.json = true,
+            "--max" => out.maximized = true,
             "--place" => out.place = Some(value(&mut i, "--place")?),
             "--name" => out.name = Some(value(&mut i, "--name")?),
             "--cwd" => {

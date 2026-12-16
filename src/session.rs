@@ -156,6 +156,9 @@ pub enum ClientMsg {
         /// senders, which never had the field, still parse.
         #[serde(default)]
         cwd: Option<String>,
+        /// Open the window maximized, whatever `launch_maximized` says.
+        #[serde(default)]
+        maximized: bool,
     },
     /// Left-button press at screen coordinates `p`.
     MouseDown(Point),
@@ -1565,6 +1568,16 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// Return the currently focused [`WindowId`], if any.
     pub fn focused(&self) -> Option<WindowId> { self.wm.focused() }
 
+    /// Test helper: the (cols, rows) of every hosted app's terminal grid.
+    #[doc(hidden)]
+    pub fn app_sizes_for_test(&self) -> Vec<(i32, i32)> {
+        let ids = self.apphost.list();
+        ids.iter()
+            .filter_map(|id| self.apphost.snapshot(*id))
+            .map(|b| (b.width(), b.height()))
+            .collect()
+    }
+
     /// Test helper: the focused window's outer rect (titlebar + borders).
     #[doc(hidden)]
     pub fn focused_window_rect_for_test(&self) -> Option<crate::geometry::Rect> {
@@ -1719,7 +1732,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             crate::dbg_log(&format!("apply {:?}", msg));
         }
         match msg {
-            ClientMsg::Launch { name, command, args, cwd } => {
+            ClientMsg::Launch { name, command, args, cwd, maximized } => {
                 // The `tuiui launch` escape hatch (CLI / assistant / dock pins).
                 // A bare launch of a catalog-flagged CLI tool would open a window
                 // that prints usage and instantly dies, so give it the same
@@ -1733,7 +1746,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 } else {
                     (command, args)
                 };
-                self.launch_in(name, command, args, cwd.map(std::path::PathBuf::from));
+                self.launch_in(name, command, args, cwd.map(std::path::PathBuf::from), maximized);
             }
             ClientMsg::MouseDown(p) => {
                 self.cursor = p;
@@ -1776,9 +1789,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // Re-fit the desktop grid so icons stay anchored top-right.
                 self.desktop.layout(w, h);
                 // Re-fit any maximized window and its app to the new work area.
-                if let Some(id) = self.wm.focused() {
-                    self.sync_app_size(id);
-                }
+                self.sync_all_app_sizes();
                 self.auto_tile_if_enabled();
                 if self.simple {
                     if let Some(fid) = self.wm.focused() {
@@ -2304,14 +2315,14 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.cfg.recent_dirs.insert(0, p);
         self.cfg.recent_dirs.truncate(10);
         let _ = self.cfg.save();
-        self.launch_in(pending.name, pending.command, pending.args, Some(path));
+        self.launch_in(pending.name, pending.command, pending.args, Some(path), false);
     }
 
     /// Launch an app, first opening the working-directory picker when it is
     /// flagged `requires_cwd` and has no fixed directory.
     fn launch_maybe_cwd(&mut self, name: String, command: String, args: Vec<String>, requires_cwd: bool, fixed: Option<String>) {
         if let Some(dir) = fixed {
-            self.launch_in(name, command, args, Some(expand_tilde(&dir)));
+            self.launch_in(name, command, args, Some(expand_tilde(&dir)), false);
         } else if requires_cwd {
             self.dirpicker = Some(crate::dirpicker::DirPicker::new(
                 self.picker_root(),
@@ -2943,7 +2954,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     .and_then(|a| a.rsplit('/').next())
                     .unwrap_or(&command)
                     .to_string();
-                self.launch_in(name, command, args, cwd);
+                self.launch_in(name, command, args, cwd, false);
             }
             None => {}
         }
@@ -2973,7 +2984,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                             .unwrap_or(&command)
                             .to_string();
                         let cwd = path.parent().map(|p| p.to_path_buf());
-                        self.launch_in(name, command, args, cwd);
+                        self.launch_in(name, command, args, cwd, false);
                     }
                     crate::openwith::OpenAction::OpenWithMenu => {}
                 }
@@ -3103,7 +3114,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// is added (silently drops the launch request — the caller can surface an
     /// error later via a `CoreMsg` notification once that protocol exists).
     fn launch(&mut self, name: String, command: String, args: Vec<String>) {
-        self.launch_in(name, command, args, None);
+        self.launch_in(name, command, args, None, false);
     }
 
     /// Open a new shell window (the dock "+" button / quick-launch). Uses `$SHELL`
@@ -3120,7 +3131,7 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Spawn a new PTY-backed window, starting the child in `cwd` (or the user's
     /// home when `None`).
-    fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>) {
+    fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) {
         crate::dbg_log(&format!("launch_in {} cmd={}", name, command));
         // Cascade new windows with a generous offset so each one is clearly
         // visible (not buried under the previous window), clamped so the whole
@@ -3137,7 +3148,7 @@ or a remote-side error — its authorized_keys was left untouched)",
         let rect = Rect::new(x, y, win_w, win_h);
         let id = self.wm.add_window(name.clone(), rect);
         // Optionally open maximized (fills the work area) before sizing the PTY.
-        if self.cfg.launch_maximized {
+        if self.cfg.launch_maximized || maximized {
             self.wm.maximize_toggle(id);
         }
         let content = self.wm.get(id).unwrap().content_rect();

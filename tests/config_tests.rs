@@ -70,3 +70,36 @@ fn desktop_defaults_have_files_and_store_pins() {
     assert!(cmds.contains(&"@store"));
     assert!(c.desktop_positions.is_empty());
 }
+
+#[test]
+fn headless_size_defaults_to_160x45() {
+    assert_eq!(Config::default().headless_size(), (160, 45));
+    let c = Config::from_toml_str("snap_threshold = 4").unwrap();
+    assert_eq!(c.headless_size(), (160, 45));
+}
+
+#[test]
+fn headless_size_parses_valid_value() {
+    let c = Config::from_toml_str("headless_size = \"180x60\"").unwrap();
+    assert_eq!(c.headless_size(), (180, 60));
+    let c = Config::from_toml_str("headless_size = \"40x10\"").unwrap();
+    assert_eq!(c.headless_size(), (40, 10));
+    let c = Config::from_toml_str("headless_size = \"1000x500\"").unwrap();
+    assert_eq!(c.headless_size(), (1000, 500));
+}
+
+#[test]
+fn headless_size_out_of_range_or_garbage_falls_back() {
+    for bad in ["39x50", "1001x50", "200x9", "200x501", "0x0", "abc", "200", "200x", "x50", "-5x50", "200x50x1"] {
+        let c = Config::from_toml_str(&format!("headless_size = \"{bad}\"")).unwrap();
+        assert_eq!(c.headless_size(), (160, 45), "{bad:?} must fall back");
+    }
+}
+
+#[test]
+fn parse_size_is_strict() {
+    use tuiui::config::parse_size;
+    assert_eq!(parse_size("120x40"), Some((120, 40)));
+    assert_eq!(parse_size("10x5"), None);
+    assert_eq!(parse_size(" 120x40"), None);
+}

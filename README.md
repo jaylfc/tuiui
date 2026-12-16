@@ -100,7 +100,9 @@ tuiui            # start the daemon (if needed) and attach
 
 ```bash
 tuiui start              # start the daemon headless (idempotent, no terminal needed)
+tuiui start --size 180x50  # same, with a chosen headless desktop size (fresh start only)
 tuiui launch htop        # open an app in the running desktop, no client attached
+tuiui launch --max <cmd> # open it maximized, so its PTY fills the desktop
 tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and window name;
                          # prints the new app id (--json for scripts)
 tuiui ps                 # list hosted apps (--json for scripts)
@@ -266,6 +268,7 @@ grid_cols = 3
 tile_gap = 0
 auto_tile = false
 launch_maximized = false  # true = new windows open maximized (Settings → Windows)
+headless_size = "160x45"  # desktop size before any client attaches (COLSxROWS; cols 40-1000, rows 10-500)
 
 # Working-directory picker (for coding agents flagged requires_cwd)
 default_project_dir = "~/Development"   # picker opens here (default: ~)
