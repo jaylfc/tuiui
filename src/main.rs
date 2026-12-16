@@ -236,7 +236,11 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let (_, now) = fetch_app_list()?;
-        if let Some(app) = now.iter().find(|a| !known.contains(&a.app) && same_cmd(&a.cmd)) {
+        // Prefer a new app running our command; the daemon may wrap a catalog
+        // CLI tool in a shell, so a single new app of any command is ours too.
+        let fresh: Vec<_> = now.iter().filter(|a| !known.contains(&a.app)).collect();
+        let found = fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None });
+        if let Some(app) = found {
             if la.json {
                 println!("{}", serde_json::json!({"app": app.app, "pid": app.pid, "name": name}));
             } else {
