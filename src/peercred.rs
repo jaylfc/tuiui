@@ -26,7 +26,22 @@ pub fn peer_uid(s: &UnixStream) -> std::io::Result<u32> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    if !peercred_len_ok(len as usize) {
+        crate::dbg_log(&format!(
+            "peercred: SO_PEERCRED returned cred length {len}, expected {}, refusing",
+            std::mem::size_of::<libc::ucred>()
+        ));
+        return Err(std::io::Error::other("SO_PEERCRED credential length mismatch"));
+    }
     Ok(cred.uid)
+}
+
+/// True when the credential length returned by `getsockopt(SO_PEERCRED)` matches
+/// `size_of::<libc::ucred>()`. Any other length is a mismatch: the kernel returned
+/// a truncated or future struct, so callers must fail closed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn peercred_len_ok(len: usize) -> bool {
+    len == std::mem::size_of::<libc::ucred>()
 }
 
 /// The effective uid of the process on the other end of `s`.
@@ -71,4 +86,27 @@ pub fn check_or_log(s: &UnixStream, name: &str) -> bool {
         }
     }
     ok
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod len_tests {
+    use super::peercred_len_ok;
+    use std::mem::size_of;
+
+    #[test]
+    fn exact_len_is_ok() {
+        assert!(peercred_len_ok(size_of::<libc::ucred>()));
+    }
+
+    #[test]
+    fn short_len_is_rejected() {
+        assert!(!peercred_len_ok(size_of::<libc::ucred>().saturating_sub(1)));
+        assert!(!peercred_len_ok(0));
+    }
+
+    #[test]
+    fn long_len_is_rejected() {
+        assert!(!peercred_len_ok(size_of::<libc::ucred>() + 1));
+    }
 }
