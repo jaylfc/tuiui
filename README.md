@@ -222,6 +222,25 @@ can find and launch your apps — re-run `tuiui service install` to refresh them
 apphost is idempotent: a redundant start (service + the daemon's on-demand spawn)
 exits cleanly instead of fighting over the socket.
 
+### After a reboot
+
+Apps survive client detach, SSH disconnects, frontend reloads and binary
+updates: they run in the separate apphost process, not the UI you attach to.
+They do not survive the apphost stopping or the host rebooting; after a reboot
+the apphost comes back empty, with no apps.
+
+`tuiui service install` runs the apphost as a per-user service (a launchd
+LaunchAgent on macOS, a systemd `--user` unit on Linux / WSL2; old WSL falls
+back to `~/.profile`). With `loginctl enable-linger $USER` it starts at boot.
+It launches only the apphost itself: your agent seats are not restored
+automatically.
+
+Agent CLIs resume their own sessions: `tuiui ps --json` reports each Claude
+app's session id in its `claude` field, so a seat script can relaunch where it
+left off:
+
+    tuiui launch --name <seat> --max -- claude --resume <id> ...
+
 ### Current development setup
 
 This project is currently developed and tested on **macOS** using **[Ghostty](https://ghostty.org)**, frequently driving a tuiui instance **running on a remote machine over SSH** (the Mac is the thin client; tuiui and the apps run on the host). Two things matter in that setup:
