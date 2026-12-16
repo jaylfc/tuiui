@@ -49,6 +49,7 @@ pub mod assistant;
 pub mod claude;
 pub mod viewer;
 pub mod pslist;
+pub mod capture;
 pub mod places;
 pub mod usershell;
 
