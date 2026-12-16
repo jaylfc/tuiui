@@ -4,7 +4,8 @@
 //! prompt and never open this dialog.
 //!
 //! Like [`crate::powermenu`], the widget is pure UI state + geometry — it never
-//! touches the session. A confirmed click/key reports the [`WindowId`] to close.
+//! touches the session. A click reports the chosen [`CloseAction`] (Detach keeps
+//! the app running, Kill closes it); the keyboard default is Detach.
 
 use crate::buffer::CellBuffer;
 use crate::cell::Cell;
@@ -21,21 +22,44 @@ pub struct ConfirmClose {
 
 // ── Geometry (shared by render + hit-test so they can never drift) ──────────────
 
-/// The centered dialog box.
+/// Fixed button widths and the gap between neighbours.
+const DETACH_W: i32 = 10;
+const KILL_W: i32 = 8;
+const CANCEL_W: i32 = 10;
+const BTN_GAP: i32 = 2;
+/// Row span of all three buttons laid end to end.
+const BUTTONS_W: i32 = DETACH_W + BTN_GAP + KILL_W + BTN_GAP + CANCEL_W;
+
+/// The centered dialog box. Never narrower than the buttons plus a 2-cell margin
+/// each side, so on any screen wide enough for that the buttons fit inside.
 fn dialog_rect(w: i32, h: i32) -> Rect {
-    let box_w = 52.min((w - 2).max(20));
+    let box_w = 52.min((w - 2).max(BUTTONS_W + 4));
     let box_h = 7.min((h - 1).max(5));
     Rect::new((w - box_w) / 2, ((h - box_h) / 2).max(0), box_w, box_h)
 }
 
-/// Screen rects of the dialog's `(Cancel, Close)` buttons.
-fn dialog_buttons(w: i32, h: i32) -> (Rect, Rect) {
+/// Screen rects of the dialog's `(Detach, Kill, Cancel)` buttons, laid out
+/// sequentially left to right (each starts `BTN_GAP` after the previous one
+/// ends), so they can never overlap, even if a very narrow screen clips them.
+fn dialog_buttons(w: i32, h: i32) -> (Rect, Rect, Rect) {
     let d = dialog_rect(w, h);
     let by = d.y + d.h - 2;
-    let cancel = Rect::new(d.x + 2, by, 10, 1);
-    let close_w = 14;
-    let close = Rect::new(d.x + d.w - 2 - close_w, by, close_w, 1);
-    (cancel, close)
+    let x0 = d.x + 2 + ((d.w - 4 - BUTTONS_W) / 2).max(0);
+    let detach = Rect::new(x0, by, DETACH_W, 1);
+    let kill = Rect::new(detach.x + detach.w + BTN_GAP, by, KILL_W, 1);
+    let cancel = Rect::new(kill.x + kill.w + BTN_GAP, by, CANCEL_W, 1);
+    (detach, kill, cancel)
+}
+
+/// What a click on the dialog chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Minimize the window; the app keeps running.
+    Detach(WindowId),
+    /// Close the window and kill the app.
+    Kill(WindowId),
+    /// Dismiss the dialog, nothing else.
+    Cancel,
 }
 
 impl ConfirmClose {
@@ -64,26 +88,36 @@ impl ConfirmClose {
         self.target.as_ref().map(|(id, _)| *id)
     }
 
-    /// Route a click while open. Returns the window to close when the Close
-    /// button is hit; otherwise the click is consumed (Cancel, or a click
-    /// outside the box, dismisses the dialog).
-    pub fn on_click(&mut self, p: Point, w: i32, h: i32) -> Option<WindowId> {
-        let id = match self.target {
-            Some((id, _)) => id,
-            None => return None,
+    /// Route a click while open. Returns the chosen action when a button is hit
+    /// (or the click lands outside the box, which cancels); a click inside the
+    /// box but on no button is consumed with no action. The dialog dismisses
+    /// whenever an action is returned.
+    pub fn on_click(&mut self, p: Point, w: i32, h: i32) -> Option<CloseAction> {
+        let id = self.target()?;
+        let (detach, kill, cancel) = dialog_buttons(w, h);
+        let action = if detach.contains(p) {
+            CloseAction::Detach(id)
+        } else if kill.contains(p) {
+            CloseAction::Kill(id)
+        } else if cancel.contains(p) || !dialog_rect(w, h).contains(p) {
+            CloseAction::Cancel
+        } else {
+            return None;
         };
-        let (cancel, close) = dialog_buttons(w, h);
-        if close.contains(p) {
-            self.close();
-            return Some(id);
-        }
-        if cancel.contains(p) || !dialog_rect(w, h).contains(p) {
-            self.close();
-        }
-        None
+        self.close();
+        Some(action)
     }
 
-    /// Keyboard confirm (Enter / y). Returns the window to close.
+    /// Centre of button `i` (0 Detach, 1 Kill, 2 Cancel), for session tests.
+    #[doc(hidden)]
+    pub fn button_center_for_test(&self, i: usize, w: i32, h: i32) -> Point {
+        let (d, k, c) = dialog_buttons(w, h);
+        let r = [d, k, c][i];
+        Point::new(r.x + r.w / 2, r.y)
+    }
+
+    /// Keyboard confirm (Enter / y): the default, safe choice, Detach. Returns
+    /// the window to detach (minimize).
     pub fn confirm(&mut self) -> Option<WindowId> {
         let id = self.target();
         self.close();
@@ -122,10 +156,10 @@ impl ConfirmClose {
         }
         buf.set(0, d.h - 1, b('╰'));
         buf.set(d.w - 1, d.h - 1, b('╯'));
-        // Message: "Close "<title>"? This quits the app." — truncate a long title
-        // so the message fits inside the box.
+        // Message: `Close "<title>"?` plus a line saying what Detach does; a long
+        // title is truncated so the message fits inside the box.
         let avail = (d.w as usize).saturating_sub(4);
-        let suffix = "? This quits the app.";
+        let suffix = "?";
         let head = "Close \"";
         let budget = avail.saturating_sub(head.len() + 1 + suffix.len());
         let shown: String = if title.chars().count() > budget {
@@ -137,12 +171,19 @@ impl ConfirmClose {
         };
         let msg = format!("{head}{shown}\"{suffix}");
         buf.write_str(2, 2, &msg, t.text, t.window_bg);
-        // Buttons (local coords; pad labels to fill their hit rects).
-        let (cancel, close) = dialog_buttons(w, h);
+        // Only when a free row sits above the buttons (tiny screens drop it).
+        if d.h - 2 > 3 {
+            buf.write_str(2, 3, "Detach keeps it running.", t.text, t.window_bg);
+        }
+        // Buttons (local coords; pad labels to fill their hit rects). Detach is
+        // the default, drawn selected.
+        let (detach, kill, cancel) = dialog_buttons(w, h);
+        let detach_s = format!("{:^width$}", "Detach", width = detach.w as usize);
+        buf.write_str(detach.x - d.x, detach.y - d.y, &detach_s, t.title_fg, t.title_focus);
+        let kill_s = format!("{:^width$}", "Kill", width = kill.w as usize);
+        buf.write_str(kill.x - d.x, kill.y - d.y, &kill_s, t.close_fg, t.active_bg);
         let cancel_s = format!("{:^width$}", "Cancel", width = cancel.w as usize);
         buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, t.text, t.active_bg);
-        let close_s = format!("{:^width$}", "Close", width = close.w as usize);
-        buf.write_str(close.x - d.x, close.y - d.y, &close_s, t.close_fg, t.accent);
         vec![Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None }]
     }
 }
@@ -165,12 +206,22 @@ mod tests {
     }
 
     #[test]
-    fn click_close_returns_window_and_dismisses() {
+    fn click_kill_returns_kill_and_dismisses() {
         let (w, h) = (120, 40);
         let mut c = ConfirmClose::new();
         c.open(WindowId(3), "htop".into());
-        let (_, close) = dialog_buttons(w, h);
-        assert_eq!(c.on_click(center(close), w, h), Some(WindowId(3)));
+        let (_, kill, _) = dialog_buttons(w, h);
+        assert_eq!(c.on_click(center(kill), w, h), Some(CloseAction::Kill(WindowId(3))));
+        assert!(!c.is_open());
+    }
+
+    #[test]
+    fn click_detach_returns_detach_and_dismisses() {
+        let (w, h) = (120, 40);
+        let mut c = ConfirmClose::new();
+        c.open(WindowId(3), "htop".into());
+        let (detach, _, _) = dialog_buttons(w, h);
+        assert_eq!(c.on_click(center(detach), w, h), Some(CloseAction::Detach(WindowId(3))));
         assert!(!c.is_open());
     }
 
@@ -179,9 +230,44 @@ mod tests {
         let (w, h) = (120, 40);
         let mut c = ConfirmClose::new();
         c.open(WindowId(3), "htop".into());
-        let (cancel, _) = dialog_buttons(w, h);
-        assert_eq!(c.on_click(center(cancel), w, h), None);
+        let (_, _, cancel) = dialog_buttons(w, h);
+        assert_eq!(c.on_click(center(cancel), w, h), Some(CloseAction::Cancel));
         assert!(!c.is_open());
+    }
+
+    #[test]
+    fn click_in_box_off_button_is_consumed_without_action() {
+        let (w, h) = (120, 40);
+        let mut c = ConfirmClose::new();
+        c.open(WindowId(3), "htop".into());
+        let d = dialog_rect(w, h);
+        assert_eq!(c.on_click(Point::new(d.x + 1, d.y + 2), w, h), None);
+        assert!(c.is_open(), "a click inside the box off any button keeps it open");
+    }
+
+    #[test]
+    fn buttons_never_overlap_and_each_centre_hits_its_action() {
+        for w in 10..=120 {
+            for h in [8, 24, 40] {
+                let (d, k, c) = dialog_buttons(w, h);
+                assert!(d.x + d.w + BTN_GAP <= k.x, "detach/kill overlap at w={w}");
+                assert!(k.x + k.w + BTN_GAP <= c.x, "kill/cancel overlap at w={w}");
+                for (r, want) in [
+                    (d, CloseAction::Detach(WindowId(5))),
+                    (k, CloseAction::Kill(WindowId(5))),
+                    (c, CloseAction::Cancel),
+                ] {
+                    // A centre clipped off a very narrow screen is outside the
+                    // dialog box and is not meaningful to click.
+                    if !dialog_rect(w, h).contains(center(r)) {
+                        continue;
+                    }
+                    let mut cc = ConfirmClose::new();
+                    cc.open(WindowId(5), "x".into());
+                    assert_eq!(cc.on_click(center(r), w, h), Some(want), "w={w} h={h}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -189,12 +275,12 @@ mod tests {
         let (w, h) = (120, 40);
         let mut c = ConfirmClose::new();
         c.open(WindowId(3), "htop".into());
-        assert_eq!(c.on_click(Point::new(0, 0), w, h), None);
+        assert_eq!(c.on_click(Point::new(0, 0), w, h), Some(CloseAction::Cancel));
         assert!(!c.is_open());
     }
 
     #[test]
-    fn keyboard_confirm_and_cancel() {
+    fn keyboard_confirm_is_detach_and_cancel_dismisses() {
         let mut c = ConfirmClose::new();
         c.open(WindowId(9), "bash".into());
         assert_eq!(c.confirm(), Some(WindowId(9)));
