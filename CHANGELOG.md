@@ -11,6 +11,7 @@ carry user-visible feature work and the occasional breaking config change.
 - `headless_size` config key and `tuiui start --size COLSxROWS` set the provisional desktop size of a headless daemon (default 160x45, was 100x30), and `tuiui launch --max` opens that window maximized, so agent seats get a roomy PTY with no client attached.
 
 ### Fixed
+- **A maximized window stays maximized across a reload**: window meta now records `maximized`, so a `tuiui launch --max` seat is re-maximized after a frontend reload (`tuiui reload`, update) and keeps following the desktop size, instead of shrinking back to a fixed rect.
 - **`tuiui launch --name X` returns only once X is the app's name**: the window name reached the app server just after the spawn, so a script's next `tuiui send X` could miss it (`no app named X`).
 
 ## [0.2.18] - 2026-12-16

@@ -956,3 +956,18 @@ fn old_launch_json_without_maximized_parses_as_false() {
         _ => panic!("not a Launch"),
     }
 }
+
+#[test]
+fn restore_keeps_a_maximized_window_maximized() {
+    // A `launch --max` seat must stay maximized across a frontend reload: after
+    // restore, a resize to a smaller desktop re-fits it to the work area.
+    let mut core = SessionCore::new(160, 45, Config::default());
+    core.apply(ClientMsg::Launch { name: "seat".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: true });
+    core.sync_app_meta();
+    core.forget_windows_for_test();
+    assert_eq!(core.restore_windows_from_host(), 1);
+    core.apply(ClientMsg::Resize { w: 120, h: 40 });
+    let r = core.focused_window_rect_for_test().expect("restored window");
+    assert!(r.w <= 120 && r.w >= 110, "a restored maximized window follows the work area, got {r:?}");
+    core.shutdown();
+}
