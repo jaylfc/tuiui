@@ -623,12 +623,38 @@ fn attach_status() -> Option<bool> {
 /// Tell a running daemon to reload its frontend (apps keep running via the
 /// apphost). An attached client reconnects on its own.
 fn reload() -> std::io::Result<()> {
-    if send_control(&tuiui::session::ClientMsg::Reload)? {
-        println!("tuiui: reload requested");
-    } else {
+    if !send_control(&tuiui::session::ClientMsg::Reload)? {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
     }
+    // An attached client respawns the daemon on its own. Headless (`tuiui
+    // start`, agent seats) nobody would. Deciding up front from
+    // `attach_status` is unreliable (a wake poke briefly reads as attached),
+    // so wait for the old daemon to exit, give a client a moment to bring
+    // the new one up, and respawn it ourselves if nobody did.
+    let until = |up: bool, d: Duration| {
+        let deadline = std::time::Instant::now() + d;
+        while attach_status().is_some() != up && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        attach_status().is_some() == up
+    };
+    if !until(false, Duration::from_secs(5)) {
+        eprintln!("tuiui: the daemon did not exit for the reload within 5s");
+        std::process::exit(1);
+    }
+    if !until(true, Duration::from_millis(1500)) {
+        tuiui::dbg_log("reload: no client respawned the daemon, respawning it");
+        if let Err(e) = spawn_daemon() {
+            eprintln!("tuiui: the daemon is down after the reload and could not be respawned ({e}); start it with `tuiui start` (apps are still running)");
+            std::process::exit(1);
+        }
+        if !until(true, Duration::from_secs(5)) {
+            eprintln!("tuiui: the daemon is down after the reload (no daemon within 5s); start it with `tuiui start` (apps are still running, see ~/tuiui-debug.log)");
+            std::process::exit(1);
+        }
+    }
+    println!("tuiui: reloaded");
     Ok(())
 }
 

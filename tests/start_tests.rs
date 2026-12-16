@@ -174,3 +174,23 @@ fn start_size_rejects_bad_values_with_exit_2() {
     let (out, _) = env.run(&["start", "--size", "5x5"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// A headless `tuiui reload` must leave a daemon running (it used to exit for
+/// the reload with no client to respawn it), and the apps must survive.
+#[test]
+fn headless_reload_respawns_the_daemon_and_keeps_apps() {
+    let env = Env::new("rl");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "start failed: {out:?}");
+    let (out, _) = env.run(&["launch", "sleep", "60"]);
+    assert!(out.status.success(), "launch failed: {out:?}");
+    let (out, _) = env.run(&["reload"]);
+    assert!(out.status.success(), "reload failed: {out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tuiui: reloaded");
+    let (out, _) = env.run(&["start", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("start --json");
+    assert_eq!(v["started"], false, "a daemon must already be running after a headless reload: {v}");
+    let (out, _) = env.run(&["ps", "--json"]);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ps --json");
+    assert_eq!(doc["apps"].as_array().map(|a| a.len()), Some(1), "the app survives the reload: {doc}");
+}
