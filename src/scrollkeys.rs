@@ -45,7 +45,13 @@ pub fn classify(bytes: &[u8]) -> Option<ScrollKey> {
 
 /// Decide whether `key` scrolls the app's history (`Some`) or goes to the app
 /// (`None`). `page` is the app's height in rows.
-pub fn decide(key: ScrollKey, alt_screen: bool, scrolled_back: bool, enabled: bool, page: i32) -> Option<ScrollAction> {
+pub fn decide(
+    key: ScrollKey,
+    alt_screen: bool,
+    scrolled_back: bool,
+    enabled: bool,
+    page: i32,
+) -> Option<ScrollAction> {
     if alt_screen {
         return None;
     }

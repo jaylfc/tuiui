@@ -22,6 +22,8 @@ struct Cached {
     alive: bool,
     mouse: crate::mouse::AppMouse,
     bracketed_paste: bool,
+    /// Lines scrolled back into history as of the last frame (v8+; 0 = live).
+    scroll_offset: u32,
     /// The emulator cursor `(col, row)` as of the last frame (v3+ apphosts).
     cursor: Option<(u16, u16)>,
     /// Bell rings accumulated since the frontend last drained them.
@@ -149,7 +151,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 let _ = tx.send(Err(error));
             }
         }
-        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste } => {
+        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste, scroll_offset } => {
             let mut c = cache.lock().unwrap();
             let entry = c.apps.entry(AppId(app)).or_default();
             entry.grid = Some(grid);
@@ -158,6 +160,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             entry.alive = alive;
             entry.mouse = mouse;
             entry.bracketed_paste = bracketed_paste;
+            entry.scroll_offset = scroll_offset;
             entry.cursor = cursor;
             entry.bells = entry.bells.saturating_add(bells);
             if clip.is_some() {
@@ -337,6 +340,10 @@ impl AppHost for RemoteAppHost {
     fn bracketed_paste(&self, id: AppId) -> bool {
         self.cache.lock().unwrap().apps.get(&id).map(|c| c.bracketed_paste).unwrap_or(false)
     }
+
+    fn scroll_offset(&self, id: AppId) -> u32 {
+        self.cache.lock().unwrap().apps.get(&id).map(|c| c.scroll_offset).unwrap_or(0)
+    }
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.cache.lock().unwrap().apps.get(&id).map(|c| c.mouse).unwrap_or_default()
     }
@@ -393,6 +400,52 @@ mod tests {
         assert_eq!(remote.cursor(id), Some((0, 0)), "frame cursor must reach the frontend cache");
         assert!(remote.is_alive(id));
 
+        remote.kill(id);
+        remote.shutdown_apphost();
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// Keyboard scrollback reads the app's real offset from the frame cache:
+    /// a scroll over the socket must come back as `scroll_offset`, and the
+    /// apphost clamps it to the history it actually has.
+    #[test]
+    fn loopback_scroll_offset_reaches_the_frontend() {
+        let path = crate::protocol::socket_dir().join("apphost-scroll-test.sock");
+        std::fs::create_dir_all(crate::protocol::socket_dir()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let local = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&local, stream, &shutdown);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let mut remote = RemoteAppHost::connect(&path).unwrap();
+        // 30 lines in a 10-row screen: 21 lines of history (plus the prompt row).
+        let id = remote.spawn("sh", &["-c".into(), "seq 1 30; exec cat".into()], None, 40, 10).unwrap();
+        let wait_offset = |remote: &RemoteAppHost, want: u32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while remote.scroll_offset(id) != want && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            remote.scroll_offset(id)
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !remote.snapshot(id).is_some_and(|g| (0..g.width()).any(|x| g.get(x, 0).is_some_and(|c| c.ch == '2')))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(remote.scroll_offset(id), 0, "live before scrolling");
+        remote.scroll(id, 5);
+        assert_eq!(wait_offset(&remote, 5), 5, "scroll back reaches the cache");
+        remote.scroll(id, 1000);
+        assert_eq!(wait_offset(&remote, 21), 21, "offset is clamped to the real history");
+        remote.scroll(id, -1000);
+        assert_eq!(wait_offset(&remote, 0), 0, "back to live");
         remote.kill(id);
         remote.shutdown_apphost();
         let _ = std::fs::remove_file(&path);

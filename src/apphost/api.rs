@@ -119,6 +119,10 @@ pub trait AppHost: Send {
     /// hosts/fakes without the mode get plain text.
     fn bracketed_paste(&self, id: AppId) -> bool { let _ = id; false }
 
+    /// Lines the app's view is scrolled back into history (0 = live, the
+    /// default for hosts/fakes without scrollback).
+    fn scroll_offset(&self, id: AppId) -> u32 { let _ = id; 0 }
+
     /// Stop the underlying app host process, if any (default no-op for the
     /// in-process host). The frontend calls this on full shutdown.
     fn shutdown_host(&mut self) {}

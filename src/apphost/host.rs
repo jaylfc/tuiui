@@ -184,8 +184,11 @@ impl AppHost for LocalAppHost {
     }
 
     fn placements(&self, id: AppId) -> Vec<Placement> {
+        // Placements sit at live-screen coords: hide them (not delete them)
+        // while the view is scrolled back into history.
         self.apps
             .get(&id)
+            .filter(|a| a.scroll_state().0 == 0)
             .map(|a| a.graphics().placements.clone())
             .unwrap_or_default()
     }
@@ -236,6 +239,10 @@ impl AppHost for LocalAppHost {
     fn bracketed_paste(&self, id: AppId) -> bool {
         self.apps.get(&id).map(|a| a.bracketed_paste()).unwrap_or(false)
     }
+
+    fn scroll_offset(&self, id: AppId) -> u32 {
+        self.apps.get(&id).map(|a| a.scroll_state().0.min(u32::MAX as usize) as u32).unwrap_or(0)
+    }
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse {
         self.apps.get(&id).map(|a| a.mouse_mode()).unwrap_or_default()
     }
@@ -281,6 +288,27 @@ mod tests {
         let a = host.spawn("true", &[], None, 80, 24).unwrap();
         let b = host.spawn("true", &[], None, 80, 24).unwrap();
         assert_ne!(a, b);
+    }
+
+    // Placements sit at live-screen coords, so they are hidden (not deleted)
+    // while the view is scrolled back, and come back at the bottom.
+    #[test]
+    fn placements_hidden_while_scrolled_back() {
+        let mut host = LocalAppHost::new();
+        let id = host.spawn("sh", &["-c".into(), "seq 1 40; exec cat".into()], None, 20, 5).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while host.read_text(id, 0, 100).map(|(_, n)| n).unwrap_or(0) < 40 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        host.inject_test_image(id, b"png");
+        assert_eq!(host.placements(id).len(), 1);
+        host.scroll(id, 3);
+        assert_eq!(host.scroll_offset(id), 3);
+        assert!(host.placements(id).is_empty(), "hidden while scrolled back");
+        host.scroll(id, -3);
+        assert_eq!(host.scroll_offset(id), 0);
+        assert_eq!(host.placements(id).len(), 1, "restored at the bottom");
+        host.kill(id);
     }
 
     #[test]

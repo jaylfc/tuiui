@@ -1069,3 +1069,34 @@ fn page_keys_reach_an_alt_screen_app_and_obey_the_setting() {
     assert!(wait_frame(&core, "35 7e", true) || wait_frame(&core, "35  7e", true), "setting off: app got PageUp");
     core.shutdown();
 }
+
+// Lead review 11565: the scrolled-back state must be the apphost's real,
+// clamped offset. A fresh app has no history, so PageUp scrolls nothing and
+// End must still reach the app (line editing) instead of being swallowed.
+#[test]
+fn end_reaches_an_app_with_no_history_after_page_up() {
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], ..Config::default() });
+    launch_script(&mut core, "stty raw -echo; printf READY; dd bs=1 count=3 2>/dev/null | od -An -tx1; sleep 5");
+    assert!(wait_frame(&core, "READY", true));
+    core.apply(ClientMsg::Key(b"\x1b[5~".to_vec())); // PageUp: nothing to scroll
+    core.apply(ClientMsg::Key(b"\x1b[F".to_vec())); // End
+    assert!(wait_frame(&core, "1b 5b 46", true) || wait_frame(&core, "1b  5b  46", true), "End reached the app");
+    core.shutdown();
+}
+
+// Home jumps to the oldest line and End returns to the live screen while
+// scrolled back (the Top/Bottom paths, not just PageUp/PageDown).
+#[test]
+fn home_and_end_jump_while_scrolled_back() {
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], ..Config::default() });
+    launch_script(&mut core, HISTORY_APP);
+    assert!(wait_frame(&core, "newline 200", true));
+    core.apply(ClientMsg::Key(b"\x1b[5;2~".to_vec())); // Shift+PageUp
+    assert!(wait_frame(&core, "OLDLINE", true), "scrolled back");
+    core.apply(ClientMsg::Key(b"\x1b[H".to_vec())); // Home
+    assert!(wait_frame(&core, "OLDLINE 001", true), "Home shows the oldest line");
+    core.apply(ClientMsg::Key(b"\x1b[F".to_vec())); // End
+    assert!(!wait_frame(&core, "OLDLINE", false), "End returns to the live screen");
+    assert!(frame_has(&core, "newline 200"));
+    core.shutdown();
+}
