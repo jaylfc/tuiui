@@ -2,7 +2,7 @@
 //! Each test runs the real binary against a private HOME / XDG_RUNTIME_DIR /
 //! USER so it never touches a real session.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -193,4 +193,110 @@ fn headless_reload_respawns_the_daemon_and_keeps_apps() {
     let (out, _) = env.run(&["ps", "--json"]);
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ps --json");
     assert_eq!(doc["apps"].as_array().map(|a| a.len()), Some(1), "the app survives the reload: {doc}");
+}
+
+#[test]
+fn ps_json_piped_to_closed_reader_exits_quietly() {
+    let env = Env::new("p");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let mut head = Command::new("head")
+        .arg("-c0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn head");
+    let out = env
+        .cmd(&["ps", "--json"])
+        .stdout(head.stdin.take().unwrap())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run tuiui ps --json");
+    let _ = head.wait();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(
+        out.status.code() == Some(0) || out.status.code() == Some(141),
+        "{:?}",
+        out.status
+    );
+}
+
+/// Two `start`s racing must not spawn two daemons. The spawn is serialised, so
+/// exactly one daemon owns the socket dir, exactly one start reports "started"
+/// and the loser reports "already running". (The race uses two `start`s, not a
+/// start and a bare `tuiui`: a bare `tuiui` needs a TTY and exits 2 with "needs
+/// a terminal" under test. `Env`'s Drop runs `tuiui kill`, so no daemon leaks.)
+#[test]
+fn concurrent_starts_spawn_one_daemon() {
+    let env = Env::new("conc");
+    let xdg = env.root.join("xdg");
+    let home = env.root.join("home");
+    let user = env.user.clone();
+    let bin = env!("CARGO_BIN_EXE_tuiui").to_string();
+    let (bin_t, xdg_t, home_t, user_t) = (bin.clone(), xdg.clone(), home.clone(), user.clone());
+    let handle = std::thread::spawn(move || start_concurrent(&bin_t, &xdg_t, &home_t, &user_t));
+    let second = start_concurrent(&bin, &xdg, &home, &user);
+    let first = handle.join().expect("start thread");
+    let mut lines = vec![];
+    for out in [&first, &second] {
+        assert!(out.status.success(), "start failed: {out:?}");
+        let line = stdout(out);
+        assert!(
+            line == "tuiui: started" || line == "tuiui: already running",
+            "unexpected start output: {line:?}"
+        );
+        lines.push(line);
+    }
+    let started = lines.iter().filter(|l| *l == "tuiui: started").count();
+    assert_eq!(started, 1, "exactly one start may claim to have started: {lines:?}");
+    let (out, _) = env.run(&["ps", "--json"]);
+    assert!(out.status.success(), "ps against the single daemon failed: {out:?}");
+    let sock_dir = env.root.join("xdg").join(format!("tuiui-{}", env.user));
+    let daemon_socks: Vec<_> = std::fs::read_dir(&sock_dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name() == "daemon.sock")
+        .collect();
+    assert_eq!(daemon_socks.len(), 1, "exactly one daemon.sock, got {daemon_socks:?}");
+}
+
+/// `tuiui capture <id> | head -c0` must exit quietly: no panic, exit 0.
+#[test]
+fn capture_piped_to_closed_reader_exits_quietly() {
+    let env = Env::new("cap");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "{out:?}");
+    let (out, _) = env.run(&["launch", "sh", "-c", "sleep 30"]);
+    assert!(out.status.success(), "launch failed: {out:?}");
+    let app = first_app(&env);
+    let id = app["id"].to_string();
+    let mut head = Command::new("head")
+        .arg("-c0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn head");
+    let out = env
+        .cmd(&["capture", &id])
+        .stdout(head.stdin.take().unwrap())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run tuiui capture");
+    let _ = head.wait();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(out.status.code() == Some(0) || out.status.code() == Some(141), "{:?}", out.status);
+}
+
+fn start_concurrent(bin: &str, xdg: &Path, home: &Path, user: &str) -> std::process::Output {
+    let mut c = Command::new(bin);
+    c.arg("start")
+        .env("XDG_RUNTIME_DIR", xdg)
+        .env("HOME", home)
+        .env("USER", user)
+        .env_remove("TUIUI_DEBUG")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run tuiui start")
 }

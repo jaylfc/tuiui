@@ -36,3 +36,48 @@ fn version_json_has_three_keys() {
     assert!(doc.get("client_proto").is_some());
     assert!(doc.get("apphost_proto").is_some());
 }
+
+#[test]
+fn version_rejects_unknown_args() {
+    // `tuiui version` takes only `--json`; anything else is a usage error (2).
+    for args in [
+        &["version", "--foo"][..],
+        &["version", "--json", "--foo"][..],
+        &["--version", "--foo"][..],
+        &["-V", "--foo"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "tuiui {args:?}: {:?}", out.status);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("usage: tuiui version [--json]"),
+            "tuiui {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn version_piped_to_closed_reader_exits_quietly() {
+    // `head -c0` closes the pipe immediately, so tuiui's stdout write hits EPIPE.
+    let mut head = Command::new("head")
+        .arg("-c0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn head");
+    let out = Command::new(BIN)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(head.stdin.take().unwrap())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run tuiui --version");
+    let _ = head.wait();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(
+        out.status.code() == Some(0) || out.status.code() == Some(141),
+        "{:?}",
+        out.status
+    );
+}

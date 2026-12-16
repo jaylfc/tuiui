@@ -27,6 +27,7 @@
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
 
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
@@ -50,7 +51,8 @@ fn with_cmd(cmd: &str, rest: &[String]) -> Vec<String> {
 
 /// `tuiui --version`, `tuiui -V` and `tuiui version` print `tuiui <version>`;
 /// `tuiui version --json` also emits the client and apphost protocol versions.
-/// Runs before any config load, socket or terminal work.
+/// `tuiui version` takes only `--json`; any other argument is a usage error
+/// (exit 2). Runs before any config load, socket or terminal work.
 fn version(json: bool) -> std::io::Result<()> {
     let ver = env!("CARGO_PKG_VERSION");
     if json {
@@ -59,14 +61,10 @@ fn version(json: bool) -> std::io::Result<()> {
             "client_proto": tuiui::protocol::CLIENT_PROTO,
             "apphost_proto": tuiui::apphost::proto::PROTO_VERSION,
         });
-        println!(
-            "{}",
-            serde_json::to_string(&doc).map_err(std::io::Error::other)?
-        );
+        put_line(&serde_json::to_string(&doc).map_err(std::io::Error::other)?)
     } else {
-        println!("tuiui {ver}");
+        put_line(&format!("tuiui {ver}"))
     }
-    Ok(())
 }
 
 /// Every CLI I/O failure ends here: one clear line, exit 1, never the
@@ -102,8 +100,15 @@ fn run() -> std::io::Result<()> {
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
     match cmd.as_deref() {
-        Some("--version") | Some("-V") => version(false),
-        Some("version") => version(rest.iter().any(|a| a == "--json")),
+        Some("--version") | Some("-V") | Some("version") => {
+            // `--version`, `-V` and `version` take only `--json`; anything
+            // else is a usage error, exit 2, before any socket or terminal work.
+            if rest.iter().any(|a| a.as_str() != "--json") {
+                eprintln!("usage: tuiui version [--json]");
+                std::process::exit(2);
+            }
+            version(rest.iter().any(|a| a == "--json"))
+        }
         Some("--daemon") => server_exit(tuiui::daemon::run()),
         Some("--apphost") => server_exit(tuiui::apphost::server::run()),
         Some("start") => start(&rest),
@@ -438,13 +443,37 @@ fn run_switch(spec: &tuiui::systems::SwitchSpec) {
 /// makes it a new process group leader and drops any controlling TTY), with
 /// stdin/stdout/stderr on /dev/null. It survives the client exiting, SSH
 /// disconnects and terminal hangups.
+///
+/// The spawn is serialised with `SpawnLock`: a `tuiui start` racing a bare
+/// `tuiui` both see no daemon, but only one spawns. The lock is held until the
+/// control socket answers (or the deadline passes), so the loser re-checks
+/// `attach_status()` under the lock and spawns nothing.
 fn spawn_daemon() -> std::io::Result<()> {
-    spawn_daemon_sized(None)
+    spawn_daemon_sized(None).map(|_| ())
+}
+
+/// What a serialised spawn attempt did.
+#[derive(Debug, PartialEq)]
+enum Spawned {
+    /// This process spawned the daemon and it is fully up.
+    Started,
+    /// Another spawner won the lock race; its daemon already answers.
+    AlreadyRunning,
+    /// This process spawned the daemon and it answers, but the apphost was
+    /// not listening by the deadline. The daemon is running.
+    ApphostSlow,
 }
 
 /// [`spawn_daemon`] with an optional provisional desktop size ("COLSxROWS"),
 /// handed to the daemon in `TUIUI_HEADLESS_SIZE` (beats the config key).
-fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<()> {
+/// Errors name what failed: the spawn lock, the spawn itself, or the daemon
+/// never answering within the deadline.
+fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<Spawned> {
+    let _lock = SpawnLock::take()?;
+    if attach_status().is_some() {
+        // Another spawner won the race while we waited for the lock.
+        return Ok(Spawned::AlreadyRunning);
+    }
     let exe = std::env::current_exe()?;
     tuiui::dbg_log(&format!("daemon: spawning {} --daemon", exe.display()));
     let mut cmd = std::process::Command::new(exe);
@@ -464,14 +493,36 @@ fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<()> {
             Ok(())
         });
     }
-    cmd.spawn()?;
-    Ok(())
+    cmd.spawn()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("could not spawn the daemon: {e}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if attach_status().is_some() {
+            // The control socket answers before the apphost is listening;
+            // wait for it so scripts can `ps`/`launch` right after `start`.
+            return Ok(if wait_apphost(deadline) {
+                Spawned::Started
+            } else {
+                Spawned::ApphostSlow
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "daemon did not answer on the control socket within 5s (see ~/tuiui-debug.log)",
+    ))
 }
 
 /// `tuiui start [--json]`: start the daemon with no terminal and no attach,
 /// like `tmux new -d`. Idempotent. Readiness is judged on the control socket
 /// (`attach_status`), never by connecting to the main socket, which the daemon
-/// would treat as a client attach.
+/// would treat as a client attach. The spawn is serialised with `SpawnLock`, so
+/// a `tuiui start` racing another spawner (both seeing no daemon) cannot spawn
+/// two daemons; the loser reports "already running".
 fn start(rest: &[String]) -> std::io::Result<()> {
     let mut json = false;
     let mut size: Option<String> = None;
@@ -495,34 +546,96 @@ fn start(rest: &[String]) -> std::io::Result<()> {
         }
         i += 1;
     }
-    let say = |started: bool, text: &str| {
+    let say = |started: bool, text: &str| -> std::io::Result<()> {
         if json {
-            println!("{{\"started\":{started},\"running\":true}}");
+            put_line(&format!("{{\"started\":{started},\"running\":true}}"))
         } else {
-            println!("{text}");
+            put_line(text)
+        }
+    };
+    let note_size = |size: &Option<String>| {
+        if size.is_some() && !json {
+            let _ = put_line("tuiui: --size applies only to a fresh start (run `tuiui kill` first)");
         }
     };
     if attach_status().is_some() {
-        say(false, "tuiui: already running");
-        if size.is_some() && !json {
-            println!("tuiui: --size applies only to a fresh start (run `tuiui kill` first)");
-        }
+        say(false, "tuiui: already running")?;
+        note_size(&size);
         return Ok(());
     }
-    spawn_daemon_sized(size.as_deref())?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if attach_status().is_some() {
-            // The control socket answers before the apphost is listening;
-            // scripts expect `ps`/`launch` to work right after `start`.
-            wait_apphost(deadline);
-            say(true, "tuiui: started");
-            return Ok(());
+    match spawn_daemon_sized(size.as_deref()) {
+        Ok(Spawned::Started) => say(true, "tuiui: started"),
+        Ok(Spawned::ApphostSlow) => {
+            // The daemon is up; only the apphost wait ran out. Not a failure.
+            eprintln!("tuiui: daemon started but the app server is not ready yet; retry in a moment");
+            say(true, "tuiui: started")
         }
-        std::thread::sleep(Duration::from_millis(50));
+        Ok(Spawned::AlreadyRunning) => {
+            say(false, "tuiui: already running")?;
+            note_size(&size);
+            Ok(())
+        }
+        Err(e) => {
+            tuiui::dbg_log(&format!("start: failed: {e}"));
+            eprintln!("tuiui: start failed: {e}");
+            std::process::exit(1);
+        }
     }
-    eprintln!("tuiui: daemon did not start within 5s (see ~/tuiui-debug.log)");
-    std::process::exit(1);
+}
+
+/// Advisory lock serialising daemon spawns. Lives as `spawn.lock` in the
+/// private socket dir. It is held from the spawn decision until the control
+/// socket answers (or the deadline passes), so a `tuiui start` racing a bare
+/// `tuiui` both see no daemon, but only one spawns: the loser re-checks
+/// `attach_status()` under the lock and spawns nothing. `flock` locks die with
+/// their process (the fd closes), so there are no stale locks after a crash.
+struct SpawnLock {
+    _file: std::fs::File,
+}
+
+/// How long a spawner waits for another spawner's lock before giving up.
+const SPAWN_LOCK_WAIT: Duration = Duration::from_secs(6);
+
+impl SpawnLock {
+    /// Take the lock with a non-blocking `flock` retried until
+    /// [`SPAWN_LOCK_WAIT`], so a stuck holder can never hang a loser forever.
+    fn take() -> std::io::Result<Self> {
+        let dir = tuiui::protocol::socket_dir();
+        tuiui::protocol::ensure_private_dir(&dir)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("could not prepare the socket dir: {e}")))?;
+        let path = dir.join("spawn.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("could not open the spawn lock: {e}")))?;
+        let deadline = std::time::Instant::now() + SPAWN_LOCK_WAIT;
+        loop {
+            // SAFETY: `flock` touches no Rust state.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(SpawnLock { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(std::io::Error::new(err.kind(), format!("could not take the spawn lock: {err}")));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out after {}s waiting for another tuiui to finish starting the daemon", SPAWN_LOCK_WAIT.as_secs()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for SpawnLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Wait (until `deadline`) for the apphost socket to accept connections.
@@ -840,17 +953,15 @@ fn ps(args: &[String]) -> std::io::Result<()> {
     let (proto, apps) = fetch_app_list()?;
     if json {
         let doc = tuiui::pslist::PsList { proto, apps: tuiui::pslist::rows(&apps, tuiui::pslist::claude_lookup()) };
-        println!("{}", serde_json::to_string(&doc).map_err(std::io::Error::other)?);
-        return Ok(());
+        return put_line(&serde_json::to_string(&doc).map_err(std::io::Error::other)?);
     }
     if apps.is_empty() {
-        println!("(no apps running)");
-        return Ok(());
+        return put_line("(no apps running)");
     }
-    println!(
+    put_line(&format!(
         "{:>5}  {:>7}  {:<32}  {:>10}  {:>7}  STATE",
         "APPID", "PID", "CMD", "COLSxROWS", "AGE"
-    );
+    ))?;
     for a in &apps {
         let pid = a.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into());
         let cmdline = format_cmdline(&a.cmd, &a.args);
@@ -862,7 +973,7 @@ fn ps(args: &[String]) -> std::io::Result<()> {
             cmdline
         };
         let state = if a.alive { "alive" } else { "dead" };
-        println!(
+        put_line(&format!(
             "{:>5}  {:>7}  {:<32}  {:>4}x{:<4}  {:>7}  {}",
             a.app,
             pid,
@@ -871,7 +982,7 @@ fn ps(args: &[String]) -> std::io::Result<()> {
             a.rows,
             format_age(a.age_secs),
             state,
-        );
+        ))?;
     }
     Ok(())
 }
@@ -1087,6 +1198,26 @@ fn print_lines(lines: &[String]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Print one line to stdout. A closed pipe (EPIPE, e.g. `| head -c0`) is a
+/// clean exit (exit 0): the error is not surfaced and there is no panic
+/// message. Every CLI subcommand that prints goes through this: `version`,
+/// `ps`, `start`. (`text` and `capture` use `print_lines`, which stops on
+/// BrokenPipe and returns Ok, so they also exit 0 without a panic; Rust
+/// ignores SIGPIPE, so EPIPE arrives as an error, not a signal.) Chose a per-call-site helper over resetting
+/// SIGPIPE at the top of `main` so `--daemon` and `--apphost` keep their
+/// default signal behaviour and only the client-facing output paths change.
+fn put_line(line: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            // The reader closed the pipe; stop quietly, no panic message.
+            std::process::exit(0);
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `tuiui text <app> [--from N] [--count N]`: print lines of an app's
