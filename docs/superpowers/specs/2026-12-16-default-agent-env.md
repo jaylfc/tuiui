@@ -80,7 +80,11 @@ by the carrier. Two modes:
 
 - `tuiui bridge --app <app> [--read-only]` (the default for phone and web). It is
   INTERACTIVE by default: Jay wants control from the phone. `--read-only` is
-  an opt-in for watch-only or shared views.
+  an opt-in for watch-only or shared views. A gateway caller chooses the
+  mode explicitly: taOS views from phone and web are read-only by default,
+  with typing as a separate grant (tsk-ylouzp). So taOS passes `--read-only`
+  unless the person holds the typing grant. The interactive default applies
+  only to tuiui's own CLI.
   It pipes the apphost wire protocol, scoped to one app:
   - **Scope.** `Watch` is rewritten to just that app, while `ReadText`,
     `Input` and `Resize` for any other app are dropped, as are `ListApps`
