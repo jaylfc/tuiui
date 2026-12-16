@@ -387,6 +387,16 @@ its apps keep running, and the client may re-attach (section 10).
 
 The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
 
+- `tuiui view [--resize|--force-resize] [--read-only] <app>`: subscribe to one
+  app and render it full-screen in the current terminal. `--read-only` makes
+  the viewer a watch-only sink: it forwards only `Watch` and `ReadText`
+  requests and drops every other `HostReq` variant (input, paste, mouse,
+  resize, kill, respawn, metadata, shutdown, spawn, list). In read-only mode
+  the viewer also never sends `Resize`, even with `--resize`/`--force-resize`,
+  because app size is shared state; it renders the app at its own size and
+  shows a `read-only` status line. The tuiui leader (`Ctrl+Space` then `q`)
+  still detaches/quits the viewer locally.
+
 - `tuiui start [--size COLSxROWS] [--json]`: start the daemon detached and headless. Idempotent.
   `--size` sets the provisional desktop size for this start (cols 40..=1000,
   rows 10..=500, else exit 2); it beats the `headless_size` config key

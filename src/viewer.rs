@@ -47,22 +47,54 @@ pub struct ViewOpts {
     /// The app target: an id or a name, resolved by `target::resolve_app`.
     pub app: String,
     pub resize: ResizeMode,
+    pub read_only: bool,
 }
 
-/// Parse `tuiui view [--resize|--force-resize] <app>`.
+/// Parse `tuiui view [--resize|--force-resize] [--read-only] <app>`.
 pub fn parse_args(args: &[String]) -> Result<ViewOpts, String> {
     let mut resize = ResizeMode::Never;
+    let mut read_only = false;
     let mut app = None;
     for a in args {
         match a.as_str() {
             "--resize" => resize = ResizeMode::IfHidden,
             "--force-resize" => resize = ResizeMode::Force,
+            "--read-only" => read_only = true,
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
             s => app = Some(s.to_string()),
         }
     }
-    app.map(|app| ViewOpts { app, resize })
-        .ok_or_else(|| "usage: tuiui view [--resize|--force-resize] <app>   (ids and names: `tuiui ps`)".into())
+    app.map(|app| ViewOpts { app, resize, read_only }).ok_or_else(|| {
+        "usage: tuiui view [--resize|--force-resize] [--read-only] <app>   (ids and names: `tuiui ps`)".into()
+    })
+}
+
+/// Routes HostReqs leaving the viewer. In read-only mode only Watch and
+/// ReadText are forwarded; every other request is dropped locally so the
+/// viewer cannot mutate the app or the apphost.
+pub(crate) struct ViewSink {
+    read_only: bool,
+}
+
+impl ViewSink {
+    pub(crate) fn new(read_only: bool) -> Self {
+        Self { read_only }
+    }
+
+    pub(crate) fn allows(&self, req: &HostReq) -> bool {
+        if !self.read_only {
+            return true;
+        }
+        matches!(req, HostReq::Watch { .. } | HostReq::ReadText { .. })
+    }
+
+    fn send<W: Write>(&self, w: &mut W, req: &HostReq) -> std::io::Result<bool> {
+        if !self.allows(req) {
+            return Ok(false);
+        }
+        send(w, req)?;
+        Ok(true)
+    }
 }
 
 /// Where the app's `app` (cols, rows) grid goes on a `view` (cols, rows)
@@ -204,10 +236,14 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     // A numeric target is an id as-is; a name needs the app list (the roster
     // has no commands or titles), so ask for it and resolve like the other
     // commands do.
+    let sink = ViewSink::new(opts.read_only);
     let app = match opts.app.parse::<u64>() {
         Ok(id) => id,
         Err(_) => {
-            send(&mut writer, &HostReq::ListApps)?;
+            if !sink.send(&mut writer, &HostReq::ListApps)? {
+                eprintln!("tuiui view: read-only mode cannot resolve app names; use a numeric app id (see `tuiui ps`)");
+                return Ok(2);
+            }
             let mut listed = None;
             for _ in 0..64 {
                 match recv::<HostEvt, _>(&mut r) {
@@ -238,20 +274,27 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     };
     let meta = entry.meta;
     r.get_ref().set_read_timeout(None)?;
-    send(&mut writer, &HostReq::Watch { apps: vec![app] })?;
+    sink.send(&mut writer, &HostReq::Watch { apps: vec![app] })?;
     let shown_on_desktop = crate::session::decode_window_meta(&meta).map(|m| !m.minimized).unwrap_or(false);
-    let do_resize = match opts.resize {
-        ResizeMode::Never => false,
-        ResizeMode::Force => true,
-        ResizeMode::IfHidden => {
-            if shown_on_desktop {
-                eprintln!("tuiui view: app {} is showing on the desktop; not resizing it (use --force-resize)", app);
-                std::thread::sleep(Duration::from_millis(1200));
+    let do_resize = !opts.read_only
+        && match opts.resize {
+            ResizeMode::Never => false,
+            ResizeMode::Force => true,
+            ResizeMode::IfHidden => {
+                if shown_on_desktop {
+                    eprintln!(
+                        "tuiui view: app {} is showing on the desktop; not resizing it (use --force-resize)",
+                        app
+                    );
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+                !shown_on_desktop
             }
-            !shown_on_desktop
-        }
-    };
-    crate::dbg_log(&format!("view: app {} resize={do_resize}", app));
+        };
+    if opts.read_only && opts.resize != ResizeMode::Never {
+        eprintln!("tuiui view: --read-only: not resizing the app (size is shared state)");
+    }
+    crate::dbg_log(&format!("view: app {} resize={do_resize} read_only={}", app, opts.read_only));
 
     // Apphost events → channel.
     let (tx, rx) = mpsc::channel::<HostEvt>();
@@ -306,8 +349,10 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
             }
         }
         if do_resize && original.is_some() && resized_to != Some((vw, vh)) {
-            send(&mut writer, &HostReq::Resize { app, cols: vw, rows: vh })?;
-            resized_to = Some((vw, vh));
+            let req = HostReq::Resize { app, cols: vw, rows: vh };
+            if sink.send(&mut writer, &req)? {
+                resized_to = Some((vw, vh));
+            }
         }
         screen.set_mouse(mouse.captures_pointer());
 
@@ -315,12 +360,23 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
             .as_ref()
             .map(|g| place((g.width(), g.height()), (vw, vh), cursor))
             .unwrap_or(Point::new(0, 0));
-        if dirty {
+            if dirty {
             if let Some(g) = &grid {
                 let layer = Layer { z: 0, origin, buf: g.clone(), opacity: 1.0, scissor: None };
                 let cur = cursor.map(|(x, y)| Point::new(origin.x + x as i32, origin.y + y as i32));
                 comp.composite(&[layer], cur);
-                let ansi = crate::terminal::frame_to_ansi(&comp.diff(), &caps);
+                let mut ansi = crate::terminal::frame_to_ansi(&comp.diff(), &caps);
+                if opts.read_only {
+                    let status = " read-only  (Ctrl+Space q to quit) ";
+                    let row = (vh - 1).max(0);
+                    let col = (vw - status.chars().count() as i32).max(0);
+                    ansi.push_str(&format!(
+                        "\x1b[{};{}H\x1b[7m{}\x1b[0m",
+                        row + 1,
+                        col + 1,
+                        status
+                    ));
+                }
                 let _ = out.write_all(ansi.as_bytes());
                 let _ = out.flush();
                 comp.commit();
@@ -332,12 +388,18 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
             continue;
         }
         match event::read()? {
-            Event::Key(k) if k.kind != KeyEventKind::Release => match handle_key(&mut leader, k.code, k.modifiers) {
-                KeyOutcome::Quit => break 'main,
-                KeyOutcome::Send(bytes) => send(&mut writer, &HostReq::Input { app, bytes })?,
-                KeyOutcome::Nothing => {}
-            },
-            Event::Paste(text) => send(&mut writer, &HostReq::Input { app, bytes: text.into_bytes() })?,
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                match handle_key(&mut leader, k.code, k.modifiers) {
+                    KeyOutcome::Quit => break 'main,
+                    KeyOutcome::Send(bytes) => {
+                        let _ = sink.send(&mut writer, &HostReq::Input { app, bytes })?;
+                    }
+                    KeyOutcome::Nothing => {}
+                }
+            }
+            Event::Paste(text) => {
+                let _ = sink.send(&mut writer, &HostReq::Input { app, bytes: text.into_bytes() })?;
+            }
             Event::Mouse(me) => {
                 let mods = crate::mouse::MouseMods {
                     shift: me.modifiers.contains(KeyModifiers::SHIFT),
@@ -345,14 +407,13 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                     alt: me.modifiers.contains(KeyModifiers::ALT),
                 };
                 let local = Point::new(me.column as i32 - origin.x, me.row as i32 - origin.y);
-                let inside = grid
-                    .as_ref()
-                    .map(|g| local.x >= 0 && local.y >= 0 && local.x < g.width() && local.y < g.height())
-                    .unwrap_or(false);
+                let inside = grid.as_ref().map(|g| {
+                    local.x >= 0 && local.y >= 0 && local.x < g.width() && local.y < g.height()
+                }).unwrap_or(false);
                 if inside {
                     if let Some(ev) = crate::client::to_mouse_input(&me, local, mods) {
                         if let Some(bytes) = crate::mouse::encode(&ev, &mouse) {
-                            send(&mut writer, &HostReq::Input { app, bytes })?;
+                            let _ = sink.send(&mut writer, &HostReq::Input { app, bytes })?;
                         }
                     }
                 }
@@ -372,7 +433,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     if let (Some(to), Some((ow, oh))) = (resized_to, original) {
         let current = grid.as_ref().map(|g| (g.width(), g.height()));
         if current == Some(to) && to != (ow, oh) {
-            let _ = send(&mut writer, &HostReq::Resize { app, cols: ow, rows: oh });
+            let _ = sink.send(&mut writer, &HostReq::Resize { app, cols: ow, rows: oh });
         }
     }
     drop(screen);
@@ -392,12 +453,90 @@ mod tests {
 
     #[test]
     fn parses_view_args() {
-        assert_eq!(parse_args(&s(&["7"])), Ok(ViewOpts { app: "7".into(), resize: ResizeMode::Never }));
+        assert_eq!(parse_args(&s(&["7"])), Ok(ViewOpts { app: "7".into(), resize: ResizeMode::Never, read_only: false }));
         assert_eq!(parse_args(&s(&["--resize", "7"])).unwrap().resize, ResizeMode::IfHidden);
         assert_eq!(parse_args(&s(&["7", "--force-resize"])).unwrap().resize, ResizeMode::Force);
         assert!(parse_args(&s(&[])).is_err());
         assert_eq!(parse_args(&s(&["foo"])).unwrap().app, "foo");
         assert!(parse_args(&s(&["--bogus", "1"])).is_err());
+    }
+
+    #[test]
+    fn parses_view_read_only_arg() {
+        let opts = parse_args(&s(&["--read-only", "7"])).unwrap();
+        assert_eq!(opts.app, "7");
+        assert!(opts.read_only);
+        let opts = parse_args(&s(&["7", "--read-only"])).unwrap();
+        assert_eq!(opts.app, "7");
+        assert!(opts.read_only);
+        assert!(!parse_args(&s(&["7"])).unwrap().read_only);
+    }
+
+    #[test]
+    fn read_only_sink_allows_only_watch_and_read_text() {
+        let sink = ViewSink::new(true);
+        let cases: Vec<HostReq> = vec![
+            HostReq::Spawn {
+                req_id: 1,
+                cmd: "sh".into(),
+                args: vec![],
+                cwd: None,
+                cols: 80,
+                rows: 24,
+            },
+            HostReq::Input { app: 1, bytes: vec![b'x'] },
+            HostReq::Resize { app: 1, cols: 80, rows: 24 },
+            HostReq::Scroll { app: 1, lines: 1 },
+            HostReq::SetMeta { app: 1, meta: vec![1] },
+            HostReq::Kill { app: 1 },
+            HostReq::ListApps,
+            HostReq::Shutdown,
+            HostReq::Watch { apps: vec![1] },
+            HostReq::ReadText { req_id: 1, app: 1, from: 0, count: 10 },
+            HostReq::Respawn {
+                req_id: 1,
+                app: 1,
+                cmd: None,
+                args: None,
+                cwd: None,
+            },
+        ];
+        let mut allowed = Vec::new();
+        let mut denied = Vec::new();
+        for req in &cases {
+            let name = match req {
+                HostReq::Spawn { .. } => "Spawn",
+                HostReq::Input { .. } => "Input",
+                HostReq::Resize { .. } => "Resize",
+                HostReq::Scroll { .. } => "Scroll",
+                HostReq::SetMeta { .. } => "SetMeta",
+                HostReq::Kill { .. } => "Kill",
+                HostReq::ListApps => "ListApps",
+                HostReq::Shutdown => "Shutdown",
+                HostReq::Watch { .. } => "Watch",
+                HostReq::ReadText { .. } => "ReadText",
+                HostReq::Respawn { .. } => "Respawn",
+            };
+            if sink.allows(req) {
+                allowed.push(name);
+            } else {
+                denied.push(name);
+            }
+        }
+        assert_eq!(allowed, vec!["Watch", "ReadText"], "read-only allowlist");
+        assert_eq!(
+            denied.len(),
+            cases.len() - 2,
+            "every non-allowlisted HostReq variant must be denied"
+        );
+    }
+
+    #[test]
+    fn normal_sink_passes_input() {
+        let sink = ViewSink::new(false);
+        assert!(sink.allows(&HostReq::Input { app: 1, bytes: vec![b'a'] }));
+        assert!(sink.allows(&HostReq::Resize { app: 1, cols: 80, rows: 24 }));
+        assert!(sink.allows(&HostReq::Watch { apps: vec![1] }));
     }
 
     #[test]
