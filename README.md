@@ -101,6 +101,8 @@ tuiui            # start the daemon (if needed) and attach
 ```bash
 tuiui start              # start the daemon headless (idempotent, no terminal needed)
 tuiui launch htop        # open an app in the running desktop, no client attached
+tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and window name;
+                         # prints the new app id (--json for scripts)
 tuiui ps                 # list hosted apps (--json for scripts)
 tuiui attach             # attach (or `tuiui open` to take over from another client)
                          # Ctrl+Space then q detaches; everything keeps running
