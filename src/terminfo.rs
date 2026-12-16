@@ -27,7 +27,7 @@ pub fn terminfo_exists(term: &str, env: &[(String, String)]) -> bool {
         }
     }
     // 2. ~/.terminfo
-    if let Some(home) = get("HOME") {
+    if let Some(home) = get("HOME").filter(|h| !h.is_empty()) {
         if let Some(dir) = Path::new(home).join(".terminfo").to_str() {
             if entry_exists(dir, term) {
                 return true;
@@ -50,9 +50,16 @@ pub fn terminfo_exists(term: &str, env: &[(String, String)]) -> bool {
     system_defaults(term)
 }
 
-/// Does `term` have a compiled terminfo entry in `dir`, in either the
-/// `<first-char>/<name>` or hex `<2-hex>/<name>` (macOS) layout?
+/// Does `term` have a compiled terminfo entry in `dir`, in the
+/// `<first-char>/<name>` layout, the hex `<2-hex>/<name>` (macOS) layout, or a
+/// flat `<name>` file (some Nix-style `$TERMINFO` directories)?
 fn entry_exists(dir: &str, term: &str) -> bool {
+    if term.is_empty() || term.contains('/') {
+        return false;
+    }
+    if Path::new(dir).join(term).is_file() {
+        return true;
+    }
     let first = term
         .chars()
         .next()
@@ -113,7 +120,7 @@ mod tests {
 
     #[test]
     fn finds_first_char_layout() {
-        let root = std::env::temp_dir().join("tuiui-term-test-first-char");
+        let root = std::env::temp_dir().join(format!("tuiui-term-test-first-char-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("x")).unwrap();
         std::fs::write(root.join("x").join("xterm-kitty"), b"").unwrap();
@@ -124,8 +131,21 @@ mod tests {
     }
 
     #[test]
+    fn finds_flat_layout_and_ignores_empty_home() {
+        let root = std::env::temp_dir().join(format!("tuiui-term-test-flat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("tuiui-flat-term"), b"").unwrap();
+        let env = env_of(&[("TERMINFO", root.to_str().unwrap()), ("HOME", "")]);
+        assert!(terminfo_exists("tuiui-flat-term", &env));
+        assert!(!terminfo_exists("tuiui-fake-term-xyz", &env));
+        assert!(!terminfo_exists("../tuiui-flat-term", &env));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn finds_hex_layout() {
-        let root = std::env::temp_dir().join("tuiui-term-test-hex");
+        let root = std::env::temp_dir().join(format!("tuiui-term-test-hex-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // 'x' = 0x78
         std::fs::create_dir_all(root.join("78")).unwrap();
@@ -136,7 +156,7 @@ mod tests {
 
     #[test]
     fn finds_in_home_terminfo() {
-        let root = std::env::temp_dir().join("tuiui-term-test-home");
+        let root = std::env::temp_dir().join(format!("tuiui-term-test-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".terminfo").join("f")).unwrap();
         std::fs::write(root.join(".terminfo").join("f").join("foot"), b"").unwrap();
@@ -146,7 +166,7 @@ mod tests {
 
     #[test]
     fn terminfo_dirs_empty_entry_means_system_defaults() {
-        let root = std::env::temp_dir().join("tuiui-term-test-dirs");
+        let root = std::env::temp_dir().join(format!("tuiui-term-test-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // empty entry -> system defaults; our fake term isn't installed system-wide
         let env = env_of(&[("TERMINFO_DIRS", ":")]);

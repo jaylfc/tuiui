@@ -29,7 +29,9 @@ impl Caps {
         // (TUIUI_ORIG_TERM) so kitty graphics keep working after TERM is
         // rewritten to xterm-256color.
         let term = std::env::var("TUIUI_ORIG_TERM")
-            .or_else(|_| std::env::var("TERM"))
+            .ok()
+            .filter(|t| !t.is_empty())
+            .or_else(|| std::env::var("TERM").ok())
             .unwrap_or_default();
         let known = matches!(term_program.as_str(), "kitty" | "WezTerm" | "ghostty")
             || term.contains("ghostty")
