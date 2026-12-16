@@ -68,3 +68,16 @@ fn nonexistent_or_non_directory_cwd_is_rejected() {
     assert!(e.contains("nope"), "{e}");
     assert!(parse_launch_args(&v(&["--cwd", "file", "ls"]), &base).is_err());
 }
+
+#[test]
+fn max_before_command_is_ours_after_it_is_the_commands() {
+    let p = parse_launch_args(&v(&["--max", "--name", "s", "claude", "--max"]), Path::new("/")).unwrap();
+    assert!(p.maximized);
+    assert_eq!(p.command, "claude");
+    assert_eq!(p.args, v(&["--max"]));
+    let p = parse_launch_args(&v(&["claude", "--max"]), Path::new("/")).unwrap();
+    assert!(!p.maximized);
+    assert_eq!(p.args, v(&["--max"]));
+    let p = parse_launch_args(&v(&["htop"]), Path::new("/")).unwrap();
+    assert!(!p.maximized);
+}

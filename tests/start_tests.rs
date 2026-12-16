@@ -121,3 +121,56 @@ fn headless_launch_is_applied_exactly_once() {
     let n = doc["apps"].as_array().map(|a| a.len()).unwrap_or(0);
     assert_eq!(n, 5, "5 headless launches must give 5 apps, got {n}: {doc}");
 }
+
+fn first_app(env: &Env) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (out, _) = env.run(&["ps", "--json"]);
+        if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if let Some(a) = doc["apps"].as_array().and_then(|a| a.first()) {
+                return a.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "no app in ps within 5s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn start_size_and_launch_max_give_a_big_pty() {
+    let env = Env::new("sz");
+    let (out, _) = env.run(&["start", "--size", "180x50"]);
+    assert!(out.status.success(), "start failed: {out:?}");
+    let (out, _) = env.run(&["launch", "--max", "sh", "-c", "sleep 30"]);
+    assert!(out.status.success(), "launch failed: {out:?}");
+    // Resizes reach the apphost asynchronously: poll until the size settles.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let app = first_app(&env);
+        let (c, r) = (app["cols"].as_i64().unwrap_or(0), app["rows"].as_i64().unwrap_or(0));
+        if c >= 170 && r >= 40 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "app stayed {c}x{r}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn start_size_on_running_daemon_notes_and_exits_zero() {
+    let env = Env::new("sz2");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success());
+    let (out, _) = env.run(&["start", "--size", "180x50"]);
+    assert!(out.status.success(), "{out:?}");
+    let s = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
+    assert!(s.contains("already running"), "{s}");
+    assert!(s.contains("--size"), "{s}");
+}
+
+#[test]
+fn start_size_rejects_bad_values_with_exit_2() {
+    let env = Env::new("sz3");
+    let (out, _) = env.run(&["start", "--size", "5x5"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

@@ -40,7 +40,15 @@ impl WindowManager {
     pub fn work_area(&self) -> Rect { self.work }
 
     /// Replace the work area (e.g. after a terminal resize).
-    pub fn set_work_area(&mut self, r: Rect) { self.work = r; }
+    pub fn set_work_area(&mut self, r: Rect) {
+        self.work = r;
+        // Maximized windows always fill the work area, so follow its changes.
+        for w in &mut self.windows {
+            if w.state == WindowState::Maximized {
+                w.rect = r;
+            }
+        }
+    }
 
     /// Add a new floating window with the given title and outer rect.
     ///

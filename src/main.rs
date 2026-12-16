@@ -106,7 +106,7 @@ fn run() -> std::io::Result<()> {
         Some("version") => version(rest.iter().any(|a| a == "--json")),
         Some("--daemon") => server_exit(tuiui::daemon::run()),
         Some("--apphost") => server_exit(tuiui::apphost::server::run()),
-        Some("start") => start(rest.iter().any(|a| a == "--json")),
+        Some("start") => start(&rest),
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
         Some("ps") => ps(&rest),
@@ -232,8 +232,8 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     let (_, before) = fetch_app_list()?;
     let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
-    tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?}"));
-    if !send_control(&ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd })? {
+    tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
+    if !send_control(&ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized })? {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
     }
@@ -423,9 +423,18 @@ fn run_switch(spec: &tuiui::systems::SwitchSpec) {
 /// stdin/stdout/stderr on /dev/null. It survives the client exiting, SSH
 /// disconnects and terminal hangups.
 fn spawn_daemon() -> std::io::Result<()> {
+    spawn_daemon_sized(None)
+}
+
+/// [`spawn_daemon`] with an optional provisional desktop size ("COLSxROWS"),
+/// handed to the daemon in `TUIUI_HEADLESS_SIZE` (beats the config key).
+fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     tuiui::dbg_log(&format!("daemon: spawning {} --daemon", exe.display()));
     let mut cmd = std::process::Command::new(exe);
+    if let Some(sz) = size {
+        cmd.env("TUIUI_HEADLESS_SIZE", sz);
+    }
     cmd.arg("--daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -447,7 +456,29 @@ fn spawn_daemon() -> std::io::Result<()> {
 /// like `tmux new -d`. Idempotent. Readiness is judged on the control socket
 /// (`attach_status`), never by connecting to the main socket, which the daemon
 /// would treat as a client attach.
-fn start(json: bool) -> std::io::Result<()> {
+fn start(rest: &[String]) -> std::io::Result<()> {
+    let mut json = false;
+    let mut size: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => json = true,
+            "--size" => {
+                i += 1;
+                let v = rest.get(i).map(String::as_str).unwrap_or("");
+                if tuiui::config::parse_size(v).is_none() {
+                    eprintln!("tuiui start: --size wants COLSxROWS (cols 40-1000, rows 10-500), e.g. 200x50");
+                    std::process::exit(2);
+                }
+                size = Some(v.to_string());
+            }
+            f => {
+                eprintln!("tuiui start: unknown argument {f}\nusage: tuiui start [--size COLSxROWS] [--json]");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
     let say = |started: bool, text: &str| {
         if json {
             println!("{{\"started\":{started},\"running\":true}}");
@@ -457,9 +488,12 @@ fn start(json: bool) -> std::io::Result<()> {
     };
     if attach_status().is_some() {
         say(false, "tuiui: already running");
+        if size.is_some() && !json {
+            println!("tuiui: --size applies only to a fresh start (run `tuiui kill` first)");
+        }
         return Ok(());
     }
-    spawn_daemon()?;
+    spawn_daemon_sized(size.as_deref())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if attach_status().is_some() {

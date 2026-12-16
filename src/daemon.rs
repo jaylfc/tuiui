@@ -71,7 +71,13 @@ pub fn run() -> std::io::Result<()> {
 
     let cfg = Config::load();
     crate::theme::set(&cfg.theme);
-    let (w, h) = (100, 30); // provisional until the first client reports its size
+    // Provisional until the first client reports its size. `tuiui start --size`
+    // hands its override down in TUIUI_HEADLESS_SIZE; otherwise the config key.
+    let (w, h) = std::env::var("TUIUI_HEADLESS_SIZE")
+        .ok()
+        .and_then(|v| crate::config::parse_size(&v))
+        .unwrap_or_else(|| cfg.headless_size());
+    crate::dbg_log(&format!("daemon: provisional desktop {w}x{h}"));
     let apphost = ensure_apphost()?;
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
     // Start the background system poller and feed its shared snapshot to the
@@ -92,6 +98,7 @@ pub fn run() -> std::io::Result<()> {
                 command: app.command.clone(),
                 args: app.args.clone(),
                 cwd: None,
+                maximized: false,
             });
         }
     } else {

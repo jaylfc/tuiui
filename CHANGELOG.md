@@ -6,6 +6,10 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+
+- `headless_size` config key and `tuiui start --size COLSxROWS` set the provisional desktop size of a headless daemon (default 200x50, was 100x30), and `tuiui launch --max` opens that window maximized, so agent seats get a roomy PTY with no client attached.
+
 ## [0.2.18] - 2026-12-16
 
 ### Fixed

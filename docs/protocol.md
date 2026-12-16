@@ -387,11 +387,17 @@ its apps keep running, and the client may re-attach (section 10).
 
 The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
 
-- `tuiui start [--json]`: start the daemon detached and headless. Idempotent.
+- `tuiui start [--size COLSxROWS] [--json]`: start the daemon detached and headless. Idempotent.
+  `--size` sets the provisional desktop size for this start (cols 40..=1000,
+  rows 10..=500, else exit 2); it beats the `headless_size` config key
+  (default `200x50`) and travels to the daemon in `TUIUI_HEADLESS_SIZE`. When a
+  daemon is already running it prints a one-line note that `--size` applies
+  only to a fresh start and still exits 0. A client that attaches later
+  resizes the desktop to its own terminal; maximized windows follow.
   Exit 0 and prints `tuiui: started` (or `tuiui: already running`); with
   `--json`, `{"started":true|false,"running":true}`. Exit 1 with a message on
   stderr if the daemon does not answer within 5 seconds.
-- `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--json] <cmd> [args...]`:
+- `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--max] [--json] <cmd> [args...]`:
   open an app window in the running desktop. Flags are accepted in any order
   but only BEFORE the command (`--` also ends them); everything from the
   command on goes to the app untouched, so `tuiui launch echo --json` passes
@@ -399,6 +405,9 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   resolved against the CLI's current directory; exit 2 if it is not an
   existing directory). `--name` sets the window and dock name, which
   `tuiui ps --json` then reports as `name` (default: the command basename).
+  `--max` opens the window maximized (filling the work area) whatever
+  `launch_maximized` says, and sizes the PTY to that rect; it travels as
+  `Launch.maximized` (`#[serde(default)]`, false when absent).
   `--place` runs it through the `remote_launch` hook. The CLI reads the app
   list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
   a new app id whose command matches, and prints `launched app <id>` or, with
