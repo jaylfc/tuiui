@@ -11,6 +11,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Added
 - **`tuiui capture <app-id> [--lines N] [--json]`**: print the last N lines of an app's screen text (default: its current rows, trailing blank lines trimmed), like `tmux capture-pane -p`. No protocol change.
+- **`tuiui launch --cwd DIR --name NAME --json`**: start an app in a chosen directory under a chosen window/dock name (`tuiui ps --json` reports it as `name`), and print the new app id (`launched app <id>`, or `{"app","pid","name"}` with `--json`). Flags go before the command; everything after it is passed through. `ClientMsg::Launch` gains an optional `cwd` (additive, old senders still parse). Headless launches now push window metadata to the apphost, so `name` is right with no client attached.
 - **`tuiui start [--json]`**: start the daemon headless (no terminal, safe with stdin on /dev/null) and return once it answers, like `tmux new -d`. Idempotent: prints `tuiui: already running` if a daemon is up. Exits 1 if it is not ready within 5s. The daemon is now spawned in its own session (`setsid`).
 
 - **`tuiui --version`, `tuiui -V`, `tuiui version`**: print `tuiui <CARGO_PKG_VERSION>`; `tuiui version --json` prints `{"version":"x.y.z","client_proto":N,"apphost_proto":N}`.

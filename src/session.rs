@@ -152,6 +152,10 @@ pub enum ClientMsg {
         command: String,
         /// Additional arguments for the child process.
         args: Vec<String>,
+        /// Working directory for the child (absolute path). Optional so older
+        /// senders, which never had the field, still parse.
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Left-button press at screen coordinates `p`.
     MouseDown(Point),
@@ -1705,7 +1709,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             crate::dbg_log(&format!("apply {:?}", msg));
         }
         match msg {
-            ClientMsg::Launch { name, command, args } => {
+            ClientMsg::Launch { name, command, args, cwd } => {
                 // The `tuiui launch` escape hatch (CLI / assistant / dock pins).
                 // A bare launch of a catalog-flagged CLI tool would open a window
                 // that prints usage and instantly dies, so give it the same
@@ -1719,7 +1723,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 } else {
                     (command, args)
                 };
-                self.launch(name, command, args);
+                self.launch_in(name, command, args, cwd.map(std::path::PathBuf::from));
             }
             ClientMsg::MouseDown(p) => {
                 self.cursor = p;

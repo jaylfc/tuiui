@@ -124,3 +124,17 @@ fn launcher_left_right_roundtrip() {
         assert_eq!(serde_json::to_string(&back).unwrap(), s);
     }
 }
+
+#[test]
+fn old_launch_json_without_cwd_parses() {
+    let m: ClientMsg = serde_json::from_str(r#"{"Launch":{"name":"a","command":"sh","args":["-c","x"]}}"#).unwrap();
+    match m {
+        ClientMsg::Launch { name, cwd, .. } => {
+            assert_eq!(name, "a");
+            assert_eq!(cwd, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    let m: ClientMsg = serde_json::from_str(r#"{"Launch":{"name":"a","command":"sh","args":[],"cwd":"/tmp"}}"#).unwrap();
+    assert!(matches!(m, ClientMsg::Launch { cwd: Some(c), .. } if c == "/tmp"));
+}

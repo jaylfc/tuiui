@@ -50,6 +50,7 @@ pub mod claude;
 pub mod viewer;
 pub mod pslist;
 pub mod capture;
+pub mod launchargs;
 pub mod places;
 pub mod usershell;
 

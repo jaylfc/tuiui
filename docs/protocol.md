@@ -138,7 +138,10 @@ Input:
 - `ScrollAt { p, lines }`: scroll the scrollback of the PTY window under `p`.
 
 Window ops:
-- `Launch { name, command, args }`: spawn a new PTY-backed app window.
+- `Launch { name, command, args, cwd }`: spawn a new PTY-backed app window.
+  `cwd` is optional (`#[serde(default)]`, an absolute path the child starts
+  in); senders that predate it omit it and the child starts in the default
+  directory.
 - `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
 - `SnapFocused(SnapZone)`: snap to a screen half.
 - `TileAll`, `ToggleAutoTile`: tile all windows / toggle auto-tile.
@@ -377,7 +380,21 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   Exit 0 and prints `tuiui: started` (or `tuiui: already running`); with
   `--json`, `{"started":true|false,"running":true}`. Exit 1 with a message on
   stderr if the daemon does not answer within 5 seconds.
-- `tuiui launch <cmd> [args...]`: open an app window in the running desktop.
+- `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--json] <cmd> [args...]`:
+  open an app window in the running desktop. Flags are accepted in any order
+  but only BEFORE the command (`--` also ends them); everything from the
+  command on goes to the app untouched, so `tuiui launch echo --json` passes
+  `--json` to `echo`. `--cwd` starts the app in DIR (a relative path is
+  resolved against the CLI's current directory; exit 2 if it is not an
+  existing directory). `--name` sets the window and dock name, which
+  `tuiui ps --json` then reports as `name` (default: the command basename).
+  `--place` runs it through the `remote_launch` hook. The CLI reads the app
+  list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
+  a new app id whose command matches, and prints `launched app <id>` or, with
+  `--json`, `{"app":ID,"pid":PID|null,"name":"NAME"}`. Exit 1 with one stderr
+  line if no daemon is running or no new app appeared in time (a command that
+  exits at once can vanish before it is seen); exit 2 on a usage error. It
+  works with no client attached.
 - `tuiui ps --json`: list hosted apps.
 - `tuiui text <id> [--from N] [--count N]`: print an app's scrollback as text.
 - `tuiui capture <id> [--lines N] [--json]`: print the last N lines of an

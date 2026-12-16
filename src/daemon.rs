@@ -91,6 +91,7 @@ pub fn run() -> std::io::Result<()> {
                 name: app.name.clone(),
                 command: app.command.clone(),
                 args: app.args.clone(),
+                cwd: None,
             });
         }
     } else {
@@ -120,7 +121,13 @@ pub fn run() -> std::io::Result<()> {
     // we re-check the control flag on each wake.
     let mut reloading = false;
     for stream in listener.incoming() {
-        if apply_ctl(&ctl, &ctl_queue, &mut core) {
+        let ctl_handled = apply_ctl(&ctl, &ctl_queue, &mut core);
+        // Headless launches (`tuiui launch` with no client) create windows here;
+        // push their meta to the apphost now, since the per-frame sync only
+        // runs while a client is attached. `tuiui ps --json` reads the name
+        // from this meta.
+        core.sync_app_meta();
+        if ctl_handled {
             // A control message arrived while unattached; this stream is the wake
             // poke. Don't serve it as a client.
         } else if let Some(stream) = stream.ok().filter(|s| crate::peercred::check_or_log(s, "daemon")) {
