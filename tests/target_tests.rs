@@ -58,3 +58,11 @@ fn ambiguous_message_and_code() {
     assert_eq!(e.exit_code(), 2);
     assert_eq!(e.to_string(), "tuiui: dup matches apps 3, 4; use an id");
 }
+
+#[test]
+fn empty_target_never_resolves() {
+    let apps = vec![(4u64, "only".to_string())];
+    let e = tuiui::target::resolve_app("", &apps).unwrap_err();
+    assert_eq!(e.exit_code(), 2);
+    assert!(tuiui::target::resolve_app("  ", &apps).is_err());
+}

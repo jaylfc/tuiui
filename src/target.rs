@@ -42,6 +42,10 @@ impl fmt::Display for TargetError {
 /// 3. else a unique case-insensitive prefix of a name wins;
 /// 4. no match is `NoMatch`, several prefix matches are `Ambiguous`.
 pub fn resolve_app(target: &str, apps: &[(u64, String)]) -> Result<u64, TargetError> {
+    // An empty target would prefix-match every name; never guess.
+    if target.trim().is_empty() {
+        return Err(TargetError::Ambiguous(String::from("\"\""), apps.iter().map(|(i, _)| *i).collect()));
+    }
     if let Ok(id) = target.parse::<u64>() {
         return Ok(id);
     }
