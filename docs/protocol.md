@@ -383,7 +383,8 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
 - `tuiui capture <id> [--lines N] [--json]`: print the last N lines of an
   app's screen (default: the app's current rows), trailing blank lines
   trimmed, like `tmux capture-pane -p`. With `--json`,
-  `{"app":ID,"lines":[...]}`. Exit 0; 1 for no apphost, an unknown app id, an
+  `{"app":ID,"lines":[...]}`. An app with no text yet prints nothing.
+  Exit 0; 1 for no apphost, an unknown app id, an
   apphost older than protocol v4 or a timeout; 2 for bad arguments.
 - `tuiui kill-app <id>`: close one hosted app.
 - `tuiui version [--json]`: print the version and protocol numbers.
