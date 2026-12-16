@@ -63,7 +63,7 @@ pub struct Config {
     pub launch_maximized: bool,
     /// Provisional desktop size ("COLSxROWS") the daemon uses until a client
     /// attaches and reports its real terminal size. Cols 40..=1000, rows
-    /// 10..=500; anything else logs and falls back to 200x50. Read it via
+    /// 10..=500; anything else logs and falls back to 160x45. Read it via
     /// [`Config::headless_size`].
     #[serde(default = "default_headless_size")]
     pub headless_size: String,
@@ -203,10 +203,10 @@ fn default_dock_badges() -> std::collections::BTreeMap<String, String> {
         .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-fn default_headless_size() -> String { "200x50".into() }
+fn default_headless_size() -> String { "160x45".into() }
 
 /// Built-in headless desktop size, used when `headless_size` is invalid.
-pub const DEFAULT_HEADLESS_SIZE: (i32, i32) = (200, 50);
+pub const DEFAULT_HEADLESS_SIZE: (i32, i32) = (160, 45);
 
 /// Parse a strict "COLSxROWS" string; `None` unless both numbers are plain
 /// digits and within the headless bounds (cols 40..=1000, rows 10..=500).
@@ -248,11 +248,11 @@ fn config_file_path(
 
 impl Config {
     /// The provisional headless desktop size as (cols, rows). An invalid
-    /// `headless_size` is logged and replaced by 200x50.
+    /// `headless_size` is logged and replaced by 160x45.
     pub fn headless_size(&self) -> (i32, i32) {
         parse_size(&self.headless_size).unwrap_or_else(|| {
             crate::dbg_log(&format!(
-                "config: invalid headless_size {:?} (want COLSxROWS, cols 40-1000, rows 10-500); using 200x50",
+                "config: invalid headless_size {:?} (want COLSxROWS, cols 40-1000, rows 10-500); using 160x45",
                 self.headless_size
             ));
             DEFAULT_HEADLESS_SIZE

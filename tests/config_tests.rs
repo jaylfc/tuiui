@@ -72,10 +72,10 @@ fn desktop_defaults_have_files_and_store_pins() {
 }
 
 #[test]
-fn headless_size_defaults_to_200x50() {
-    assert_eq!(Config::default().headless_size(), (200, 50));
+fn headless_size_defaults_to_160x45() {
+    assert_eq!(Config::default().headless_size(), (160, 45));
     let c = Config::from_toml_str("snap_threshold = 4").unwrap();
-    assert_eq!(c.headless_size(), (200, 50));
+    assert_eq!(c.headless_size(), (160, 45));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn headless_size_parses_valid_value() {
 fn headless_size_out_of_range_or_garbage_falls_back() {
     for bad in ["39x50", "1001x50", "200x9", "200x501", "0x0", "abc", "200", "200x", "x50", "-5x50", "200x50x1"] {
         let c = Config::from_toml_str(&format!("headless_size = \"{bad}\"")).unwrap();
-        assert_eq!(c.headless_size(), (200, 50), "{bad:?} must fall back");
+        assert_eq!(c.headless_size(), (160, 45), "{bad:?} must fall back");
     }
 }
 

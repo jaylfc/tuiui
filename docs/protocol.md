@@ -390,7 +390,7 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
 - `tuiui start [--size COLSxROWS] [--json]`: start the daemon detached and headless. Idempotent.
   `--size` sets the provisional desktop size for this start (cols 40..=1000,
   rows 10..=500, else exit 2); it beats the `headless_size` config key
-  (default `200x50`) and travels to the daemon in `TUIUI_HEADLESS_SIZE`. When a
+  (default `160x45`) and travels to the daemon in `TUIUI_HEADLESS_SIZE`. When a
   daemon is already running it prints a one-line note that `--size` applies
   only to a fresh start and still exits 0. A client that attaches later
   resizes the desktop to its own terminal; maximized windows follow.

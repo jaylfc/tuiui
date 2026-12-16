@@ -247,6 +247,22 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
         let fresh: Vec<_> = now.iter().filter(|a| !known.contains(&a.app)).collect();
         let found = fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None });
         if let Some(app) = found {
+            // The window meta (and so the name `ps` and app targets use) reaches
+            // the apphost just after the spawn. Return only once it has, so a
+            // script can `launch --name x` and then `send x` straight away.
+            let id = app.app;
+            let named = |apps: &[tuiui::apphost::AppListEntry]| {
+                tuiui::pslist::app_names(apps).iter().any(|(i, n)| *i == id && *n == name)
+            };
+            let meta_deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut have = named(&now);
+            while !have && std::time::Instant::now() < meta_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                have = named(&fetch_app_list()?.1);
+            }
+            if !have {
+                tuiui::dbg_log(&format!("launch: app {id} not yet named {name:?} after 3s"));
+            }
             if la.json {
                 println!("{}", serde_json::json!({"app": app.app, "pid": app.pid, "name": name}));
             } else {

@@ -268,7 +268,7 @@ grid_cols = 3
 tile_gap = 0
 auto_tile = false
 launch_maximized = false  # true = new windows open maximized (Settings → Windows)
-headless_size = "200x50"  # desktop size before any client attaches (COLSxROWS; cols 40-1000, rows 10-500)
+headless_size = "160x45"  # desktop size before any client attaches (COLSxROWS; cols 40-1000, rows 10-500)
 
 # Working-directory picker (for coding agents flagged requires_cwd)
 default_project_dir = "~/Development"   # picker opens here (default: ~)
