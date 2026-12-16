@@ -174,6 +174,10 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     // may close before we finish writing the roster. Don't abandon the
     // connection on that — we still want to read any pending command (Shutdown).
     let _ = send(&mut writer, &roster);
+    // Once a write fails the peer has closed (a CLI that sent its request and
+    // exited). Keep APPLYING what it already sent, such as an `Input` queued
+    // behind frames we were streaming, and stop writing.
+    let mut peer_gone = false;
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -205,16 +209,19 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                 other => handle_req(&mut lock(local), other),
             };
             if let Some(evt) = reply {
-                if send(&mut writer, &evt).is_err() {
-                    return;
+                if !peer_gone && send(&mut writer, &evt).is_err() {
+                    peer_gone = true;
                 }
             }
         }
 
-        let out = collect_frames(&mut lock(local), &mut st);
-        for evt in &out {
-            if send(&mut writer, evt).is_err() {
-                return;
+        if !peer_gone {
+            let out = collect_frames(&mut lock(local), &mut st);
+            for evt in &out {
+                if send(&mut writer, evt).is_err() {
+                    peer_gone = true;
+                    break;
+                }
             }
         }
 

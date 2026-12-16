@@ -1023,11 +1023,18 @@ impl HostConn {
         }
     }
 
-    /// Write `bytes` to `app`'s PTY via `HostReq::Input`.
+    /// Write `bytes` to `app`'s PTY via `HostReq::Input`, then wait for a
+    /// `ListApps` round trip. The apphost handles one connection's requests in
+    /// order, so the reply proves the input was applied before we exit; an old
+    /// apphost could otherwise drop the connection, input unread, on failing
+    /// to write a frame to a CLI that had already gone.
     fn input(&mut self, app: u64, bytes: Vec<u8>) -> std::io::Result<()> {
         use tuiui::apphost::proto::{send, HostReq};
         // Writes use the 3 s write timeout set at connect.
-        send(&mut self.r.get_mut(), &HostReq::Input { app, bytes })
+        send(&mut self.r.get_mut(), &HostReq::Input { app, bytes })?;
+        // `bracketed_paste` may have left a short read timeout behind.
+        let _ = self.r.get_ref().set_read_timeout(Some(IO_TIMEOUT));
+        self.list_apps().map(|_| ())
     }
 }
 
