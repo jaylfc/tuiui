@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+- `tuiui bridge --app <app> [--read-only]` and `tuiui bridge --desktop`: stdio transport for the taOS gateway, speaking the apphost and daemon client protocols over pipes with a pure per-app filter and drop-to-latest backpressure.
+
 ### Fixed
 - **A headless `tuiui reload` left no daemon running**: with no client attached nothing respawned the daemon after it exited for the reload. `tuiui reload` now respawns it itself (apps keep running) and prints `tuiui: reloaded`.
 - **CLI robustness**: `tuiui version`, `--version` and `-V` reject unknown arguments with a usage line (exit 2); a closed pipe (`tuiui ps --json | head`) ends quietly instead of panicking; `tuiui start` serialises daemon spawns with a lock so racing starts spawn one daemon (the loser says "already running"), and reports what failed (lock, spawn, daemon timeout) instead of one generic message, while a slow app server only warns.

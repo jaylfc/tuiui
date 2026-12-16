@@ -20,7 +20,7 @@ use crate::pslist::app_names;
 use crate::session::ClientMsg;
 use crate::target::resolve_app;
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufRead, ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex};
@@ -105,6 +105,7 @@ fn resolve_app_target(target: &str) -> io::Result<u64> {
         _ => return Err(io::Error::other("apphost did not send a roster first")),
     }
     proto::send(&mut writer, &HostReq::ListApps).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut apphost_error: Option<String> = None;
     for _ in 0..64 {
         match proto::recv::<HostEvt, _>(&mut r) {
             Ok(Some(HostEvt::AppList { apps })) => {
@@ -113,8 +114,17 @@ fn resolve_app_target(target: &str) -> io::Result<u64> {
                 });
             }
             Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(e) => {
+                apphost_error = Some(e.to_string());
+                break;
+            }
         }
+    }
+    if let Some(e) = apphost_error {
+        return Err(io::Error::other(format!(
+            "tuiui bridge: apphost error while resolving {target}: {e}"
+        )));
     }
     Err(io::Error::other(format!("no app named {target} (see `tuiui ps`)")))
 }
@@ -283,15 +293,10 @@ fn run_app(app: u64, read_only: bool) -> io::Result<()> {
     let txr = tx.clone();
     let reader = thread::spawn(move || {
         let mut r = r;
-        loop {
-            match proto::recv::<HostEvt, _>(&mut r) {
-                Ok(Some(evt)) => {
-                    if let Some(scoped) = filter_host_evt(evt, app) {
-                        qr.lock().unwrap().push(app, scoped);
-                        let _ = txr.send(());
-                    }
-                }
-                Ok(None) | Err(_) => break, // EOF or error: carrier detached
+        while let Ok(Some(evt)) = proto::recv::<HostEvt, _>(&mut r) {
+            if let Some(scoped) = filter_host_evt(evt, app) {
+                qr.lock().unwrap().push(app, scoped);
+                let _ = txr.send(());
             }
         }
         drop(txr);
@@ -349,13 +354,12 @@ fn run_app(app: u64, read_only: bool) -> io::Result<()> {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    match serde_json::from_slice::<HostReq>(trimmed) {
-                        Ok(req) => {
-                            if let Some(filtered) = filter_host_req(req, app, read_only) {
-                                let _ = proto::send(&mut writer, &filtered);
-                            }
-                        }
-                        Err(_) => {} // unparseable line dropped
+                    // Unparseable lines are dropped.
+                    if let Some(filtered) = serde_json::from_slice::<HostReq>(trimmed)
+                        .ok()
+                        .and_then(|req| filter_host_req(req, app, read_only))
+                    {
+                        let _ = proto::send(&mut writer, &filtered);
                     }
                 }
                 Err(_) => break,
@@ -366,6 +370,10 @@ fn run_app(app: u64, read_only: bool) -> io::Result<()> {
         let _ = writer.shutdown(Shutdown::Write);
     });
 
+    // Drop the original sender so the writer's rx ends once the reader drops
+    // its clone (txr) on apphost EOF. Without this the writer blocks forever
+    // on `for () in rx` and `writer_thread.join()` never returns after stdin EOF.
+    drop(tx);
     let _ = stdin_thread.join();
     let _ = reader.join();
     let _ = writer_thread.join();
@@ -375,8 +383,8 @@ fn run_app(app: u64, read_only: bool) -> io::Result<()> {
 /// `tuiui bridge --desktop`: pipe the daemon client protocol to the main
 /// daemon socket, taking over the desktop. Starts the stack if missing.
 fn run_desktop() -> io::Result<()> {
-    if crate::main::attach_status().is_none() {
-        crate::main::spawn_daemon()?;
+    if crate::daemonctl::attach_status().is_none() {
+        crate::daemonctl::spawn_daemon()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if UnixStream::connect(socket_path()).is_ok() {
@@ -391,10 +399,10 @@ fn run_desktop() -> io::Result<()> {
     }
     // Take over the desktop from any attached client (the 12-06 hand-off;
     // this is the purpose of `bridge --desktop`, so no flag is needed).
-    if crate::main::attach_status() == Some(true) {
-        let _ = crate::main::send_control(&ClientMsg::DetachClient);
+    if crate::daemonctl::attach_status() == Some(true) {
+        let _ = crate::daemonctl::send_control(&ClientMsg::DetachClient);
         for _ in 0..100 {
-            if crate::main::attach_status() != Some(true) {
+            if crate::daemonctl::attach_status() != Some(true) {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
@@ -404,7 +412,7 @@ fn run_desktop() -> io::Result<()> {
         io::Error::new(e.kind(), format!("tuiui bridge: could not attach to the daemon: {e}"))
     })?;
     let mut writer = stream.try_clone()?;
-    let mut r = std::io::BufReader::new(stream);
+    let r = std::io::BufReader::new(stream);
 
     // Reader thread: daemon frames -> stdout (protocol bytes only).
     let reader = thread::spawn(move || {
@@ -473,10 +481,12 @@ mod tests {
     use super::*;
     use crate::apphost::proto::HostEvt;
 
-    fn evt_frame(app: u64) -> HostEvt {
+    fn evt_frame(app: u64, ch: char) -> HostEvt {
+        let mut grid = crate::buffer::CellBuffer::new(2, 1);
+        grid.set(0, 0, crate::cell::Cell { ch, ..Default::default() });
         HostEvt::Frame {
             app,
-            grid: crate::buffer::CellBuffer::new(2, 1),
+            grid,
             placements: vec![],
             images: vec![],
             alive: true,
@@ -511,7 +521,7 @@ mod tests {
     #[test]
     fn filter_passes_read_text_for_granted_app_in_both_modes() {
         let req = HostReq::ReadText { req_id: 1, app: 7, from: 0, count: 10 };
-        assert_eq!(filter_host_req(req, 7, false), Some(HostReq::ReadText { req_id: 1, app: 7, from: 0, count: 10 }));
+        assert_eq!(filter_host_req(req.clone(), 7, false), Some(HostReq::ReadText { req_id: 1, app: 7, from: 0, count: 10 }));
         assert_eq!(filter_host_req(req, 7, true), Some(HostReq::ReadText { req_id: 1, app: 7, from: 0, count: 10 }));
     }
 
@@ -531,8 +541,8 @@ mod tests {
     fn filter_passes_input_resize_for_granted_app_only_interactive() {
         let input = HostReq::Input { app: 7, bytes: b"hi".to_vec() };
         let resize = HostReq::Resize { app: 7, cols: 100, rows: 40 };
-        assert_eq!(filter_host_req(input, 7, false), Some(HostReq::Input { app: 7, bytes: b"hi".to_vec() }));
-        assert_eq!(filter_host_req(resize, 7, false), Some(HostReq::Resize { app: 7, cols: 100, rows: 40 }));
+        assert_eq!(filter_host_req(input.clone(), 7, false), Some(HostReq::Input { app: 7, bytes: b"hi".to_vec() }));
+        assert_eq!(filter_host_req(resize.clone(), 7, false), Some(HostReq::Resize { app: 7, cols: 100, rows: 40 }));
         assert_eq!(filter_host_req(input, 7, true), None);
         assert_eq!(filter_host_req(resize, 7, true), None);
     }
@@ -559,8 +569,16 @@ mod tests {
             HostReq::Shutdown,
         ];
         for req in destructive {
-            assert_eq!(filter_host_req(req, 7, false), None, "{req:?} must drop interactive");
-            assert_eq!(filter_host_req(req, 7, true), None, "{req:?} must drop read-only");
+            assert_eq!(
+                filter_host_req(req.clone(), 7, false),
+                None,
+                "{req:?} must drop interactive"
+            );
+            assert_eq!(
+                filter_host_req(req.clone(), 7, true),
+                None,
+                "{req:?} must drop read-only"
+            );
         }
     }
 
@@ -577,13 +595,13 @@ mod tests {
 
     #[test]
     fn event_scope_passes_granted_app_frames_and_gone() {
-        assert!(matches!(filter_host_evt(evt_frame(7), 7), Some(HostEvt::Frame { app, .. }) if app == 7));
+        assert!(matches!(filter_host_evt(evt_frame(7, '7'), 7), Some(HostEvt::Frame { app, .. }) if app == 7));
         assert!(matches!(filter_host_evt(evt_gone(7), 7), Some(HostEvt::Gone { app }) if app == 7));
     }
 
     #[test]
     fn event_scope_drops_other_app_frames_and_gone() {
-        assert_eq!(filter_host_evt(evt_frame(9), 7), None);
+        assert_eq!(filter_host_evt(evt_frame(9, '9'), 7), None);
         assert_eq!(filter_host_evt(evt_gone(9), 7), None);
     }
 
@@ -614,17 +632,25 @@ mod tests {
 
     #[test]
     fn queue_keeps_newest_frame_and_orders_other_events() {
+        // The card's literal scenario: push F1, F2, F3 for app 1 plus an
+        // Exited event while the writer is blocked (no drain in between),
+        // then drain: only F3 and the Exited event come out, in that order.
         let mut q = AppQueues::default();
-        q.push(1, evt_frame(1)); // F1
-        q.push(1, evt_frame(1)); // F2 (replaces F1)
-        q.push(1, evt_frame(1)); // F3 (replaces F2)
-        q.push(1, evt_gone(1));   // Exited (queued in order)
-        // Simulate a blocked writer: push more while not draining.
-        q.push(1, evt_frame(1)); // F4 (replaces F3)
+        q.push(1, evt_frame(1, '1')); // F1
+        q.push(1, evt_frame(1, '2')); // F2 (replaces F1)
+        q.push(1, evt_frame(1, '3')); // F3 (replaces F2)
+        q.push(1, evt_gone(1));       // Exited (queued in order, after the frames)
         let out = q.drain_all();
         assert_eq!(out.len(), 2, "only the newest frame and the Exited event");
-        assert!(matches!(out[0], HostEvt::Frame { .. }));
-        assert!(matches!(out[1], HostEvt::Gone { app }) );
+        // The drained frame must be F3 (the newest), identifiable by its cell.
+        match &out[0] {
+            HostEvt::Frame { app, grid, .. } => {
+                assert_eq!(*app, 1);
+                assert_eq!(grid.get(0, 0).map(|c| c.ch), Some('3'));
+            }
+            other => panic!("expected F3 frame, got {other:?}"),
+        }
+        assert!(matches!(out[1], HostEvt::Gone { app: 1 }));
         // Drain again: nothing left.
         assert!(q.drain_all().is_empty());
     }
@@ -633,7 +659,7 @@ mod tests {
     fn queue_drains_other_events_in_order_across_frames() {
         let mut q = AppQueues::default();
         q.push(1, evt_gone(1));
-        q.push(1, evt_frame(1));
+        q.push(1, evt_frame(1, '1'));
         q.push(1, evt_gone(1));
         let out = q.drain_all();
         assert_eq!(out.len(), 3);

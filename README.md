@@ -106,6 +106,8 @@ tuiui launch --max <cmd> # open it maximized, so its PTY fills the desktop
 tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and window name;
                          # prints the new app id (--json for scripts)
 tuiui ps                 # list hosted apps (--json for scripts)
+tuiui bridge --app <app> [--read-only]   # stdio transport for one app (taOS gateway; read-only is opt-in)
+tuiui bridge --desktop   # take over the desktop (12-06 hand-off); starts the stack if missing
 tuiui attach             # attach (or `tuiui open` to take over from another client)
                          # Ctrl+Space then q detaches; everything keeps running
 tuiui kill               # stop the daemon and its apps

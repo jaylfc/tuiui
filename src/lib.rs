@@ -57,6 +57,7 @@ pub mod target;
 pub mod capture;
 pub mod launchargs;
 pub mod restartargs;
+pub mod bridge;
 pub mod places;
 pub mod usershell;
 
@@ -113,3 +114,4 @@ pub fn dbg_init() {
 pub mod protocol;
 pub mod daemon;
 pub mod client;
+pub mod daemonctl;

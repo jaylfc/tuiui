@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 
 /// frontend → apphost.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum HostReq {
     Spawn { req_id: u64, cmd: String, args: Vec<String>, cwd: Option<String>, cols: i32, rows: i32 },
     Input { app: u64, bytes: Vec<u8> },
@@ -61,7 +61,7 @@ pub enum HostReq {
 pub const MAX_READ_LINES: u32 = 5000;
 
 /// A PNG the app transmitted, base64-encoded, sent once per (frontend, app, id).
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ImgBlob {
     pub image_id: u32,
     pub png_b64: String,
@@ -110,7 +110,7 @@ pub const PROTO_VERSION: u32 = 7;
 pub const MIN_COMPAT: u32 = 0;
 
 /// One app's metadata in the on-connect roster.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct RosterEntry {
     pub app: u64,
     pub meta: Vec<u8>,
@@ -123,7 +123,7 @@ pub struct RosterEntry {
 /// One row in `HostEvt::AppList` — a snapshot of a hosted app's state. Used by
 /// `tuiui ps`. `age_secs` is seconds since the app was spawned (so the client
 /// doesn't need a synchronized clock with the apphost).
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AppListEntry {
     pub app: u64,
     pub cmd: String,
@@ -148,7 +148,7 @@ pub struct AppListEntry {
 }
 
 /// apphost → frontend.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum HostEvt {
     /// The app's current grid + placements, plus any not-yet-sent image blobs.
     Frame {

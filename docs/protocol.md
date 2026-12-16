@@ -514,3 +514,50 @@ window. Window metadata is untouched.
 `PROTO_VERSION` is 7 and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and
 never answers, so the CLI checks the roster `proto >= 7` before sending it.
+
+## 14. Bridge (stdio transport)
+
+`tuiui bridge` is the stdio transport for the taOS gateway (and Pocket
+Commander, bus 11289). The gateway and Pocket Commander authenticate the
+person, then run a tuiui process inside the place and pipe bytes; tuiui itself
+does no authentication, no crypto, and opens no network listener — only the
+local Unix sockets (`src/protocol.rs`), each peer-cred checked
+(`src/peercred.rs`).
+
+### 14.1 `tuiui bridge --app <app> [--read-only]` (`src/bridge.rs`)
+
+Speaks the apphost wire protocol (`HostReq` in, `HostEvt` out) scoped to one
+granted app over stdio. `<app>` is an id or a name resolved against the
+apphost roster (`src/target.rs:resolve_app`, mirrored by `tuiui ps`).
+
+A pure filter runs on every direction:
+
+- stdin → apphost: `Watch` is rewritten to `Watch { apps: [granted app] }`.
+  `ReadText`/`Input`/`Resize` for the granted app pass; `Input`/`Resize` are
+  dropped in `--read-only` mode (opt-in, Pocket Commander bus 11289). `Spawn`,
+  `Kill`, `Respawn`, `SetMeta`, `Shutdown` and unparseable lines are always
+  dropped (`src/bridge.rs:filter_host_req`).
+- apphost → stdout: `Frame`/`Gone`/`Spawned`/`Respawned`/`Text` for the
+  granted app pass; `AppList` and `Roster` are filtered to the granted app's
+  rows; events about other apps never reach stdout
+  (`src/bridge.rs:filter_host_evt`).
+
+stdout carries only protocol bytes; every diagnostic goes to stderr. stdin EOF
+detaches without stopping the daemon or the apphost; each input line is capped
+at `MAX_HOST_LINE` (`src/protocol.rs`).
+
+### 14.2 Backpressure (`src/bridge.rs`)
+
+The apphost is read on one thread and stdout is written on another, so a slow
+carrier never stalls the app or other watchers. Per app there is a drop-to-latest
+queue: the newest pending `Frame` replaces older ones (stale frames skipped),
+while every other event (`Gone`, replies) is kept in arrival order and never
+dropped or reordered against its peers.
+
+### 14.3 `tuiui bridge --desktop` (`src/bridge.rs`)
+
+Pipes the daemon client protocol (`ClientMsg` in, `FrameMsg` out) to the main
+daemon socket, taking over the desktop (the 12-06 hand-off). Starts the stack
+(daemon + apphost) if missing (`src/daemonctl.rs`). The same no-auth, no-crypto,
+no-network-listener rules apply; it is local-only by design.
+
