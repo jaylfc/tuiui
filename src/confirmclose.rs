@@ -12,6 +12,17 @@ use crate::compositor::Layer;
 use crate::geometry::{Point, Rect};
 use crate::window::WindowId;
 
+/// Action chosen in the confirm-close dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Minimize the window; the app keeps running in the background.
+    Detach,
+    /// Kill the app process and close the window.
+    Kill,
+    /// Dismiss the dialog without any action.
+    Cancel,
+}
+
 /// Modal confirm-close dialog. Holds the window awaiting confirmation (with its
 /// title for the message), or `None` when nothing is pending.
 #[derive(Default)]
@@ -22,20 +33,22 @@ pub struct ConfirmClose {
 // ── Geometry (shared by render + hit-test so they can never drift) ──────────────
 
 /// The centered dialog box.
-fn dialog_rect(w: i32, h: i32) -> Rect {
-    let box_w = 52.min((w - 2).max(20));
+pub fn dialog_rect(w: i32, h: i32) -> Rect {
+    let box_w = 56.min((w - 2).max(24));
     let box_h = 7.min((h - 1).max(5));
     Rect::new((w - box_w) / 2, ((h - box_h) / 2).max(0), box_w, box_h)
 }
 
-/// Screen rects of the dialog's `(Cancel, Close)` buttons.
-fn dialog_buttons(w: i32, h: i32) -> (Rect, Rect) {
+/// Screen rects of the dialog's `(Detach, Kill, Cancel)` buttons.
+pub fn dialog_buttons(w: i32, h: i32) -> (Rect, Rect, Rect) {
     let d = dialog_rect(w, h);
     let by = d.y + d.h - 2;
-    let cancel = Rect::new(d.x + 2, by, 10, 1);
-    let close_w = 14;
-    let close = Rect::new(d.x + d.w - 2 - close_w, by, close_w, 1);
-    (cancel, close)
+    let detach = Rect::new(d.x + 2, by, 10, 1);
+    let kill_w = 8;
+    let kill = Rect::new(d.x + d.w / 2 - kill_w / 2, by, kill_w, 1);
+    let cancel_w = 10;
+    let cancel = Rect::new(d.x + d.w - 2 - cancel_w, by, cancel_w, 1);
+    (detach, kill, cancel)
 }
 
 impl ConfirmClose {
@@ -64,35 +77,43 @@ impl ConfirmClose {
         self.target.as_ref().map(|(id, _)| *id)
     }
 
-    /// Route a click while open. Returns the window to close when the Close
-    /// button is hit; otherwise the click is consumed (Cancel, or a click
-    /// outside the box, dismisses the dialog).
-    pub fn on_click(&mut self, p: Point, w: i32, h: i32) -> Option<WindowId> {
+    /// Route a click while open. Returns the window and action when a button
+    /// is hit; otherwise the click is consumed (Cancel, or a click outside
+    /// the box, dismisses the dialog).
+    pub fn on_click(&mut self, p: Point, w: i32, h: i32) -> Option<(WindowId, CloseAction)> {
         let id = match self.target {
             Some((id, _)) => id,
             None => return None,
         };
-        let (cancel, close) = dialog_buttons(w, h);
-        if close.contains(p) {
+        let (detach, kill, cancel) = dialog_buttons(w, h);
+        if detach.contains(p) {
             self.close();
-            return Some(id);
+            return Some((id, CloseAction::Detach));
+        }
+        if kill.contains(p) {
+            self.close();
+            return Some((id, CloseAction::Kill));
         }
         if cancel.contains(p) || !dialog_rect(w, h).contains(p) {
             self.close();
+            return Some((id, CloseAction::Cancel));
         }
         None
     }
 
-    /// Keyboard confirm (Enter / y). Returns the window to close.
-    pub fn confirm(&mut self) -> Option<WindowId> {
-        let id = self.target();
+    /// Keyboard confirm (Enter / y). Returns the window with Detach action
+    /// (the default choice).
+    pub fn confirm(&mut self) -> Option<(WindowId, CloseAction)> {
+        let id = self.target()?;
         self.close();
-        id
+        Some((id, CloseAction::Detach))
     }
 
     /// Keyboard cancel (Esc / n). Dismisses without closing.
-    pub fn cancel(&mut self) {
+    pub fn cancel(&mut self) -> Option<(WindowId, CloseAction)> {
+        let id = self.target()?;
         self.close();
+        Some((id, CloseAction::Cancel))
     }
 
     /// Compositor layer for the dialog (empty when closed). Same visual style as
@@ -138,11 +159,13 @@ impl ConfirmClose {
         let msg = format!("{head}{shown}\"{suffix}");
         buf.write_str(2, 2, &msg, t.text, t.window_bg);
         // Buttons (local coords; pad labels to fill their hit rects).
-        let (cancel, close) = dialog_buttons(w, h);
+        let (detach, kill, cancel) = dialog_buttons(w, h);
+        let detach_s = format!("{:^width$}", "Detach", width = detach.w as usize);
+        buf.write_str(detach.x - d.x, detach.y - d.y, &detach_s, t.text, t.active_bg);
+        let kill_s = format!("{:^width$}", "Kill", width = kill.w as usize);
+        buf.write_str(kill.x - d.x, kill.y - d.y, &kill_s, t.close_fg, t.accent);
         let cancel_s = format!("{:^width$}", "Cancel", width = cancel.w as usize);
-        buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, t.text, t.active_bg);
-        let close_s = format!("{:^width$}", "Close", width = close.w as usize);
-        buf.write_str(close.x - d.x, close.y - d.y, &close_s, t.close_fg, t.accent);
+        buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, t.text, t.window_bg);
         vec![Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None }]
     }
 }
@@ -165,12 +188,22 @@ mod tests {
     }
 
     #[test]
-    fn click_close_returns_window_and_dismisses() {
+    fn click_detach_returns_window_and_dismisses() {
         let (w, h) = (120, 40);
         let mut c = ConfirmClose::new();
         c.open(WindowId(3), "htop".into());
-        let (_, close) = dialog_buttons(w, h);
-        assert_eq!(c.on_click(center(close), w, h), Some(WindowId(3)));
+        let (detach, _, _) = dialog_buttons(w, h);
+        assert_eq!(c.on_click(center(detach), w, h), Some((WindowId(3), CloseAction::Detach)));
+        assert!(!c.is_open());
+    }
+
+    #[test]
+    fn click_kill_returns_window_and_dismisses() {
+        let (w, h) = (120, 40);
+        let mut c = ConfirmClose::new();
+        c.open(WindowId(3), "htop".into());
+        let (_, kill, _) = dialog_buttons(w, h);
+        assert_eq!(c.on_click(center(kill), w, h), Some((WindowId(3), CloseAction::Kill)));
         assert!(!c.is_open());
     }
 
@@ -179,8 +212,8 @@ mod tests {
         let (w, h) = (120, 40);
         let mut c = ConfirmClose::new();
         c.open(WindowId(3), "htop".into());
-        let (cancel, _) = dialog_buttons(w, h);
-        assert_eq!(c.on_click(center(cancel), w, h), None);
+        let (_, _, cancel) = dialog_buttons(w, h);
+        assert_eq!(c.on_click(center(cancel), w, h), Some((WindowId(3), CloseAction::Cancel)));
         assert!(!c.is_open());
     }
 
@@ -189,19 +222,23 @@ mod tests {
         let (w, h) = (120, 40);
         let mut c = ConfirmClose::new();
         c.open(WindowId(3), "htop".into());
-        assert_eq!(c.on_click(Point::new(0, 0), w, h), None);
+        assert_eq!(c.on_click(Point::new(0, 0), w, h), Some((WindowId(3), CloseAction::Cancel)));
         assert!(!c.is_open());
     }
 
     #[test]
-    fn keyboard_confirm_and_cancel() {
+    fn keyboard_confirm_returns_detach() {
         let mut c = ConfirmClose::new();
         c.open(WindowId(9), "bash".into());
-        assert_eq!(c.confirm(), Some(WindowId(9)));
+        assert_eq!(c.confirm(), Some((WindowId(9), CloseAction::Detach)));
         assert!(!c.is_open());
+    }
 
+    #[test]
+    fn keyboard_cancel_returns_cancel() {
+        let mut c = ConfirmClose::new();
         c.open(WindowId(9), "bash".into());
-        c.cancel();
+        assert_eq!(c.cancel(), Some((WindowId(9), CloseAction::Cancel)));
         assert!(!c.is_open());
     }
 

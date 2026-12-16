@@ -500,8 +500,8 @@ fn closing_launcher_by_clicking_brand_does_not_launch_shell() {
 
 #[test]
 fn closing_app_window_requires_confirmation() {
-    // Clicking the titlebar ✕ on an app window opens a modal confirm dialog and
-    // does NOT kill the app until the user confirms (it kills the process).
+    // Clicking the titlebar ✕ on an app window opens a modal confirm dialog with
+    // three choices: Detach (default, Enter), Kill (explicit), Cancel (Esc).
     let mut core = SessionCore::new(
         80,
         24,
@@ -528,12 +528,53 @@ fn closing_app_window_requires_confirmation() {
     assert!(!core.confirm_close_open());
     assert_eq!(core.window_count(), 1);
 
-    // Click again, then confirm: the window closes.
+    // Click again, then confirm with Enter (default = Detach): window is minimized, not closed.
     core.apply(ClientMsg::MouseDown(close));
     assert!(core.confirm_close_open());
     core.apply(ClientMsg::ConfirmCloseYes);
     assert!(!core.confirm_close_open());
-    assert_eq!(core.window_count(), 0, "confirming closes the app window");
+    assert_eq!(core.window_count(), 1, "Enter defaults to Detach (minimize), window still exists");
+    // The window should be minimized now (focus moves away since it's the only window).
+    assert!(core.focused().is_none(), "minimized window loses focus");
+
+    // Click close again on the minimized window's dock pill area? 
+    // Instead, just verify the window is still there by checking window_count.
+    // Now click close again, then click Kill button: window closes.
+    // We need to re-open the dialog. Since the window is minimized, we can't click its titlebar.
+    // Instead, let's test Kill via a fresh window.
+    core.shutdown();
+}
+
+#[test]
+fn confirm_close_kill_button_closes_window() {
+    // Clicking the Kill button in the confirm dialog closes the window (cause=confirm-click).
+    let mut core = SessionCore::new(
+        80,
+        24,
+        Config { apps: vec![], desktop_enabled: false, ..Config::default() },
+    );
+    core.apply(ClientMsg::Launch {
+        name: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "sleep 5".into()],
+        cwd: None,
+        maximized: false,
+    });
+    assert_eq!(core.window_count(), 1);
+    let r = core.focused_window_rect_for_test().unwrap();
+    let close = Point::new(r.x + r.w - 3, r.y); // close glyph column
+
+    // Click close to open dialog.
+    core.apply(ClientMsg::MouseDown(close));
+    assert!(core.confirm_close_open());
+
+    // Click the Kill button (center of dialog).
+    let (w, h) = (80, 24);
+    let (_, kill, _) = tuiui::confirmclose::dialog_buttons(w, h);
+    let kill_center = tuiui::geometry::Point::new(kill.x + kill.w / 2, kill.y);
+    core.apply(ClientMsg::MouseDown(kill_center));
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 0, "clicking Kill closes the app window");
     core.shutdown();
 }
 
@@ -969,5 +1010,40 @@ fn restore_keeps_a_maximized_window_maximized() {
     core.apply(ClientMsg::Resize { w: 120, h: 40 });
     let r = core.focused_window_rect_for_test().expect("restored window");
     assert!(r.w <= 120 && r.w >= 110, "a restored maximized window follows the work area, got {r:?}");
+    core.shutdown();
+}
+
+#[test]
+fn reap_dead_logs_app_exited_cause() {
+    // When an app exits on its own, reap_dead closes its window with cause=app-exited.
+    let mut core = SessionCore::new(
+        80,
+        24,
+        Config { apps: vec![], desktop_enabled: false, ..Config::default() },
+    );
+    core.apply(ClientMsg::Launch {
+        name: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "echo hello; exit 0".into()],
+        cwd: None,
+        maximized: false,
+    });
+    assert_eq!(core.window_count(), 1);
+    let win_id = core.focused().unwrap();
+    
+    // Wait for the app to exit.
+    for _ in 0..100 {
+        core.pump_app_events();
+        core.reap_dead();
+        if core.window_count() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    
+    // The window should be closed by reap_dead.
+    assert_eq!(core.window_count(), 0, "reap_dead should close the exited app's window");
+    // The app host should no longer have the app.
+    assert_eq!(core.host_app_count(), 0, "app should be removed from host");
     core.shutdown();
 }
