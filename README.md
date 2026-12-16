@@ -106,6 +106,11 @@ tuiui launch --max <cmd> # open it maximized, so its PTY fills the desktop
 tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and window name;
                          # prints the new app id (--json for scripts)
 tuiui ps                 # list hosted apps (--json for scripts)
+tuiui wait <app> --for idle|blocked|working|exited|change [--after MS] [--timeout SECS] [--json]
+                          # poll an app's agent state: exit 0 when a
+                          # requested state is reached, exit 4 if the app
+                          # exits first (unless `exited` was asked for),
+                          # exit 3 on the default 600 s timeout
 tuiui attach             # attach (or `tuiui open` to take over from another client)
                          # Ctrl+Space then q detaches; everything keeps running
 tuiui kill               # stop the daemon and its apps

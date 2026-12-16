@@ -56,8 +56,12 @@ pub struct SessionRef {
     pub session_id: String,
     /// The session's current name as Claude last recorded it.
     pub name: Option<String>,
-    /// Claude's own activity status (`"idle"`, `"busy"`, …).
+    /// Claude's own activity status (`"idle"`, `"busy"`, `"waiting"`, …).
     pub status: Option<String>,
+    /// What a `waiting` session is waiting for (e.g. `"input needed"`).
+    pub waiting_for: Option<String>,
+    /// When the status was last updated, ms (the `statusUpdatedAt` field).
+    pub status_at: u64,
 }
 
 /// Claude Code's config directory (`$CLAUDE_CONFIG_DIR`, else `~/.claude`).
@@ -115,7 +119,13 @@ pub fn find_session_in(cfg: &Path, pids: &[u32]) -> Option<SessionRef> {
         let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) else { continue };
         let name = v.get("name").and_then(|n| n.as_str()).map(str::to_string);
         let status = v.get("status").and_then(|n| n.as_str()).map(str::to_string);
-        return Some(SessionRef { pid, session_id: sid.to_string(), name, status });
+        let waiting_for = v.get("waitingFor").and_then(|n| n.as_str()).map(str::to_string);
+        // Integer ms normally; tolerate a float so it never silently reads as "unknown".
+        let status_at = v
+            .get("statusUpdatedAt")
+            .and_then(|n| n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)))
+            .unwrap_or(0);
+        return Some(SessionRef { pid, session_id: sid.to_string(), name, status, waiting_for, status_at });
     }
     None
 }
@@ -346,7 +356,7 @@ mod tests {
         let s = find_session_in(&cfg, &[100, 4242]).expect("session");
         assert_eq!(
             s,
-            SessionRef { pid: 4242, session_id: "abc-123".into(), name: Some("Old".into()), status: Some("idle".into()) }
+            SessionRef { pid: 4242, session_id: "abc-123".into(), name: Some("Old".into()), status: Some("idle".into()), waiting_for: None, status_at: 0 }
         );
         assert!(find_session_in(&cfg, &[100, 101]).is_none());
         let _ = std::fs::remove_dir_all(&cfg);

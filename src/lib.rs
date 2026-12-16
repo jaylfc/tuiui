@@ -49,6 +49,7 @@ pub mod systems;
 pub mod terminfo;
 pub mod calendar;
 pub mod logsview;
+pub mod agentstate;
 pub mod assistant;
 pub mod claude;
 pub mod viewer;

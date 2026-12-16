@@ -30,8 +30,9 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tuiui::protocol::socket_path;
+use tuiui::agentstate::{State, WaitStep};
 
 /// A server that fails to start (e.g. a socket dir we must not use) prints one
 /// clear line instead of the default `Error: Os { .. }` debug dump.
@@ -114,6 +115,7 @@ fn run() -> std::io::Result<()> {
         Some("start") => start(&rest),
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
+        Some("wait") => wait_cmd(&rest),
         Some("ps") => ps(&rest),
         Some("text") => text(&rest),
         Some("capture") => capture(&rest),
@@ -1464,6 +1466,144 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `tuiui wait <app> --for STATE[,STATE...]|change [--after MS] [--timeout SECS] [--json]`:
+/// poll the app's agent state until a requested state is reached, print it,
+/// and exit 0. Exit 3 on timeout (default 600 s), exit 4 when the app exits
+/// (unless `exited` was asked for), exit 1 for no such app or no apphost,
+/// exit 2 on a usage error. Every poll opens a fresh short-lived apphost
+/// connection; none is held open past the 3 s I/O bound.
+fn wait_cmd(args: &[String]) -> std::io::Result<()> {
+    let spec = match parse_wait_args(args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("tuiui wait: {e}");
+            std::process::exit(2);
+        }
+    };
+    let (_, apps) = fetch_app_list()?;
+    let app = resolve_or_exit(&spec.app, &apps);
+    let states = spec.states;
+    let change = spec.change;
+    let after = spec.after;
+    let deadline = Instant::now() + Duration::from_secs(spec.timeout);
+    let mut previous: Option<State> = None;
+    loop {
+        // Fresh connection every round: never hold one open past the I/O bound.
+        let (_, apps) = fetch_app_list()?;
+        // None: the app left the roster. A listed dead app is handled by wait_step.
+        let seen = apps.iter().find(|a| a.app == app).map(|entry| {
+            let session = tuiui::pslist::claude_lookup()(entry);
+            (
+                entry.alive,
+                tuiui::agentstate::state_of(session.as_ref(), entry.alive),
+                tuiui::agentstate::state_since(session.as_ref(), entry.alive),
+            )
+        });
+        match tuiui::agentstate::wait_step(&states, change, after, &mut previous, seen) {
+            WaitStep::Reached(state, since) => return print_wait_result(app, state, since, spec.json),
+            WaitStep::Exited4 => std::process::exit(4),
+            WaitStep::Pending => {}
+        }
+        if Instant::now() >= deadline {
+            std::process::exit(3);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Print the reached state: plain text, or `{"app":N,"state":..,"state_since":N}` with --json.
+fn print_wait_result(app: u64, state: State, state_since: u64, json: bool) -> std::io::Result<()> {
+    if json {
+        put_line(
+            &serde_json::to_string(&serde_json::json!({ "app": app, "state": state.as_str(), "state_since": state_since }))
+                .map_err(std::io::Error::other)?,
+        )
+    } else {
+        put_line(state.as_str())
+    }
+}
+
+/// The parsed `tuiui wait` arguments: pure, so they can be tested without a
+/// socket.
+#[derive(Debug)]
+struct WaitSpec {
+    app: String,
+    states: Vec<State>,
+    change: bool,
+    after: Option<u64>,
+    timeout: u64,
+    json: bool,
+}
+
+const DEFAULT_TIMEOUT_SECS: u64 = 600;
+
+fn parse_wait_args(args: &[String]) -> Result<WaitSpec, String> {
+    let mut app: Option<String> = None;
+    let mut states: Option<Vec<State>> = None;
+    let mut change = false;
+    let mut after: Option<u64> = None;
+    let mut timeout: Option<u64> = None;
+    let mut json = false;
+    let mut seen_for = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--for" => {
+                if std::mem::replace(&mut seen_for, true) {
+                    return Err("--for given twice (combine states as --for idle,blocked)".into());
+                }
+                let value = args.get(i + 1).ok_or("--for wants idle, blocked, working, exited or change")?;
+                i += 1;
+                if value == "change" {
+                    change = true;
+                } else {
+                    let mut list = Vec::new();
+                    for part in value.split(',') {
+                        match part {
+                            "idle" => list.push(State::Idle),
+                            "blocked" => list.push(State::Blocked),
+                            "working" => list.push(State::Working),
+                            "exited" => list.push(State::Exited),
+                            bad => return Err(format!("bad state {bad:?} (want idle, blocked, working, exited, change)")),
+                        }
+                    }
+                    if list.is_empty() {
+                        return Err("--for wants idle, blocked, working, exited or change".into());
+                    }
+                    states = Some(list);
+                }
+            }
+            "--after" => after = Some(parse_wait_u64(args, &mut i, "--after")?),
+            "--timeout" => timeout = Some(parse_wait_u64(args, &mut i, "--timeout")?),
+            "--json" => json = true,
+            v if v.starts_with('-') => return Err(format!("unknown option {v:?}")),
+            v if app.is_none() => app = Some(v.to_string()),
+            v => return Err(format!("unexpected argument {v:?}")),
+        }
+        i += 1;
+    }
+    let app = app.ok_or("usage: tuiui wait <app> --for STATE[,STATE...]|change [--after MS] [--timeout SECS] [--json]")?;
+    let states = states.unwrap_or_default();
+    if states.is_empty() && !change {
+        return Err("usage: tuiui wait <app> --for STATE[,STATE...]|change [--after MS] [--timeout SECS] [--json]".into());
+    }
+    Ok(WaitSpec {
+        app,
+        states,
+        change,
+        after,
+        timeout: timeout.unwrap_or(DEFAULT_TIMEOUT_SECS),
+        json,
+    })
+}
+
+fn parse_wait_u64(args: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    let value = args.get(*i + 1).ok_or_else(|| format!("{flag} wants a number"))?;
+    *i += 1;
+    value.parse::<u64>().map_err(|_| format!("{flag} wants a number, got {value:?}"))
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     use super::with_cmd;
@@ -1480,5 +1620,83 @@ mod dispatch_tests {
         assert_eq!(parse_mode(&with_cmd("attach", &["--takeover".into()])), Some((false, true)));
         assert_eq!(parse_mode(&with_cmd("attach", &["-d".into()])), Some((false, true)));
         assert_eq!(parse_mode(&with_cmd("attach", &[])), Some((false, false)));
+    }
+}
+
+#[cfg(test)]
+mod wait_args_tests {
+    use super::{parse_wait_args, DEFAULT_TIMEOUT_SECS, State};
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_repeated_for() {
+        let e = parse_wait_args(&v(&["--bogus", "--for", "idle"])).unwrap_err();
+        assert!(e.contains("unknown option"), "{e}");
+        let e = parse_wait_args(&v(&["3", "--for", "idle", "--for", "change"])).unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+    }
+
+    #[test]
+    fn parses_state_lists() {
+        let s = parse_wait_args(&["3".into(), "--for".into(), "idle,blocked".into()]).unwrap();
+        assert_eq!(s.app, "3");
+        assert_eq!(s.states, vec![State::Idle, State::Blocked]);
+        assert!(!s.change);
+        assert_eq!(s.after, None);
+        assert_eq!(s.timeout, DEFAULT_TIMEOUT_SECS);
+        assert!(!s.json);
+    }
+
+    #[test]
+    fn change_is_a_mode_not_a_state() {
+        let s = parse_wait_args(&["foo".into(), "--for".into(), "change".into()]).unwrap();
+        assert!(s.change);
+        assert!(s.states.is_empty());
+        assert_eq!(s.timeout, DEFAULT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn after_and_timeout() {
+        let s = parse_wait_args(&[
+            "1".into(),
+            "--for".into(),
+            "idle".into(),
+            "--after".into(),
+            "1000".into(),
+            "--timeout".into(),
+            "3".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(s.after, Some(1000));
+        assert_eq!(s.timeout, 3);
+        assert!(s.json);
+    }
+
+    #[test]
+    fn bad_state_is_usage_error() {
+        let e = parse_wait_args(&["1".into(), "--for".into(), "weird".into()]).unwrap_err();
+        assert!(e.contains("bad state"));
+        // `change` cannot be mixed with states.
+        let e = parse_wait_args(&["1".into(), "--for".into(), "change,idle".into()]).unwrap_err();
+        assert!(e.contains("bad state"));
+    }
+
+    #[test]
+    fn missing_app_or_for_is_usage_error() {
+        assert!(parse_wait_args(&["--for".into(), "idle".into()]).is_err());
+        assert!(parse_wait_args(&["1".into()]).is_err());
+        assert!(parse_wait_args(&[]).is_err());
+        assert!(parse_wait_args(&["1".into(), "--for".into(), "".into()]).is_err());
+    }
+
+    #[test]
+    fn numeric_app_is_taken_as_is() {
+        let s = parse_wait_args(&["99999".into(), "--for".into(), "exited".into()]).unwrap();
+        assert_eq!(s.app, "99999");
+        assert_eq!(s.states, vec![State::Exited]);
     }
 }
