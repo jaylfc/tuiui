@@ -240,3 +240,27 @@ fn wait_bad_state_exits_2() {
     let out = env.run(&["wait", "1", "--for", "bogus"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+#[test]
+fn wait_for_change_reports_the_next_state() {
+    let env = Env::new("chg");
+    env.start();
+    let (app, pid) = env.launched("seat-chg", "sleep 30");
+    fake_session(&env, pid, "idle", None, 1000);
+
+    // Flip the session to busy while `wait --for change` is polling.
+    let root = env.root.clone();
+    let flip = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let d = root.join("home").join(".claude/sessions");
+        let s = format!("{{\"pid\":{pid},\"sessionId\":\"s-{pid}\",\"status\":\"busy\",\"statusUpdatedAt\":2000}}");
+        std::fs::write(d.join(format!("{pid}.json")), s).unwrap();
+    });
+    let out = env
+        .cmd(&["wait", &app.to_string(), "--for", "change", "--timeout", "15"])
+        .output()
+        .expect("run wait");
+    flip.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out), "working");
+}

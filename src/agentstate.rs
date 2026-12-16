@@ -60,9 +60,83 @@ pub fn state_since(session: Option<&SessionRef>, alive: bool) -> u64 {
     session.map(|s| s.status_at).unwrap_or(0)
 }
 
+/// One `tuiui wait` poll's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStep {
+    /// A wanted state (or, for `change`, a transition) was reached: print it, exit 0.
+    Reached(State, u64),
+    /// The app exited and `exited` was not asked for: exit 4.
+    Exited4,
+    /// Keep polling.
+    Pending,
+}
+
+/// Decide one `tuiui wait` poll. `seen` is `None` when the app has left the
+/// roster, else `(alive, state, state_since)`. A listed app with
+/// `alive == false` counts as exited too: the apphost keeps a dead entry until
+/// a `Kill` reaps it, and its `state_since` is 0, so it must not go through
+/// the `--after` freshness check (it would never pass). Pure, for tests.
+pub fn wait_step(
+    want: &[State],
+    change: bool,
+    after: Option<u64>,
+    previous: &mut Option<State>,
+    seen: Option<(bool, State, u64)>,
+) -> WaitStep {
+    let Some((_, state, since)) = seen.filter(|&(alive, _, _)| alive) else {
+        return if change || want.contains(&State::Exited) {
+            WaitStep::Reached(State::Exited, 0)
+        } else {
+            WaitStep::Exited4
+        };
+    };
+    let fresh = after.is_none_or(|a| since > a);
+    if want.contains(&state) && fresh {
+        return WaitStep::Reached(state, since);
+    }
+    if change {
+        let transition = previous.is_some_and(|p| p != state) && fresh;
+        *previous = Some(state);
+        if transition {
+            return WaitStep::Reached(state, since);
+        }
+    }
+    WaitStep::Pending
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_step_listed_dead_app_is_exited() {
+        let mut prev = None;
+        // Still listed, alive=false: exit 4 unless exited/change was asked for.
+        let dead = Some((false, State::Exited, 0));
+        assert_eq!(wait_step(&[State::Idle], false, None, &mut prev, dead), WaitStep::Exited4);
+        assert_eq!(
+            wait_step(&[State::Exited], false, Some(5000), &mut prev, dead),
+            WaitStep::Reached(State::Exited, 0),
+            "--after must not block reporting an exit"
+        );
+        assert_eq!(wait_step(&[], true, None, &mut prev, dead), WaitStep::Reached(State::Exited, 0));
+        // Gone from the roster behaves the same.
+        assert_eq!(wait_step(&[State::Idle], false, None, &mut prev, None), WaitStep::Exited4);
+    }
+
+    #[test]
+    fn wait_step_reached_after_and_change() {
+        let mut prev = None;
+        let idle = Some((true, State::Idle, 100));
+        assert_eq!(wait_step(&[State::Idle], false, None, &mut prev, idle), WaitStep::Reached(State::Idle, 100));
+        assert_eq!(wait_step(&[State::Idle], false, Some(100), &mut prev, idle), WaitStep::Pending, "stale");
+        // change: the first poll only records, a later different state reports.
+        let mut prev = None;
+        assert_eq!(wait_step(&[], true, None, &mut prev, idle), WaitStep::Pending);
+        assert_eq!(wait_step(&[], true, None, &mut prev, idle), WaitStep::Pending);
+        let busy = Some((true, State::Working, 200));
+        assert_eq!(wait_step(&[], true, None, &mut prev, busy), WaitStep::Reached(State::Working, 200));
+    }
 
     fn sess(status: &str, waiting_for: Option<&str>, status_at: u64) -> SessionRef {
         SessionRef {

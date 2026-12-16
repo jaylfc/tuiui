@@ -120,7 +120,11 @@ pub fn find_session_in(cfg: &Path, pids: &[u32]) -> Option<SessionRef> {
         let name = v.get("name").and_then(|n| n.as_str()).map(str::to_string);
         let status = v.get("status").and_then(|n| n.as_str()).map(str::to_string);
         let waiting_for = v.get("waitingFor").and_then(|n| n.as_str()).map(str::to_string);
-        let status_at = v.get("statusUpdatedAt").and_then(|n| n.as_u64()).unwrap_or(0);
+        // Integer ms normally; tolerate a float so it never silently reads as "unknown".
+        let status_at = v
+            .get("statusUpdatedAt")
+            .and_then(|n| n.as_u64().or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)))
+            .unwrap_or(0);
         return Some(SessionRef { pid, session_id: sid.to_string(), name, status, waiting_for, status_at });
     }
     None

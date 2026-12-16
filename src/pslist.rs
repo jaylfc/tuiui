@@ -110,7 +110,8 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
             let session = claude(a);
             let state = crate::agentstate::state_of(session.as_ref(), a.alive);
             let state_since = crate::agentstate::state_since(session.as_ref(), a.alive);
-            let waiting_for = session.as_ref().and_then(|s| s.waiting_for.clone());
+            // A dead app waits for nothing, whatever its last session record says.
+            let waiting_for = session.as_ref().filter(|_| a.alive).and_then(|s| s.waiting_for.clone());
             PsRow {
                 id: a.app,
                 pid: a.pid,

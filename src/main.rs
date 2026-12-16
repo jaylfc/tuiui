@@ -32,7 +32,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 use tuiui::protocol::socket_path;
-use tuiui::agentstate::State;
+use tuiui::agentstate::{State, WaitStep};
 
 /// A server that fails to start (e.g. a socket dir we must not use) prints one
 /// clear line instead of the default `Error: Os { .. }` debug dump.
@@ -1490,27 +1490,19 @@ fn wait_cmd(args: &[String]) -> std::io::Result<()> {
     loop {
         // Fresh connection every round: never hold one open past the I/O bound.
         let (_, apps) = fetch_app_list()?;
-        let Some(entry) = apps.iter().find(|a| a.app == app) else {
-            // The app has left the roster: it exited.
-            if change || states.contains(&State::Exited) {
-                return print_wait_result(app, State::Exited, 0, spec.json);
-            } else {
-                std::process::exit(4);
-            }
-        };
-        let session = tuiui::pslist::claude_lookup()(entry);
-        let state = tuiui::agentstate::state_of(session.as_ref(), entry.alive);
-        let state_since = tuiui::agentstate::state_since(session.as_ref(), entry.alive);
-        let fresh = after.is_none() || state_since > after.unwrap();
-        if states.contains(&state) && fresh {
-            return print_wait_result(app, state, state_since, spec.json);
-        }
-        if change {
-            let transition = previous.is_some() && previous != Some(state) && fresh;
-            previous = Some(state);
-            if transition {
-                return print_wait_result(app, state, state_since, spec.json);
-            }
+        // None: the app left the roster. A listed dead app is handled by wait_step.
+        let seen = apps.iter().find(|a| a.app == app).map(|entry| {
+            let session = tuiui::pslist::claude_lookup()(entry);
+            (
+                entry.alive,
+                tuiui::agentstate::state_of(session.as_ref(), entry.alive),
+                tuiui::agentstate::state_since(session.as_ref(), entry.alive),
+            )
+        });
+        match tuiui::agentstate::wait_step(&states, change, after, &mut previous, seen) {
+            WaitStep::Reached(state, since) => return print_wait_result(app, state, since, spec.json),
+            WaitStep::Exited4 => std::process::exit(4),
+            WaitStep::Pending => {}
         }
         if Instant::now() >= deadline {
             std::process::exit(3);
