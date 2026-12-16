@@ -427,6 +427,28 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   running), an apphost older than protocol v7 (`tuiui: the running app server
   is too old for restart (proto N, needs 7). ...`), a bad or missing roster,
   or the 5 second deadline; 2 for bad arguments. See "Respawn" below.
+- `tuiui send <id> [--enter] [--keys] [--json] [--] <text...>`: write input
+  to an app's PTY. The text words are joined with single spaces. `--enter`,
+  `--keys` and `--json` are recognised only BEFORE `--`, so `tuiui send 5 --
+  --json` sends the literal text `--json`. `--enter` appends `\r` after the
+  text. `--keys` reads the text as space-separated, tmux-style key names, each
+  encoded to its bytes: `Enter`, `Tab`, `Esc`/`Escape`, `Space`, `BSpace`,
+  `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `C-<letter>`
+  (control byte, `C-c` is 0x03) and `M-<char>` (ESC then the char); an unknown
+  name exits 2 and sends nothing. Prints nothing on success; with `--json`,
+  `{"app":ID,"bytes":N}` where N is the number of bytes written. Exit 1 for no
+  apphost, an unknown or exited app (`no app <id>`), or a timeout; 2 for bad
+  arguments, an unknown key name or text over 192 KiB.
+
+  Wire path: one `HostReq::Input { app, bytes }` on the apphost socket, with
+  no protocol change (any apphost version accepts it). Bracketed paste rule:
+  text that contains a newline or is longer than 256 bytes (the payload only,
+  not the paste markers) is wrapped in `ESC[200~` ... `ESC[201~` ONLY if the
+  app's latest `Frame` has `bracketed_paste` true (protocol v6+). The CLI
+  subscribes to that app's frames and waits up to 300 ms for the first one;
+  if none arrives, or the app has not enabled DECSET 2004, the text is sent
+  raw. `--keys` text is never wrapped. The `\r` from `--enter` goes after the
+  closing marker.
 - `tuiui kill-app <id>`: close one hosted app.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.

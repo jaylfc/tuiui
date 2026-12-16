@@ -10,6 +10,8 @@
 //! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
 //! - `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]` replace an
 //!   app's program in place, keeping its window (apphost proto 7+).
+//! - `tuiui send <id> [--enter] [--keys] [--json] [--] <text...>` type into an
+//!   app's PTY (see `tuiui::sendargs`, `tuiui::sendkeys`).
 //! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
 //! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
@@ -111,6 +113,7 @@ fn run() -> std::io::Result<()> {
         Some("text") => text(&rest),
         Some("capture") => capture(&rest),
         Some("restart") => restart(&rest),
+        Some("send") => send_input(&rest),
         Some("view") => match tuiui::viewer::parse_args(&rest) {
             Ok(opts) => {
                 need_terminal();
@@ -176,7 +179,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, tile, theme, msg, service, --daemon)"
             );
             std::process::exit(2);
         }
@@ -944,6 +947,38 @@ impl HostConn {
             _ => None,
         })
     }
+
+    /// Restrict this connection's frames to `app` (the open default is none).
+    fn watch(&mut self, app: u64) -> std::io::Result<()> {
+        use tuiui::apphost::proto::{send, HostReq};
+        send(&mut self.r.get_mut(), &HostReq::Watch { apps: vec![app] })
+    }
+
+    /// Whether `app` has bracketed paste (DECSET 2004) on, from its first
+    /// frame after `watch`. Waits up to `wait`; no frame in time means false
+    /// (send raw). Any read error also means false: the caller only writes.
+    fn bracketed_paste(&mut self, app: u64, wait: Duration) -> bool {
+        use tuiui::apphost::proto::{recv, HostEvt};
+        let until = std::time::Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || self.r.get_ref().set_read_timeout(Some(left)).is_err() {
+                return false;
+            }
+            match recv::<HostEvt, _>(&mut self.r) {
+                Ok(Some(HostEvt::Frame { app: a, bracketed_paste, .. })) if a == app => return bracketed_paste,
+                Ok(Some(_)) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    /// Write `bytes` to `app`'s PTY via `HostReq::Input`.
+    fn input(&mut self, app: u64, bytes: Vec<u8>) -> std::io::Result<()> {
+        use tuiui::apphost::proto::{send, HostReq};
+        // Writes use the 3 s write timeout set at connect.
+        send(&mut self.r.get_mut(), &HostReq::Input { app, bytes })
+    }
 }
 
 /// Protocol that introduced `ReadText` (`text`, `capture`).
@@ -1068,6 +1103,61 @@ fn restart(args: &[String]) -> std::io::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// How long `send` waits for an app's first frame to learn whether it enabled
+/// bracketed paste.
+const PASTE_PROBE: Duration = Duration::from_millis(300);
+
+/// `tuiui send <id> [--enter] [--keys] [--json] [--] <text...>`: write input to
+/// an app's PTY with the apphost's existing `HostReq::Input` (no protocol
+/// change). Multi-line or long text is wrapped in bracketed-paste markers only
+/// if the app's latest frame says it enabled DECSET 2004; otherwise it is sent
+/// raw. Prints nothing on success (`--json`: `{"app":ID,"bytes":N}`).
+fn send_input(args: &[String]) -> std::io::Result<()> {
+    use tuiui::{sendargs, sendkeys};
+    let parsed = sendargs::parse(args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let usage_err = |e: String| -> ! {
+        eprintln!("tuiui send: {e}");
+        std::process::exit(2);
+    };
+    let mut c = HostConn::open("send", 0)?;
+    let app = parsed.app;
+    match c.list_apps()?.into_iter().find(|a| a.app == app) {
+        None => {
+            eprintln!("tuiui: no app {app} (see `tuiui ps`)");
+            std::process::exit(1);
+        }
+        Some(a) if !a.alive => {
+            eprintln!("tuiui: app {app} has exited");
+            std::process::exit(1);
+        }
+        Some(_) => {}
+    }
+    let mut bytes = if parsed.keys {
+        sendkeys::encode_keys(&parsed.text).unwrap_or_else(|e| usage_err(e))
+    } else {
+        let bracketed = if sendkeys::wants_paste(&parsed.text) {
+            c.watch(app)?;
+            c.bracketed_paste(app, PASTE_PROBE)
+        } else {
+            false
+        };
+        sendkeys::encode_text(&parsed.text, bracketed).unwrap_or_else(|e| usage_err(e))
+    };
+    if parsed.enter {
+        bytes.push(b'\r');
+    }
+    let n = bytes.len();
+    c.input(app, bytes)?;
+    tuiui::dbg_log(&format!("send: app {app}, {n} bytes"));
+    if parsed.json {
+        print_lines(&[sendargs::json_line(app, n)])?;
+    }
+    Ok(())
 }
 
 /// `tuiui kill-app <id|all>`: send `HostReq::Kill` for one (or all dead)
