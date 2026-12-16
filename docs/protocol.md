@@ -334,11 +334,18 @@ from the key branch (`src/client.rs:run`, the non-ctrl-alt branch) and from the
 ctrl-alt fallback (`src/client.rs:run`, the `ctrl_alt` branch). Shift is already
 reflected in the character crossterm reports.
 
-Paste: bracketed paste is not enabled (`EnableBracketedPaste` appears nowhere
-in `src`) and `Event::Paste` is not handled in the client event loop:
-`src/client.rs:run` matches only `Event::Key`, `Event::Mouse`, and
-`Event::Resize`, so `Event::Paste` falls through the `_ => {}` arm. Paste is
-not forwarded; only raw bytes via `Key` cross the socket.
+Paste: the client enables bracketed paste on the real terminal in
+`Terminal::enter` (`EnableBracketedPaste`) and disables it in `Terminal`'s
+`Drop` (the single restore path for detach, takeover, reload, system switch
+and panic unwinding). `Event::Paste(text)` is sent as one
+`ClientMsg::Key(ESC[200~ text ESC[201~)` (`paste::paste_bytes`; no new
+variant). It is dropped while a tuiui widget or text field has the keyboard
+(`paste::paste_reaches_app` over the `Flags`). In the daemon's `Key` branch,
+`paste::prepare_paste` forwards a single frame unchanged only if the focused
+app enabled DECSET 2004, otherwise it strips the markers so the app gets
+plain text. The mode rides apphost proto v6 as `HostEvt::Frame.bracketed_paste`
+(`#[serde(default)]`; an old apphost reads as false, so markers are stripped,
+the previous behaviour).
 
 Mouse: `src/client.rs:route_mouse` sends `ClientMsg::MouseInput(ev)` (raw
 passthrough to the focused app's PTY) when the pointer is in `f.app_area`;

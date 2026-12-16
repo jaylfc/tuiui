@@ -1633,6 +1633,16 @@ or a remote-side error — its authorized_keys was left untouched)",
             .unwrap_or_default()
     }
 
+    /// Test hook: has the focused app enabled bracketed paste (DECSET 2004)?
+    #[doc(hidden)]
+    pub fn focused_app_bracketed_paste_for_test(&self) -> bool {
+        let Some(id) = self.wm.focused() else { return false };
+        match self.contents.get(&id) {
+            Some(WinContent::App(aid)) => self.apphost.bracketed_paste(*aid),
+            _ => false,
+        }
+    }
+
     /// Test helper: the focused window's actual spawned command + args, as
     /// recorded by the (in-process) apphost — lets launch tests assert on the
     /// real `sh -lc …` wrapper rewrite for CLI-flagged apps.
@@ -1754,6 +1764,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     if let Some(WinContent::App(aid)) = self.contents.get(&id) {
                         let aid = *aid;
                         self.last_app_input.insert(aid, std::time::Instant::now());
+                        let bytes = crate::paste::prepare_paste(&bytes, self.apphost.bracketed_paste(aid));
                         self.apphost.input(aid, &bytes);
                     }
                 }

@@ -405,6 +405,13 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                         route_mouse(&mut out_stream, &f, ev, &mut last_click)?;
                     }
                 }
+                Event::Paste(text) => {
+                    // Widgets (rename, settings, launcher, ...) ignore pastes; only
+                    // an app with the keyboard gets one, as a single framed write.
+                    if crate::paste::paste_reaches_app(&f) {
+                        send(&mut out_stream, &ClientMsg::Key(crate::paste::paste_bytes(&text)))?;
+                    }
+                }
                 Event::Resize(nc, nr) => send(&mut out_stream, &ClientMsg::Resize { w: nc as i32, h: nr as i32 })?,
                 _ => {}
             }

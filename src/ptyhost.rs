@@ -396,6 +396,12 @@ impl AppInstance {
         }
     }
 
+    /// The app enabled bracketed paste (DECSET 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        use alacritty_terminal::term::TermMode;
+        self.term.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     /// The app's current terminal mouse mode (what it asked the terminal for).
     pub fn mouse_mode(&self) -> crate::mouse::AppMouse {
         use alacritty_terminal::term::TermMode;

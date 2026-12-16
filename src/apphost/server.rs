@@ -102,6 +102,7 @@ struct ConnState {
     last_grid: HashMap<AppId, crate::buffer::CellBuffer>,
     last_placements: HashMap<AppId, Vec<crate::kittygfx::Placement>>,
     last_mouse: HashMap<AppId, crate::mouse::AppMouse>,
+    last_paste: HashMap<AppId, bool>,
     last_title: HashMap<AppId, Option<String>>,
     last_cursor: HashMap<AppId, Option<(u16, u16)>>,
     sent_images: HashMap<AppId, HashSet<u32>>,
@@ -121,6 +122,7 @@ impl ConnState {
         self.last_grid.remove(&id);
         self.last_placements.remove(&id);
         self.last_mouse.remove(&id);
+        self.last_paste.remove(&id);
         self.last_title.remove(&id);
         self.last_cursor.remove(&id);
         self.sent_images.remove(&id);
@@ -319,6 +321,7 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
         let Some(grid) = host.snapshot(id) else { continue };
         let placements = host.placements(id);
         let mouse = host.mouse_mode(id);
+        let bracketed_paste = host.bracketed_paste(id);
         let title = AppHost::title(host, id);
         let cursor = host.cursor(id);
 
@@ -349,6 +352,7 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
         let changed = st.last_grid.get(&id) != Some(&grid)
             || st.last_placements.get(&id) != Some(&placements)
             || st.last_mouse.get(&id) != Some(&mouse)
+            || st.last_paste.get(&id) != Some(&bracketed_paste)
             || st.last_title.get(&id) != Some(&title)
             || st.last_cursor.get(&id) != Some(&cursor);
         if changed || !images.is_empty() || bells > 0 || clip.is_some() {
@@ -363,10 +367,12 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
                 clip,
                 title: title.clone(),
                 cursor,
+                bracketed_paste,
             });
             st.last_grid.insert(id, grid);
             st.last_placements.insert(id, placements);
             st.last_mouse.insert(id, mouse);
+            st.last_paste.insert(id, bracketed_paste);
             st.last_title.insert(id, title);
             st.last_cursor.insert(id, cursor);
         }

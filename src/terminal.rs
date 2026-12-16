@@ -191,12 +191,12 @@ impl Terminal {
         use crossterm::{
             terminal,
             execute,
-            event::EnableMouseCapture,
+            event::{EnableBracketedPaste, EnableMouseCapture},
             cursor,
         };
         terminal::enable_raw_mode()?;
         let mut out = std::io::stdout();
-        execute!(out, terminal::EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+        execute!(out, terminal::EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, cursor::Hide)?;
         use std::io::Write;
         write!(out, "\x1b[?1003h")?; // all-motion mouse tracking (for launcher hover)
         write!(out, "\x1b_Ga=d,d=A\x1b\\")?; // clear any orphaned graphics from a prior session
@@ -241,13 +241,14 @@ impl Drop for Terminal {
         use crossterm::{
             terminal,
             execute,
-            event::DisableMouseCapture,
+            event::{DisableBracketedPaste, DisableMouseCapture},
             cursor,
         };
         use std::io::Write;
         let _ = write!(self.out, "\x1b[?1003l"); // disable all-motion mouse tracking
         let _ = execute!(
             self.out,
+            DisableBracketedPaste,
             DisableMouseCapture,
             terminal::LeaveAlternateScreen,
             cursor::Show
