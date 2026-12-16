@@ -171,7 +171,10 @@ impl ConfirmClose {
         };
         let msg = format!("{head}{shown}\"{suffix}");
         buf.write_str(2, 2, &msg, t.text, t.window_bg);
-        buf.write_str(2, 3, "Detach keeps it running.", t.text, t.window_bg);
+        // Only when a free row sits above the buttons (tiny screens drop it).
+        if d.h - 2 > 3 {
+            buf.write_str(2, 3, "Detach keeps it running.", t.text, t.window_bg);
+        }
         // Buttons (local coords; pad labels to fill their hit rects). Detach is
         // the default, drawn selected.
         let (detach, kill, cancel) = dialog_buttons(w, h);

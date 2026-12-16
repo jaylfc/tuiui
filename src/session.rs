@@ -151,8 +151,6 @@ impl WinContent {
 pub enum CloseCause {
     /// Kill clicked in the confirm-close dialog.
     ConfirmClick,
-    /// Kill confirmed from the keyboard (no key does this today; Enter detaches).
-    ConfirmKey,
     /// The app's process exited on its own.
     AppExited,
     /// A built-in panel (Store, Settings, File Manager, Logs, Activity) closed.
@@ -164,7 +162,6 @@ impl CloseCause {
     pub fn token(self) -> &'static str {
         match self {
             CloseCause::ConfirmClick => "confirm-click",
-            CloseCause::ConfirmKey => "confirm-key",
             CloseCause::AppExited => "app-exited",
             CloseCause::Panel => "panel",
         }
