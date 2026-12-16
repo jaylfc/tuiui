@@ -73,7 +73,9 @@ pub struct ImgBlob {
 ///
 /// v5: list entries carry the app's spawn cwd (`AppListEntry.cwd`); additive,
 /// MIN_COMPAT unchanged.
-pub const PROTO_VERSION: u32 = 5;
+/// v5: list entries carry the app's spawn cwd (`AppListEntry.cwd`); additive,
+/// MIN_COMPAT unchanged.
+pub const PROTO_VERSION: u32 = 6;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -143,6 +145,9 @@ pub enum HostEvt {
         /// The emulator cursor `(col, row)` when visible (v3+).
         #[serde(default)]
         cursor: Option<(u16, u16)>,
+        /// Whether bracketed paste mode is enabled (DECSET 2004; v6+).
+        #[serde(default)]
+        bracketed_paste: bool,
     },
     /// The app's child exited.
     Gone { app: u64 },

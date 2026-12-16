@@ -96,6 +96,13 @@ pub trait AppHost: Send {
     /// The app's visible text cursor `(col, row)`, if any (default none).
     fn cursor(&self, id: AppId) -> Option<(u16, u16)> { let _ = id; None }
 
+    /// Whether bracketed paste mode (DECSET 2004) is enabled for the given app.
+    /// Default returns `false`; `LocalAppHost` checks the emulator state,
+    /// and `RemoteAppHost` defaults to `false` (the protocol field
+    /// `bracketed_paste` on `HostEvt::Frame` provides the definitive answer
+    /// when `proto_version() >= 6`).
+    fn bracketed_paste_enabled(&self, id: AppId) -> bool { let _ = (id); false }
+
     /// The app's current terminal mouse mode (default = no mouse).
     fn mouse_mode(&self, id: AppId) -> crate::mouse::AppMouse { let _ = id; crate::mouse::AppMouse::default() }
 

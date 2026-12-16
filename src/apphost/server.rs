@@ -351,7 +351,8 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
             || st.last_mouse.get(&id) != Some(&mouse)
             || st.last_title.get(&id) != Some(&title)
             || st.last_cursor.get(&id) != Some(&cursor);
-        if changed || !images.is_empty() || bells > 0 || clip.is_some() {
+        let bracketed_paste = host.bracketed_paste_enabled(id);
+        if changed || !images.is_empty() || bells > 0 || clip.is_some() || bracketed_paste {
             out.push(HostEvt::Frame {
                 app: id.0,
                 grid: grid.clone(),
@@ -363,6 +364,7 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
                 clip,
                 title: title.clone(),
                 cursor,
+                bracketed_paste,
             });
             st.last_grid.insert(id, grid);
             st.last_placements.insert(id, placements);

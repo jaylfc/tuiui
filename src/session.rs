@@ -1746,11 +1746,54 @@ or a remote-side error — its authorized_keys was left untouched)",
                 self.handle_mouse(MouseKind::Up, p);
             }
             ClientMsg::Key(bytes) => {
-                if let Some(id) = self.wm.focused() {
-                    if let Some(WinContent::App(aid)) = self.contents.get(&id) {
-                        let aid = *aid;
-                        self.last_app_input.insert(aid, std::time::Instant::now());
-                        self.apphost.input(aid, &bytes);
+                // Handle bracketed paste: if the bytes form a complete
+                // bracketed-paste frame (\x1b[200~...\\x1b[201~), strip the
+                // markers unless the focused app has explicitly enabled
+                // bracketed paste mode (DECSET 2004). Apps that never asked
+                // for bracketed paste receive plain text as before.
+                let is_bracketed_paste = bytes.len() >= 7
+                    && &bytes[0..5] == &[0x1b, b'[', 0x32, 0x30, 0x30] // \x1b[200~
+                    && &bytes[bytes.len()-5..] == &[0x1b, b'[', 0x32, 0x30, 0x31, 0x7e]; // \x1b[201~
+
+                if is_bracketed_paste {
+                    // Get the focused app's id if available, otherwise default to
+                    // disabling bracketed paste (strip markers).
+                    let has_bracketed_paste = if let Some(id) = self.wm.focused() {
+                        if let Some(WinContent::App(aid)) = self.contents.get(&id) {
+                            self.apphost.bracketed_paste_enabled(*aid)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if has_bracketed_paste {
+                        // App has enabled bracketed paste — forward the frame unchanged.
+                        if let Some(id) = self.wm.focused() {
+                            if let Some(WinContent::App(aid)) = self.contents.get(&id) {
+                                self.last_app_input.insert(aid, std::time::Instant::now());
+                                self.apphost.input(aid, &bytes);
+                            }
+                        }
+                    } else {
+                        // Strip the bracketed-paste markers (\x1b[200~ and \x1b[201~)
+                        // and forward the plain text bytes.
+                        let plain = bytes[5..bytes.len()-5].to_vec();
+                        if let Some(id) = self.wm.focused() {
+                            if let Some(WinContent::App(aid)) = self.contents.get(&id) {
+                                self.last_app_input.insert(aid, std::time::Instant::now());
+                                self.apphost.input(aid, &plain);
+                            }
+                        }
+                    }
+                } else {
+                    // Normal key handling: forward raw bytes to the focused app.
+                    if let Some(id) = self.wm.focused() {
+                        if let Some(WinContent::App(aid)) = self.contents.get(&id) {
+                            self.last_app_input.insert(aid, std::time::Instant::now());
+                            self.apphost.input(aid, &bytes);
+                        }
                     }
                 }
             }

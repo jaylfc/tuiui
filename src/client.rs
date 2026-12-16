@@ -46,7 +46,8 @@ pub fn takeover_message(reason: Option<&str>) -> Option<&'static str> {
 
 /// Attach to the daemon over `stream` and run until the user detaches.
 pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
-    let term = Terminal::enter()?;
+    let mut term = Terminal::enter()?;
+    let _ = term.enable_bracketed_paste();
     let caps = term.caps;
     let (w, h) = Terminal::size()?;
 
@@ -406,13 +407,34 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                     }
                 }
                 Event::Resize(nc, nr) => send(&mut out_stream, &ClientMsg::Resize { w: nc as i32, h: nr as i32 })?,
+                Event::Paste(text) => {
+                    // If focus is on tuiui's own widgets (rename, settings fields,
+                    // file manager), handle the paste there without markers,
+                    // never send to an app.
+                    if f.renaming
+                        || f.settings_focused && f.settings_editing
+                        || f.filemanager_focused
+                    {
+                        // Paste into widget — no framed key sent to app.
+                    } else {
+                        // Send bracketed paste frame: ESC [ 2 0 0 ~ text ESC [ 2 0 1 ~
+                        send(&mut out_stream, &ClientMsg::Key(
+                            vec![0x1b, b'[', 0x32, 0x30, 0x30, 0x7e] // \x1b[200~
+                                .into_iter()
+                                .chain(text.as_bytes().iter().cloned())
+                                .chain(vec![0x1b, b'[', 0x32, 0x30, 0x31, 0x7e].into_iter()) // \x1b[201~
+                                .collect(),
+                        ))?;
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    // Detach: dropping `term` restores the screen; dropping the socket signals
+// Detach: dropping `term` restores the screen; dropping the socket signals
     // the daemon, which keeps the session alive.
+    let _ = term.disable_bracketed_paste();
     drop(term);
     // A taken-over client says where tuiui went after leaving raw mode and the
     // alternate screen (printing earlier would swallow the line). A normal user

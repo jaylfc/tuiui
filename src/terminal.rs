@@ -224,6 +224,18 @@ impl Terminal {
         self.out.write_all(s.as_bytes())?;
         self.out.flush()
     }
+/// Write the ANSI escape sequence to enable bracketed paste mode (DECSET 2004).
+    /// When enabled, the terminal sends `Event::Paste` with the full pasted text
+    /// as one event instead of separate keystrokes.
+    pub fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+        self.out.write_all(b"\x1b[?2004h")
+    }
+
+    /// Write the ANSI escape sequence to disable bracketed paste mode (DECSET 2004l).
+    /// Restores normal paste behavior where newlines arrive as separate keystrokes.
+    pub fn disable_bracketed_paste(&mut self) -> std::io::Result<()> {
+        self.out.write_all(b"\x1b[?2004l")
+    }
 }
 
 impl Drop for Terminal {
