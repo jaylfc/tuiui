@@ -43,6 +43,7 @@ pub mod open_mode;
 pub mod service;
 pub mod toolchain;
 pub mod systems;
+pub mod terminfo;
 pub mod calendar;
 pub mod logsview;
 pub mod assistant;

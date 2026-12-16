@@ -151,6 +151,9 @@ impl AppInstance {
         // answers the graphics query (`a=q`) with OK, which graphics-capable apps
         // (yazi, timg) probe for and treat as the authoritative capability signal.
         builder.env("TERM", "xterm-256color");
+        // The client's missing-terminfo fallback marker must not leak into
+        // apps: a nested `tuiui` would otherwise detect the outer terminal.
+        builder.env_remove("TUIUI_ORIG_TERM");
         builder.env("COLORTERM", "truecolor");
         // Start in the requested working directory, else the user's home.
         match cwd {

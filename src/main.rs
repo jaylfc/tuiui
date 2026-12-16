@@ -268,10 +268,31 @@ fn ctl(msg: &tuiui::session::ClientMsg) -> std::io::Result<()> {
     Ok(())
 }
 
+/// If `TERM` names a terminal with no terminfo entry (e.g. `xterm-kitty` or
+/// `foot` inside a container), fall back to `xterm-256color` for this process
+/// before spawning anything, so crossterm/raw mode never errors out with an
+/// "unsuitable terminal" style failure. The original TERM is preserved in
+/// `TUIUI_ORIG_TERM` so capability detection (kitty graphics) still sees the
+/// real terminal. The spawned daemon inherits the adjusted environment.
+fn apply_term_fallback() {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let term = std::env::var("TERM").ok();
+    let has = term
+        .as_deref()
+        .map(|t| tuiui::terminfo::terminfo_exists(t, &env))
+        .unwrap_or(false);
+    if let Some(orig) = tuiui::terminfo::term_fallback(term.as_deref(), has) {
+        std::env::set_var("TUIUI_ORIG_TERM", &orig);
+        std::env::set_var("TERM", "xterm-256color");
+        tuiui::dbg_log(&format!("term: no terminfo for {orig}, using xterm-256color"));
+    }
+}
+
 /// Connect to the daemon and run a client. If `spawn_if_missing`, start a daemon
 /// first when none is running. On a `ClientExit::Reload`, waits for the old
 /// daemon socket to drop, then loops to spawn/connect a fresh daemon.
 fn attach(spawn_if_missing: bool, takeover: bool) -> std::io::Result<()> {
+    apply_term_fallback();
     loop {
         let path = socket_path();
         // The daemon serves one client at a time; a second connection would

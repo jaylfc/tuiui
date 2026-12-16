@@ -25,7 +25,14 @@ impl Caps {
     pub fn detect() -> Caps {
         let ct = std::env::var("COLORTERM").unwrap_or_default();
         let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-        let term = std::env::var("TERM").unwrap_or_default();
+        // Prefer the original TERM preserved by the missing-terminfo fallback
+        // (TUIUI_ORIG_TERM) so kitty graphics keep working after TERM is
+        // rewritten to xterm-256color.
+        let term = std::env::var("TUIUI_ORIG_TERM")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .or_else(|| std::env::var("TERM").ok())
+            .unwrap_or_default();
         let known = matches!(term_program.as_str(), "kitty" | "WezTerm" | "ghostty")
             || term.contains("ghostty")
             || term.contains("kitty")

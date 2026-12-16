@@ -8,6 +8,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Fixed
 - **Scripted CLI never hangs or dumps**: every `tuiui` subcommand now bounds its socket reads and writes (3s), fails with one clear stderr line and a non-zero exit when no daemon or apphost answers (`launch`, `tile`, `theme`, `msg`, `reload` used to exit 0), and never prints a raw `Error: Os {..}` dump. Bare `tuiui`, `open`, `attach` and `view` with stdin not a TTY exit 2 up front with `needs a terminal`, before spawning or connecting. `tuiui ps --json` rows gain `name` (the label scripts should target) and `cwd` (the app's spawn directory; apphost protocol v5, additive).
+- **`tuiui attach` never fails on a missing terminfo:** when `TERM` (e.g. `xterm-kitty` from Kitty or `foot` from Foot inside a container) has no terminfo entry, tuiui falls back to `xterm-256color` for the client and any daemon it spawns (logged as `term: no terminfo for <term>, using xterm-256color`) and preserves the original `TERM` in `TUIUI_ORIG_TERM` so Kitty graphics keep working.
 
 ### Added
 - **`tuiui capture <app-id> [--lines N] [--json]`**: print the last N lines of an app's screen text (default: its current rows, trailing blank lines trimmed), like `tmux capture-pane -p`. No protocol change.
