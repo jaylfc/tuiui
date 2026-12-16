@@ -6,6 +6,8 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.2.18] - 2026-12-16
+
 ### Fixed
 - **A headless `tuiui launch` could start its app twice**: the wake poke the CLI sends to an unattached daemon carried the message too, and when one wake had already drained it the poke was served as a client and applied it again (5 launches gave 6 apps). The poke is now empty, and the daemon also applies queued control messages right after a client detaches.
 - **Pasting multi-line text into an app no longer submits every line**: tuiui now enables bracketed paste on the terminal and forwards a paste as one write, wrapped in paste markers only for apps that enabled it (plain text otherwise). Pastes are ignored while a tuiui widget has focus. Apphost protocol v6 (additive).
