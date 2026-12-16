@@ -45,6 +45,10 @@ struct WinMeta {
     /// `Ctrl+Space r`), so its label no longer follows the app's own title.
     #[serde(default)]
     user_renamed: bool,
+    /// The window was maximized (e.g. `tuiui launch --max`), so a restored
+    /// window is maximized again and keeps following the work area.
+    #[serde(default)]
+    maximized: bool,
 }
 
 /// What `tuiui ps --json` (and other out-of-process readers of the apphost)
@@ -1089,7 +1093,8 @@ impl SessionCore {
                     .unwrap_or_default();
                 let app_key = self.app_keys.get(&w.id).cloned().unwrap_or_default();
                 let user_renamed = self.user_renamed.contains(&w.id);
-                let meta = WinMeta { rect: w.rect, title, z: w.z, minimized: w.minimized, app_key, user_renamed };
+                let maximized = w.state == crate::window::WindowState::Maximized;
+                let meta = WinMeta { rect: w.rect, title, z: w.z, minimized: w.minimized, app_key, user_renamed, maximized };
                 let bytes = serde_json::to_vec(&meta).unwrap_or_default();
                 if self.last_meta.get(&w.id) != Some(&bytes) {
                     updates.push((*aid, w.id, bytes));
@@ -1219,6 +1224,9 @@ impl SessionCore {
             let Some(bytes) = self.apphost.meta(aid) else { continue };
             let Ok(meta) = serde_json::from_slice::<WinMeta>(&bytes) else { continue };
             let id = self.wm.add_window(meta.title.clone(), meta.rect);
+            if meta.maximized {
+                self.wm.maximize_toggle(id);
+            }
             if meta.minimized {
                 self.wm.minimize(id);
             }
