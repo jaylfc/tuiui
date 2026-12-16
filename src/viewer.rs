@@ -368,7 +368,8 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                 resized_to = Some((vw, vh));
             }
         }
-        screen.set_mouse(mouse.captures_pointer());
+        // Read-only drops mouse input anyway; keep the terminal's own drag-select.
+        screen.set_mouse(!opts.read_only && mouse.captures_pointer());
 
         let origin = grid
             .as_ref()
