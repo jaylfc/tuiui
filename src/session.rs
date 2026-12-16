@@ -489,6 +489,9 @@ pub struct SessionCore {
     /// When the user last typed / clicked into each app (the Claude rename
     /// never types over fresh input).
     last_app_input: HashMap<AppId, std::time::Instant>,
+    /// Estimated lines each app's view is scrolled back (0 = live). The
+    /// apphost snaps to live on input, so typing clears the entry.
+    scrolled_back: HashMap<AppId, i64>,
     /// The app_key of the dock group whose chooser popup is open (`None` = closed).
     dock_popup: Option<String>,
     /// Dock right-click context menu: `Some((target window, anchor x of the
@@ -614,6 +617,7 @@ impl SessionCore {
             user_renamed: std::collections::HashSet::new(),
             claude_renames: HashMap::new(),
             last_app_input: HashMap::new(),
+            scrolled_back: HashMap::new(),
             dock_popup: None,
             dock_ctx: None,
             power_label: Self::host_power_label(),
@@ -996,7 +1000,49 @@ impl SessionCore {
     fn scroll_app_at(&mut self, p: Point, lines: i32) {
         if let Some((id, _)) = self.topmost_window_content_at(p) {
             if let Some(WinContent::App(aid)) = self.contents.get(&id) {
-                self.apphost.scroll(*aid, lines);
+                let aid = *aid;
+                self.scroll_app(aid, lines);
+            }
+        }
+    }
+
+    /// Scroll an app's view and keep the scrolled-back estimate in step.
+    fn scroll_app(&mut self, aid: AppId, lines: i32) {
+        self.apphost.scroll(aid, lines);
+        if self.apphost.mouse_mode(aid).alt_screen {
+            return; // no history; the apphost turned the wheel into keys
+        }
+        let e = self.scrolled_back.entry(aid).or_insert(0);
+        *e = (*e + lines as i64).max(0);
+        if *e == 0 {
+            self.scrolled_back.remove(&aid);
+        }
+    }
+
+    /// Keyboard scrollback (see `crate::scrollkeys`): returns true when the key
+    /// scrolled the focused app's history instead of being typed into it.
+    fn page_key_scroll(&mut self, aid: AppId, bytes: &[u8]) -> bool {
+        let Some(key) = crate::scrollkeys::classify(bytes) else { return false };
+        let alt = self.apphost.mouse_mode(aid).alt_screen;
+        let back = self.scrolled_back.contains_key(&aid);
+        let page = self.apphost_dims(aid).1;
+        use crate::scrollkeys::ScrollAction;
+        match crate::scrollkeys::decide(key, alt, back, self.cfg.page_keys_scroll, page) {
+            None => false,
+            Some(ScrollAction::Lines(n)) => {
+                self.scroll_app(aid, n);
+                true
+            }
+            Some(ScrollAction::Top) => {
+                // The apphost clamps to the oldest line.
+                self.apphost.scroll(aid, i32::MAX / 2);
+                self.scrolled_back.insert(aid, (i32::MAX / 2) as i64);
+                true
+            }
+            Some(ScrollAction::Bottom) => {
+                self.apphost.scroll(aid, -(i32::MAX / 2));
+                self.scrolled_back.remove(&aid);
+                true
             }
         }
     }
@@ -1784,6 +1830,10 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(id) = self.wm.focused() {
                     if let Some(WinContent::App(aid)) = self.contents.get(&id) {
                         let aid = *aid;
+                        if self.page_key_scroll(aid, &bytes) {
+                            return;
+                        }
+                        self.scrolled_back.remove(&aid);
                         self.last_app_input.insert(aid, std::time::Instant::now());
                         let bytes = crate::paste::prepare_paste(&bytes, self.apphost.bracketed_paste(aid));
                         self.apphost.input(aid, &bytes);

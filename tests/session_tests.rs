@@ -1008,3 +1008,64 @@ fn wheel_over_app_window_shows_its_scrollback() {
     assert!(frame_has(&core, "OLDLINE"), "wheel-up should show scrollback");
     core.shutdown();
 }
+
+fn launch_script(core: &mut SessionCore, script: &str) {
+    core.apply(ClientMsg::Launch {
+        name: "k".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: None,
+        maximized: true,
+    });
+}
+
+fn wait_frame(core: &SessionCore, needle: &str, want: bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let has = frame_has(core, needle);
+        if has == want || std::time::Instant::now() >= deadline {
+            return has;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+const HISTORY_APP: &str = "seq -f 'OLDLINE %03g' 1 160; seq -f 'newline %03g' 161 200; sleep 5";
+
+// Jay 2026-12-16 (MX Keys Mini Fn+Up/Down): PageUp/PageDown scroll an inline
+// app's history; any other key returns to the live screen.
+#[test]
+fn page_up_scrolls_an_inline_app_and_typing_returns_to_live() {
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], ..Config::default() });
+    launch_script(&mut core, HISTORY_APP);
+    assert!(wait_frame(&core, "newline 200", true));
+    core.apply(ClientMsg::Key(b"\x1b[5~".to_vec())); // PageUp
+    assert!(wait_frame(&core, "OLDLINE", true), "PageUp shows history");
+    core.apply(ClientMsg::Key(b"\x1b[6~".to_vec())); // PageDown
+    core.apply(ClientMsg::Key(b"\x1b[F".to_vec())); // End: back to live
+    assert!(!wait_frame(&core, "OLDLINE", false), "End returns to the live screen");
+    core.apply(ClientMsg::Key(b"\x1b[5;2~".to_vec())); // Shift+PageUp
+    assert!(wait_frame(&core, "OLDLINE", true), "Shift+PageUp shows history");
+    core.apply(ClientMsg::Key(b"x".to_vec()));
+    assert!(!wait_frame(&core, "OLDLINE", false), "a typed key returns to live");
+    core.shutdown();
+}
+
+#[test]
+fn page_keys_reach_an_alt_screen_app_and_obey_the_setting() {
+    // An alt-screen app (vim, less, htop) gets PageUp itself.
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], ..Config::default() });
+    launch_script(&mut core, "printf '\\033[?1049h'; stty raw -echo; dd bs=1 count=4 2>/dev/null | od -An -tx1; sleep 5");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    core.apply(ClientMsg::Key(b"\x1b[5~".to_vec()));
+    assert!(wait_frame(&core, "35 7e", true) || wait_frame(&core, "35  7e", true), "alt-screen app got PageUp");
+    core.shutdown();
+
+    // With the setting off, plain PageUp goes to an inline app too.
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], page_keys_scroll: false, ..Config::default() });
+    launch_script(&mut core, "seq -f 'OLDLINE %03g' 1 160; stty raw -echo; dd bs=1 count=4 2>/dev/null | od -An -tx1; sleep 5");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    core.apply(ClientMsg::Key(b"\x1b[5~".to_vec()));
+    assert!(wait_frame(&core, "35 7e", true) || wait_frame(&core, "35  7e", true), "setting off: app got PageUp");
+    core.shutdown();
+}

@@ -95,6 +95,11 @@ pub struct Config {
     /// Whether desktop icons are shown on the wallpaper.
     #[serde(default = "default_true")]
     pub desktop_enabled: bool,
+    /// PageUp/PageDown (and Home/End while scrolled back) page through an
+    /// inline app's history instead of reaching the app. Alt-screen apps
+    /// (vim, less) always get the keys; Shift+PageUp/PageDown always scroll.
+    #[serde(default = "default_true")]
+    pub page_keys_scroll: bool,
     /// Pinned desktop shortcuts (reuses AppEntry); shown alongside ~/Desktop files.
     /// Seeded with Files + Store for existing configs that predate this field.
     #[serde(default = "default_desktop_pins", skip_serializing_if = "Vec::is_empty")]
@@ -172,6 +177,7 @@ impl Default for Config {
             default_apps: crate::openwith::default_handlers(),
             filemanager_view: None,
             desktop_enabled: true,
+            page_keys_scroll: true,
             desktop_pins: default_desktop_pins(),
             desktop_positions: std::collections::BTreeMap::new(),
             assistant_command: None,
