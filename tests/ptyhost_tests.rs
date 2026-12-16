@@ -33,9 +33,11 @@ fn alt_screen_reader(decckm: bool, n: usize) -> AppInstance {
     app
 }
 
+/// The screen as one line with whitespace collapsed (BSD `od` pads wider
+/// than GNU `od`, so compare byte dumps space-insensitively).
 fn screen_text(app: &AppInstance) -> String {
     let (lines, _) = app.read_text(0, 1000);
-    lines.join("\n")
+    lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn wait_for_text(app: &AppInstance, want: &str) -> String {
