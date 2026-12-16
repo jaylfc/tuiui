@@ -69,23 +69,36 @@ pub fn parse_args(args: &[String]) -> Result<ViewOpts, String> {
     })
 }
 
-/// Routes HostReqs leaving the viewer. In read-only mode only Watch and
-/// ReadText are forwarded; every other request is dropped locally so the
-/// viewer cannot mutate the app or the apphost.
+/// Routes HostReqs leaving the viewer. In read-only mode only a Watch of
+/// exactly the bound app and a ReadText of that app are forwarded; every
+/// other request (including any request before an app is bound) is dropped
+/// locally so the viewer cannot mutate the app or the apphost, nor widen its
+/// view beyond the one app it was asked to show.
 pub(crate) struct ViewSink {
     read_only: bool,
+    app: Option<u64>,
 }
 
 impl ViewSink {
     pub(crate) fn new(read_only: bool) -> Self {
-        Self { read_only }
+        Self { read_only, app: None }
+    }
+
+    /// Scope the sink to the one app being viewed.
+    pub(crate) fn bind(&mut self, app: u64) {
+        self.app = Some(app);
     }
 
     pub(crate) fn allows(&self, req: &HostReq) -> bool {
         if !self.read_only {
             return true;
         }
-        matches!(req, HostReq::Watch { .. } | HostReq::ReadText { .. })
+        let Some(bound) = self.app else { return false };
+        match req {
+            HostReq::Watch { apps } => apps.as_slice() == [bound],
+            HostReq::ReadText { app, .. } => *app == bound,
+            _ => false,
+        }
     }
 
     fn send<W: Write>(&self, w: &mut W, req: &HostReq) -> std::io::Result<bool> {
@@ -236,7 +249,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     // A numeric target is an id as-is; a name needs the app list (the roster
     // has no commands or titles), so ask for it and resolve like the other
     // commands do.
-    let sink = ViewSink::new(opts.read_only);
+    let mut sink = ViewSink::new(opts.read_only);
     let app = match opts.app.parse::<u64>() {
         Ok(id) => id,
         Err(_) => {
@@ -273,6 +286,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
         return Ok(1);
     };
     let meta = entry.meta;
+    sink.bind(app);
     r.get_ref().set_read_timeout(None)?;
     sink.send(&mut writer, &HostReq::Watch { apps: vec![app] })?;
     let shown_on_desktop = crate::session::decode_window_meta(&meta).map(|m| !m.minimized).unwrap_or(false);
@@ -360,7 +374,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
             .as_ref()
             .map(|g| place((g.width(), g.height()), (vw, vh), cursor))
             .unwrap_or(Point::new(0, 0));
-            if dirty {
+        if dirty {
             if let Some(g) = &grid {
                 let layer = Layer { z: 0, origin, buf: g.clone(), opacity: 1.0, scissor: None };
                 let cur = cursor.map(|(x, y)| Point::new(origin.x + x as i32, origin.y + y as i32));
@@ -368,14 +382,11 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                 let mut ansi = crate::terminal::frame_to_ansi(&comp.diff(), &caps);
                 if opts.read_only {
                     let status = " read-only  (Ctrl+Space q to quit) ";
-                    let row = (vh - 1).max(0);
-                    let col = (vw - status.chars().count() as i32).max(0);
-                    ansi.push_str(&format!(
-                        "\x1b[{};{}H\x1b[7m{}\x1b[0m",
-                        row + 1,
-                        col + 1,
-                        status
-                    ));
+                    let len = status.chars().count() as i32;
+                    // Too narrow to fit: skip it rather than wrap onto row 1.
+                    if vw >= len && vh >= 1 {
+                        ansi.push_str(&format!("\x1b[{};{}H\x1b[7m{}\x1b[0m", vh, vw - len + 1, status));
+                    }
                 }
                 let _ = out.write_all(ansi.as_bytes());
                 let _ = out.flush();
@@ -474,7 +485,8 @@ mod tests {
 
     #[test]
     fn read_only_sink_allows_only_watch_and_read_text() {
-        let sink = ViewSink::new(true);
+        let mut sink = ViewSink::new(true);
+        sink.bind(1);
         let cases: Vec<HostReq> = vec![
             HostReq::Spawn {
                 req_id: 1,
@@ -529,6 +541,20 @@ mod tests {
             cases.len() - 2,
             "every non-allowlisted HostReq variant must be denied"
         );
+    }
+
+    #[test]
+    fn read_only_sink_is_scoped_to_the_bound_app() {
+        let mut sink = ViewSink::new(true);
+        // Nothing passes before an app is bound.
+        assert!(!sink.allows(&HostReq::Watch { apps: vec![1] }));
+        assert!(!sink.allows(&HostReq::ReadText { req_id: 1, app: 1, from: 0, count: 1 }));
+        sink.bind(1);
+        assert!(sink.allows(&HostReq::Watch { apps: vec![1] }));
+        assert!(!sink.allows(&HostReq::Watch { apps: vec![1, 2, 3] }), "multi-app Watch");
+        assert!(!sink.allows(&HostReq::Watch { apps: vec![2] }), "other app's Watch");
+        assert!(!sink.allows(&HostReq::Watch { apps: vec![] }), "empty Watch");
+        assert!(!sink.allows(&HostReq::ReadText { req_id: 1, app: 2, from: 0, count: 1 }), "other app's text");
     }
 
     #[test]

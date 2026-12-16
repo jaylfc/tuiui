@@ -385,7 +385,8 @@ its apps keep running, and the client may re-attach (section 10).
 
 ## 13. Scripting tuiui
 
-The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
+The `tuiui` binary doubles as a scripting CLI; none of these need a terminal
+except `tuiui view`, which renders full-screen in the current one.
 
 - `tuiui view [--resize|--force-resize] [--read-only] <app>`: subscribe to one
   app and render it full-screen in the current terminal. `--read-only` makes
@@ -395,7 +396,9 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   the viewer also never sends `Resize`, even with `--resize`/`--force-resize`,
   because app size is shared state; it renders the app at its own size and
   shows a `read-only` status line. The tuiui leader (`Ctrl+Space` then `q`)
-  still detaches/quits the viewer locally.
+  still detaches/quits the viewer locally. Read-only mode takes a numeric app
+  id only (resolving a name needs `ListApps`, which the sink drops; exit 2), and
+  forwards a `Watch`/`ReadText` only for that one app.
 
 - `tuiui start [--size COLSxROWS] [--json]`: start the daemon detached and headless. Idempotent.
   `--size` sets the provisional desktop size for this start (cols 40..=1000,
