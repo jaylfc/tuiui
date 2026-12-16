@@ -230,14 +230,15 @@ They do not survive the apphost stopping or the host rebooting; after a reboot
 the apphost comes back empty, with no apps.
 
 `tuiui service install` runs the apphost as a per-user service (a launchd
-LaunchAgent on macOS, a systemd `--user` unit on Linux / WSL2; old WSL falls
-back to `~/.profile`). With `loginctl enable-linger $USER` it starts at boot.
+LaunchAgent on macOS, a systemd `--user` unit on Linux / WSL2; without
+systemd it falls back to a `~/.profile` block). On Linux / WSL2, run
+`loginctl enable-linger $USER` so it starts at boot rather than at login.
 It launches only the apphost itself: your agent seats are not restored
 automatically.
 
 Agent CLIs resume their own sessions: `tuiui ps --json` reports each Claude
 app's session id in its `claude` field, so a seat script can relaunch where it
-left off:
+left off (with the apphost already running, e.g. via the service above):
 
     tuiui launch --name <seat> --max -- claude --resume <id> ...
 
