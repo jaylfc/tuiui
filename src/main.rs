@@ -639,10 +639,17 @@ fn reload() -> std::io::Result<()> {
                 eprintln!("tuiui: the daemon did not exit for the reload within 5s");
                 std::process::exit(1);
             }
-            tuiui::dbg_log("reload: headless, respawning the daemon");
-            spawn_daemon()?;
+            // A client that attached meanwhile respawns it itself.
+            std::thread::sleep(Duration::from_millis(200));
+            if attach_status().is_none() {
+                tuiui::dbg_log("reload: headless, respawning the daemon");
+                if let Err(e) = spawn_daemon() {
+                    eprintln!("tuiui: the daemon is down after the reload and could not be respawned ({e}); start it with `tuiui start` (apps are still running)");
+                    std::process::exit(1);
+                }
+            }
             if !wait(true) {
-                eprintln!("tuiui: the reloaded daemon did not come up within 5s (see ~/tuiui-debug.log)");
+                eprintln!("tuiui: the daemon is down after the reload (no daemon within 5s); start it with `tuiui start` (apps are still running, see ~/tuiui-debug.log)");
                 std::process::exit(1);
             }
             println!("tuiui: reloaded");

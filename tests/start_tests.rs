@@ -186,6 +186,7 @@ fn headless_reload_respawns_the_daemon_and_keeps_apps() {
     assert!(out.status.success(), "launch failed: {out:?}");
     let (out, _) = env.run(&["reload"]);
     assert!(out.status.success(), "reload failed: {out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tuiui: reloaded");
     let (out, _) = env.run(&["start", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("start --json");
     assert_eq!(v["started"], false, "a daemon must already be running after a headless reload: {v}");
