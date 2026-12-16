@@ -4756,4 +4756,31 @@ mod tests {
         let origins: Vec<(i32, i32)> = images.iter().map(|p| (p.rect.x, p.rect.y)).collect();
         assert_eq!(origins, vec![(0, 0), (99, 29)]);
     }
+
+    /// (e) A window bound to a respawned app survives `reap_dead`; a window
+    /// bound to a genuinely dead app does not (negative control, so the test
+    /// would notice if `reap_dead` stopped working at all).
+    #[test]
+    fn respawned_app_window_survives_reap_dead() {
+        let mut core = SessionCore::new(80, 24, Config::load());
+        let sh = |script: &str| -> Vec<String> { vec!["-c".into(), script.into()] };
+        let live = core.apphost.spawn("sh", &sh("sleep 30"), None, 80, 24).unwrap();
+        let dead = core.apphost.spawn("sh", &sh("exit 0"), None, 80, 24).unwrap();
+        let (live_win, dead_win) = (WindowId(1), WindowId(2));
+        core.contents.insert(live_win, WinContent::App(live));
+        core.contents.insert(dead_win, WinContent::App(dead));
+        let old_pid = core.apphost.pid(live).unwrap();
+        let new_pid = core.apphost.respawn(live, None, Some(&sh("sleep 31")), None).unwrap().unwrap();
+        assert_ne!(old_pid, new_pid);
+        // Wait for the dead app to actually be dead.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while core.apphost.is_alive(dead) {
+            assert!(std::time::Instant::now() < deadline, "exit 0 never exited");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        core.reap_dead();
+        assert!(core.contents.contains_key(&live_win), "respawned app's window must survive reap_dead");
+        assert!(!core.contents.contains_key(&dead_win), "a dead app's window must be reaped");
+        core.apphost.kill(live);
+    }
 }
