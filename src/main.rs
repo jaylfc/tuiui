@@ -1544,11 +1544,15 @@ fn parse_wait_args(args: &[String]) -> Result<WaitSpec, String> {
     let mut after: Option<u64> = None;
     let mut timeout: Option<u64> = None;
     let mut json = false;
+    let mut seen_for = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
             "--for" => {
+                if std::mem::replace(&mut seen_for, true) {
+                    return Err("--for given twice (combine states as --for idle,blocked)".into());
+                }
                 let value = args.get(i + 1).ok_or("--for wants idle, blocked, working, exited or change")?;
                 i += 1;
                 if value == "change" {
@@ -1573,6 +1577,7 @@ fn parse_wait_args(args: &[String]) -> Result<WaitSpec, String> {
             "--after" => after = Some(parse_wait_u64(args, &mut i, "--after")?),
             "--timeout" => timeout = Some(parse_wait_u64(args, &mut i, "--timeout")?),
             "--json" => json = true,
+            v if v.starts_with('-') => return Err(format!("unknown option {v:?}")),
             v if app.is_none() => app = Some(v.to_string()),
             v => return Err(format!("unexpected argument {v:?}")),
         }
@@ -1621,6 +1626,18 @@ mod dispatch_tests {
 #[cfg(test)]
 mod wait_args_tests {
     use super::{parse_wait_args, DEFAULT_TIMEOUT_SECS, State};
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_repeated_for() {
+        let e = parse_wait_args(&v(&["--bogus", "--for", "idle"])).unwrap_err();
+        assert!(e.contains("unknown option"), "{e}");
+        let e = parse_wait_args(&v(&["3", "--for", "idle", "--for", "change"])).unwrap_err();
+        assert!(e.contains("twice"), "{e}");
+    }
 
     #[test]
     fn parses_state_lists() {
