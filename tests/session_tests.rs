@@ -528,12 +528,126 @@ fn closing_app_window_requires_confirmation() {
     assert!(!core.confirm_close_open());
     assert_eq!(core.window_count(), 1);
 
-    // Click again, then confirm: the window closes.
+    // Enter (ConfirmCloseYes) is Detach: the window is minimized, the app runs on.
     core.apply(ClientMsg::MouseDown(close));
     assert!(core.confirm_close_open());
+    let apps = core.host_app_count();
     core.apply(ClientMsg::ConfirmCloseYes);
     assert!(!core.confirm_close_open());
-    assert_eq!(core.window_count(), 0, "confirming closes the app window");
+    assert_eq!(core.window_count(), 1, "detach keeps the window");
+    assert_eq!(core.minimized_count_for_test(), 1, "detach minimizes it");
+    assert_eq!(core.host_app_count(), apps, "detach keeps the app alive");
+    assert!(core.close_log_for_test().is_empty(), "detach is not a close");
+    core.shutdown();
+}
+
+/// Open the confirm dialog on a fresh `sleep` app window; returns the core and
+/// the titlebar close point.
+fn confirm_dialog_core() -> (SessionCore, Point) {
+    let mut core = SessionCore::new(
+        100,
+        30,
+        Config { apps: vec![], desktop_enabled: false, ..Config::default() },
+    );
+    core.apply(ClientMsg::Launch {
+        name: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "sleep 5".into()],
+        cwd: None,
+        maximized: false,
+    });
+    let r = core.focused_window_rect_for_test().unwrap();
+    let close = Point::new(r.x + r.w - 3, r.y);
+    core.apply(ClientMsg::MouseDown(close));
+    assert!(core.confirm_close_open());
+    (core, close)
+}
+
+#[test]
+fn confirm_dialog_kill_click_closes_and_logs_once() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    let kill = core.confirm_close_button_for_test(1);
+    core.apply(ClientMsg::MouseDown(kill));
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 0, "Kill closes the window");
+    assert_eq!(core.host_app_count(), before - 1, "Kill removes the app");
+    let log = core.close_log_for_test();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("cause=confirm-click"), "{}", log[0]);
+    core.shutdown();
+}
+
+#[test]
+fn confirm_dialog_detach_click_minimizes_without_close_log() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    let detach = core.confirm_close_button_for_test(0);
+    core.apply(ClientMsg::MouseDown(detach));
+    assert_eq!(core.window_count(), 1);
+    assert_eq!(core.minimized_count_for_test(), 1);
+    assert_eq!(core.host_app_count(), before);
+    assert!(core.close_log_for_test().is_empty());
+    core.shutdown();
+}
+
+#[test]
+fn confirm_dialog_esc_closes_nothing_and_logs_nothing() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    core.apply(ClientMsg::ConfirmCloseNo);
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 1);
+    assert_eq!(core.minimized_count_for_test(), 0);
+    assert_eq!(core.host_app_count(), before);
+    assert!(core.close_log_for_test().is_empty());
+    core.shutdown();
+}
+
+#[test]
+fn app_that_exits_logs_one_close_with_its_command() {
+    let mut core = SessionCore::new(
+        100,
+        30,
+        Config { apps: vec![], desktop_enabled: false, ..Config::default() },
+    );
+    core.apply(ClientMsg::Launch {
+        name: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "exit 0".into()],
+        cwd: None,
+        maximized: false,
+    });
+    for _ in 0..100 {
+        core.reap_dead();
+        if core.window_count() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(core.window_count(), 0, "the exited app's window is reaped");
+    let log = core.close_log_for_test();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("cause=app-exited"), "{}", log[0]);
+    assert!(log[0].contains("cmd=sh"), "{}", log[0]);
+    assert!(!log[0].contains("shell"), "the name must not stand in for the command: {}", log[0]);
+    core.shutdown();
+}
+
+#[test]
+fn closing_a_panel_logs_one_panel_close() {
+    let mut core = SessionCore::new(
+        100,
+        30,
+        Config { apps: vec![], desktop_enabled: false, ..Config::default() },
+    );
+    core.apply(ClientMsg::OpenSettings);
+    assert_eq!(core.window_count(), 1);
+    core.apply(ClientMsg::SettingsClose);
+    assert_eq!(core.window_count(), 0);
+    let log = core.close_log_for_test();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("cause=panel"), "{}", log[0]);
     core.shutdown();
 }
 

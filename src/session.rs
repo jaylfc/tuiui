@@ -14,7 +14,7 @@ use crate::chrome::{
     render_menubar, render_dock, dock_hit_regions, menubar_assistant_region, menubar_brand_region, menubar_mode_region, menubar_power_region, DockItem, DockKind,
 };
 use crate::powermenu::{PowerClick, PowerMenu, PowerOutcome};
-use crate::confirmclose::ConfirmClose;
+use crate::confirmclose::{CloseAction, ConfirmClose};
 use crate::launchwarn::LaunchWarn;
 use crate::compositor::Layer;
 use crate::config::{AppEntry, Config};
@@ -146,6 +146,34 @@ impl WinContent {
 /// This enum is intentionally minimal — exactly the surface needed for Slice 1.
 /// Additional variants (e.g. scroll, touch, IPC commands) belong in later
 /// slices once the socket transport is defined.
+/// Why a window was closed; logged with every close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseCause {
+    /// Kill clicked in the confirm-close dialog.
+    ConfirmClick,
+    /// Kill confirmed from the keyboard (no key does this today; Enter detaches).
+    ConfirmKey,
+    /// The app's process exited on its own.
+    AppExited,
+    /// A built-in panel (Store, Settings, File Manager, Logs, Activity) closed.
+    Panel,
+}
+
+impl CloseCause {
+    /// The token written to the debug log.
+    pub fn token(self) -> &'static str {
+        match self {
+            CloseCause::ConfirmClick => "confirm-click",
+            CloseCause::ConfirmKey => "confirm-key",
+            CloseCause::AppExited => "app-exited",
+            CloseCause::Panel => "panel",
+        }
+    }
+}
+
+/// How many recent close lines `SessionCore` keeps for tests.
+const CLOSE_LOG_CAP: usize = 32;
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum ClientMsg {
     /// Spawn a new PTY-backed application window.
@@ -530,8 +558,10 @@ pub struct SessionCore {
     launcher: Launcher,
     /// The top-right power menu (Exit / Restart / Shutdown + confirm dialogs).
     power_menu: PowerMenu,
-    /// Modal "are you sure?" shown when closing an app window (which kills it).
+    /// Modal Detach / Kill / Cancel prompt shown when closing an app window.
     confirm_close: ConfirmClose,
+    /// The last `CLOSE_LOG_CAP` close lines logged (same strings as `dbg_log`), for tests.
+    close_log: Vec<String>,
     /// Modal "are you sure?" shown before launching an app entry flagged `warn`.
     launch_warn: LaunchWarn,
     /// Shared host-state snapshot refreshed by the daemon's `SystemPoller`.
@@ -633,6 +663,7 @@ impl SessionCore {
             launcher,
             power_menu: PowerMenu::new(),
             confirm_close: ConfirmClose::new(),
+            close_log: Vec::new(),
             launch_warn: LaunchWarn::new(),
             tray_state: std::sync::Arc::new(std::sync::RwLock::new(crate::system::SystemState::default())),
             tray: crate::tray::Tray::new(),
@@ -1385,6 +1416,22 @@ impl SessionCore {
     /// frontend has a window for each). The daemon uses this to decide whether
     /// this is a fresh start (auto-launch configured apps) or a reload/recovery
     /// against an apphost that already has apps (restore, don't re-launch).
+    #[doc(hidden)]
+    pub fn close_log_for_test(&self) -> &[String] {
+        &self.close_log
+    }
+
+    /// Centre of confirm-dialog button `i` (0 Detach, 1 Kill, 2 Cancel).
+    #[doc(hidden)]
+    pub fn confirm_close_button_for_test(&self, i: usize) -> Point {
+        self.confirm_close.button_center_for_test(i, self.w, self.h)
+    }
+
+    #[doc(hidden)]
+    pub fn minimized_count_for_test(&self) -> usize {
+        self.wm.z_ordered().iter().filter(|w| w.minimized).count()
+    }
+
     pub fn host_app_count(&self) -> usize {
         self.apphost.list().len()
     }
@@ -1920,7 +1967,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::StoreClose => {
                 if let Some(id) = self.wm.focused() {
                     if matches!(self.contents.get(&id), Some(WinContent::Store(_))) {
-                        self.close(id);
+                        self.close(id, CloseCause::Panel);
                     }
                 }
             }
@@ -1944,7 +1991,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::SettingsClose => {
                 if let Some(id) = self.wm.focused() {
                     if matches!(self.contents.get(&id), Some(WinContent::Settings(_))) {
-                        self.close(id);
+                        self.close(id, CloseCause::Panel);
                     }
                 }
             }
@@ -2028,7 +2075,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::FileManagerClose => {
                 if let Some(id) = self.wm.focused() {
                     if matches!(self.contents.get(&id), Some(WinContent::FileManager(_))) {
-                        self.close(id);
+                        self.close(id, CloseCause::Panel);
                     }
                 }
             }
@@ -2066,7 +2113,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::ActivityClose => {
                 if let Some(id) = self.activity_win.take() {
                     if matches!(self.contents.get(&id), Some(WinContent::Activity(_))) {
-                        self.close(id);
+                        self.close(id, CloseCause::Panel);
                     }
                 }
             }
@@ -2245,7 +2292,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             ClientMsg::ConfirmCloseYes => {
                 if let Some(id) = self.confirm_close.confirm() {
-                    self.close(id);
+                    self.detach(id);
                 }
             }
             ClientMsg::ConfirmCloseNo => self.confirm_close.cancel(),
@@ -2323,7 +2370,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::LogsClose => {
                 if let Some(id) = self.wm.focused() {
                     if matches!(self.contents.get(&id), Some(WinContent::Logs(_))) {
-                        self.close(id);
+                        self.close(id, CloseCause::Panel);
                     }
                 }
             }
@@ -3284,8 +3331,10 @@ or a remote-side error — its authorized_keys was left untouched)",
         // The confirm-close dialog is modal while open: route the click to it and
         // close the window if confirmed.
         if kind == MouseKind::Down && self.confirm_close.is_open() {
-            if let Some(id) = self.confirm_close.on_click(p, self.w, self.h) {
-                self.close(id);
+            match self.confirm_close.on_click(p, self.w, self.h) {
+                Some(CloseAction::Detach(id)) => self.detach(id),
+                Some(CloseAction::Kill(id)) => self.close(id, CloseCause::ConfirmClick),
+                Some(CloseAction::Cancel) | None => {}
             }
             return;
         }
@@ -3749,11 +3798,19 @@ or a remote-side error — its authorized_keys was left untouched)",
                 .unwrap_or_default();
             self.confirm_close.open(id, title);
         } else {
-            self.close(id);
+            self.close(id, CloseCause::Panel);
         }
     }
 
-    fn close(&mut self, id: WindowId) {
+    /// Detach from an app window: minimize it, the app keeps running. Not a
+    /// close, so it is logged separately and never touches the close log.
+    fn detach(&mut self, id: WindowId) {
+        crate::dbg_log(&format!("detach window {id:?} (minimized, app kept)"));
+        self.wm.minimize(id);
+    }
+
+    /// Close a window. The ONLY place a close is logged, once, with its cause.
+    fn close(&mut self, id: WindowId, cause: CloseCause) {
         // An install window is kept alive (it `exec`s a shell after the install so
         // the output stays readable), so it never trips `reap_dead`; instead we
         // refresh here when the user closes it, so the new app appears immediately.
@@ -3761,11 +3818,22 @@ or a remote-side error — its authorized_keys was left untouched)",
             .titles
             .iter()
             .any(|(i, t)| *i == id && t.starts_with("install:"));
-        crate::dbg_log(&format!(
-            "close window {:?}{}",
-            id,
-            if was_install { " (install)" } else { "" }
-        ));
+        let mut line = format!("close window {id:?} cause={}", cause.token());
+        if cause == CloseCause::AppExited {
+            if let Some(WinContent::App(aid)) = self.contents.get(&id) {
+                if let Some((cmd, _)) = self.apphost.launch_cmd(*aid) {
+                    line.push_str(&format!(" cmd={cmd}"));
+                }
+            }
+        }
+        if was_install {
+            line.push_str(" (install)");
+        }
+        crate::dbg_log(&line);
+        self.close_log.push(line);
+        if self.close_log.len() > CLOSE_LOG_CAP {
+            self.close_log.remove(0);
+        }
         if let Some(WinContent::App(aid)) = self.contents.remove(&id) {
             self.apphost.kill(aid);
             self.apphost.remove(aid);
@@ -4240,7 +4308,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.titles.iter().any(|(i, t)| i == id && t.starts_with("install:"))
         });
         for id in dead {
-            self.close(id);
+            self.close(id, CloseCause::AppExited);
         }
         if install_finished {
             self.refresh_installed_apps();
