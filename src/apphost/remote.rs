@@ -399,6 +399,50 @@ mod tests {
         let _ = server.join();
     }
 
+    /// A CLI that sends `Input` and exits must still have its input applied,
+    /// even if the apphost fails to write a frame to it first (`tuiui send`
+    /// watches an app for its paste mode, then writes and leaves). The server
+    /// used to drop the connection on that write error with the input unread.
+    #[test]
+    fn input_from_a_peer_that_stopped_reading_is_still_applied() {
+        use crate::apphost::proto::{send, HostReq};
+        use crate::apphost::{AppHost, LocalAppHost};
+        let path = crate::protocol::socket_dir().join(format!("apphost-gone-{}.sock", std::process::id()));
+        std::fs::create_dir_all(crate::protocol::socket_dir()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let local = Arc::new(Mutex::new(LocalAppHost::new()));
+        let sh = |c: &str| vec!["-c".to_string(), c.to_string()];
+        let id = local.lock().unwrap().spawn("sh", &sh("stty -echo; echo ready; exec cat -v"), None, 40, 10).unwrap();
+        let srv_local = local.clone();
+        let server = std::thread::spawn(move || {
+            let shutdown = std::sync::atomic::AtomicBool::new(false);
+            if let Some(Ok(stream)) = listener.incoming().next() {
+                crate::apphost::server::server_serve_for_test(&srv_local, stream, &shutdown);
+            }
+        });
+        let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        // Ask for frames, then stop reading: the server's next frame write fails.
+        send(&mut s, &HostReq::Watch { apps: vec![id.0] }).unwrap();
+        s.shutdown(std::net::Shutdown::Read).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = send(&mut s, &HostReq::Input { app: id.0, bytes: b"after-gone\r".to_vec() });
+        drop(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = String::new();
+        while std::time::Instant::now() < deadline {
+            seen = local.lock().unwrap().read_text(id, 0, 10).map(|(l, _)| l.join("\n")).unwrap_or_default();
+            if seen.contains("after-gone") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        local.lock().unwrap().kill(id);
+        let _ = std::fs::remove_file(&path);
+        assert!(seen.contains("after-gone"), "input from a closed peer was dropped; screen: {seen}");
+        let _ = server.join();
+    }
+
     /// `tuiui ps` / `tuiui kill-app` depend on `ListApps` round-tripping
     /// correctly through a real server connection. Spawn 3 apps, list, assert
     /// the apphost reports 3 rows with the expected fields.

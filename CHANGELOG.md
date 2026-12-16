@@ -12,6 +12,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Fixed
 - **A maximized window stays maximized across a reload**: window meta now records `maximized`, so a `tuiui launch --max` seat is re-maximized after a frontend reload (`tuiui reload`, update) and keeps following the desktop size, instead of shrinking back to a fixed rect.
+- **`tuiui send` could lose multi-line text**: the app server dropped a connection when a frame write to it failed, before reading input the CLI had already queued, so a `send` that had watched the app for its paste mode and then exited could vanish. The server now keeps applying a closed peer's queued requests, and `send` waits for a round trip after its input.
 - **`tuiui launch --name X` returns only once X is the app's name**: the window name reached the app server just after the spawn, so a script's next `tuiui send X` could miss it (`no app named X`).
 
 ## [0.2.18] - 2026-12-16
