@@ -1,7 +1,7 @@
 //! Argument parsing and output text for `tuiui restart`, kept pure so it can
 //! be tested without an apphost.
 
-pub const USAGE: &str = "usage: tuiui restart <app-id> [--cwd DIR] [--json] [-- <cmd> [args...]]";
+pub const USAGE: &str = "usage: tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]";
 
 /// The apphost protocol that introduced `Respawn`.
 pub const MIN_PROTO: u32 = 7;
@@ -10,7 +10,8 @@ pub const MIN_PROTO: u32 = 7;
 /// previous launch value".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartArgs {
-    pub app: u64,
+    /// The app target: an id or a name, resolved by `target::resolve_app`.
+    pub app: String,
     pub json: bool,
     pub cwd: Option<String>,
     pub cmd: Option<String>,
@@ -22,8 +23,8 @@ pub struct RestartArgs {
 /// passed through untouched. A bare `--` with nothing after it means "reuse
 /// the stored launch" (cmd and args both `None`). Errors are usage errors.
 pub fn parse(args: &[String]) -> Result<RestartArgs, String> {
-    let mut out = RestartArgs { app: 0, json: false, cwd: None, cmd: None, args: None };
-    let mut app: Option<u64> = None;
+    let mut out = RestartArgs { app: String::new(), json: false, cwd: None, cmd: None, args: None };
+    let mut app: Option<String> = None;
     let mut i = 0;
     while let Some(a) = args.get(i) {
         match a.as_str() {
@@ -42,9 +43,9 @@ pub fn parse(args: &[String]) -> Result<RestartArgs, String> {
             v if v.starts_with("--") => return Err(format!("unknown option {v}\n{USAGE}")),
             v => {
                 if app.is_some() {
-                    return Err(format!("only one app id allowed\n{USAGE}"));
+                    return Err(format!("only one app target allowed\n{USAGE}"));
                 }
-                app = Some(v.parse().map_err(|_| format!("'{v}' is not an app id\n{USAGE}"))?);
+                app = Some(v.to_string());
             }
         }
         i += 1;

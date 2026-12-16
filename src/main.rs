@@ -7,12 +7,12 @@
 //!   another client is attached; `--takeover` / `-d` detaches that client
 //!   first, like `tmux attach -d`).
 //! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
-//! - `tuiui text <id> [--from N] [--count N]` print an app's scrollback as text.
-//! - `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]` replace an
+//! - `tuiui text <app> [--from N] [--count N]` print an app's scrollback as text.
+//! - `tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]` replace an
 //!   app's program in place, keeping its window (apphost proto 7+).
-//! - `tuiui send <id> [--enter] [--keys] [--json] [--] <text...>` type into an
+//! - `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>` type into an
 //!   app's PTY (see `tuiui::sendargs`, `tuiui::sendkeys`).
-//! - `tuiui view <id>`  show one hosted app full-screen (see `tuiui::viewer`).
+//! - `tuiui view <app>`  show one hosted app full-screen (see `tuiui::viewer`).
 //! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
@@ -930,19 +930,19 @@ impl HostConn {
     /// Replace the program in `app`'s pane; `Ok(Err(msg))` is the apphost's
     /// `SpawnFailed` text (unknown app, bad command). Frames and replies for
     /// other requests are ignored while waiting for our `req_id`.
-    fn respawn(&mut self, a: &tuiui::restartargs::RestartArgs) -> std::io::Result<Result<Option<u32>, String>> {
+    fn respawn(&mut self, target: u64, a: &tuiui::restartargs::RestartArgs) -> std::io::Result<Result<Option<u32>, String>> {
         use tuiui::apphost::proto::{HostEvt, HostReq};
         let req_id = self.next_req;
         self.next_req += 1;
         let req = HostReq::Respawn {
             req_id,
-            app: a.app,
+            app: target,
             cmd: a.cmd.clone(),
             args: a.args.clone(),
             cwd: a.cwd.clone(),
         };
         self.ask(req, |e| match e {
-            HostEvt::Respawned { req_id: r, app, pid } if r == req_id && app == a.app => Some(Ok(pid)),
+            HostEvt::Respawned { req_id: r, app, pid } if r == req_id && app == target => Some(Ok(pid)),
             HostEvt::SpawnFailed { req_id: r, error } if r == req_id => Some(Err(error)),
             _ => None,
         })
@@ -981,6 +981,15 @@ impl HostConn {
     }
 }
 
+/// Resolve an app target (id or name, see `tuiui::target`) against the
+/// apphost's roster, or print the error and exit (1 no match, 2 ambiguous).
+fn resolve_or_exit(target: &str, apps: &[tuiui::apphost::AppListEntry]) -> u64 {
+    tuiui::target::resolve_app(target, &tuiui::pslist::app_names(apps)).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(e.exit_code());
+    })
+}
+
 /// Protocol that introduced `ReadText` (`text`, `capture`).
 const READ_TEXT_MIN_PROTO: u32 = 4;
 
@@ -997,14 +1006,14 @@ fn print_lines(lines: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `tuiui text <id> [--from N] [--count N]`: print lines of an app's
+/// `tuiui text <app> [--from N] [--count N]`: print lines of an app's
 /// scrollback (0 = oldest retained line). Needs an apphost speaking proto 4+.
 fn text(args: &[String]) -> std::io::Result<()> {
     let usage = || -> ! {
-        eprintln!("usage: tuiui text <app-id> [--from N] [--count N]");
+        eprintln!("usage: tuiui text <app> [--from N] [--count N]");
         std::process::exit(2);
     };
-    let mut app: Option<u64> = None;
+    let mut target: Option<String> = None;
     let (mut from, mut count) = (0u32, tuiui::apphost::proto::MAX_READ_LINES);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1012,15 +1021,16 @@ fn text(args: &[String]) -> std::io::Result<()> {
             "--from" => from = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--count" => count = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             v => {
-                if app.is_some() {
-                    usage(); // one app id only
+                if target.is_some() {
+                    usage(); // one app target only
                 }
-                app = Some(v.parse().unwrap_or_else(|_| usage()));
+                target = Some(v.to_string());
             }
         }
     }
-    let Some(app) = app else { usage() };
+    let Some(target) = target else { usage() };
     let mut c = HostConn::open("text", READ_TEXT_MIN_PROTO)?;
+    let app = resolve_or_exit(&target, &c.list_apps()?);
     let (lines, total) = c.read_text(app, from, count)?;
     if total == 0 {
         eprintln!("tuiui text: no app {app} (see `tuiui ps`)");
@@ -1029,16 +1039,16 @@ fn text(args: &[String]) -> std::io::Result<()> {
     print_lines(&lines)
 }
 
-/// `tuiui capture <id> [--lines N] [--json]`: the last N lines of an app's
+/// `tuiui capture <app> [--lines N] [--json]`: the last N lines of an app's
 /// screen (default: its current rows), trailing blank lines trimmed, like
 /// `tmux capture-pane -p`.
 fn capture(args: &[String]) -> std::io::Result<()> {
     use tuiui::apphost::proto::MAX_READ_LINES;
     let usage = || -> ! {
-        eprintln!("usage: tuiui capture <app-id> [--lines N] [--json]");
+        eprintln!("usage: tuiui capture <app> [--lines N] [--json]");
         std::process::exit(2);
     };
-    let mut app: Option<u64> = None;
+    let mut target: Option<String> = None;
     let (mut lines_opt, mut json) = (None::<u32>, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1046,21 +1056,23 @@ fn capture(args: &[String]) -> std::io::Result<()> {
             "--json" => json = true,
             "--lines" => lines_opt = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())),
             v => {
-                if app.is_some() {
+                if target.is_some() {
                     usage();
                 }
-                app = Some(v.parse().unwrap_or_else(|_| usage()));
+                target = Some(v.to_string());
             }
         }
     }
-    let Some(app) = app else { usage() };
+    let Some(target) = target else { usage() };
     let mut c = HostConn::open("capture", READ_TEXT_MIN_PROTO)?;
+    let apps = c.list_apps()?;
+    let app = resolve_or_exit(&target, &apps);
     let no_app = || -> ! {
         eprintln!("tuiui: no app {app} (see `tuiui ps`)");
         std::process::exit(1);
     };
     // The app's rows give the default N, and tell a missing app apart.
-    let Some(entry) = c.list_apps()?.into_iter().find(|a| a.app == app) else { no_app() };
+    let Some(entry) = apps.into_iter().find(|a| a.app == app) else { no_app() };
     let n = lines_opt.unwrap_or(entry.rows.max(1) as u32) as usize;
     // The grid ends with the screen's rows, often blank below the cursor:
     // read `n` plus a screen's worth, trim the blanks, then keep the last n.
@@ -1083,7 +1095,7 @@ fn capture(args: &[String]) -> std::io::Result<()> {
     print_lines(&lines)
 }
 
-/// `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace the
+/// `tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace the
 /// program in an app's pane, keeping its window, id, label and dock entry.
 /// Needs an apphost speaking proto 7+. Five seconds overall.
 fn restart(args: &[String]) -> std::io::Result<()> {
@@ -1093,9 +1105,10 @@ fn restart(args: &[String]) -> std::io::Result<()> {
         std::process::exit(2);
     });
     let mut c = HostConn::open_with(Duration::from_secs(5), ra::MIN_PROTO, ra::too_old_message)?;
-    match c.respawn(&parsed)? {
+    let app = resolve_or_exit(&parsed.app, &c.list_apps()?);
+    match c.respawn(app, &parsed)? {
         Ok(pid) => {
-            let line = if parsed.json { ra::json_line(parsed.app, pid) } else { ra::plain_line(parsed.app, pid) };
+            let line = if parsed.json { ra::json_line(app, pid) } else { ra::plain_line(app, pid) };
             print_lines(&[line])
         }
         Err(error) => {
@@ -1109,7 +1122,7 @@ fn restart(args: &[String]) -> std::io::Result<()> {
 /// bracketed paste.
 const PASTE_PROBE: Duration = Duration::from_millis(300);
 
-/// `tuiui send <id> [--enter] [--keys] [--json] [--] <text...>`: write input to
+/// `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>`: write input to
 /// an app's PTY with the apphost's existing `HostReq::Input` (no protocol
 /// change). Multi-line or long text is wrapped in bracketed-paste markers only
 /// if the app's latest frame says it enabled DECSET 2004; otherwise it is sent
@@ -1141,8 +1154,9 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
     // min_proto 0: `Input` predates every protocol version. Reads and writes
     // are still bounded by IO_TIMEOUT.
     let mut c = HostConn::open("send", 0)?;
-    let app = parsed.app;
-    match c.list_apps()?.into_iter().find(|a| a.app == app) {
+    let apps = c.list_apps()?;
+    let app = resolve_or_exit(&parsed.app, &apps);
+    match apps.into_iter().find(|a| a.app == app) {
         None => {
             eprintln!("tuiui: no app {app} (see `tuiui ps`)");
             std::process::exit(1);
@@ -1176,7 +1190,7 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `tuiui kill-app <id|all>`: send `HostReq::Kill` for one (or all dead)
+/// `tuiui kill-app <app|all>`: send `HostReq::Kill` for one (or all dead)
 /// hosted apps. `<id>` may be the apphost's numeric AppId. `all` is a safe
 /// cleanup target: it kills only apps in the `dead` state (already exited);
 /// live apps need an explicit id. Errors clearly when the apphost isn't
@@ -1186,7 +1200,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
     let target = match args.first().map(String::as_str) {
         Some(t) => t,
         None => {
-            eprintln!("usage: tuiui kill-app <id|all>");
+            eprintln!("usage: tuiui kill-app <app|all>");
             std::process::exit(2);
         }
     };
@@ -1198,13 +1212,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         // user can't blow away their session with a single typo.
         apps.iter().filter(|a| !a.alive).map(|a| a.app).collect()
     } else {
-        let id: u64 = match target.parse() {
-            Ok(n) => n,
-            Err(_) => {
-                eprintln!("tuiui kill-app: '{target}' is not a numeric id or 'all'");
-                std::process::exit(2);
-            }
-        };
+        let id = resolve_or_exit(target, &apps);
         if !apps.iter().any(|a| a.app == id) {
             let known: Vec<String> = apps.iter().map(|a| a.app.to_string()).collect();
             eprintln!(

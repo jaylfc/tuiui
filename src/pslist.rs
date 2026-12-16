@@ -121,6 +121,13 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
         .collect()
 }
 
+/// `(id, name)` for each app: exactly the `name` `ps --json` reports, so a
+/// target resolved by name can never disagree with what `ps` printed. The
+/// name never depends on the Claude lookup, so none is made.
+pub fn app_names(apps: &[AppListEntry]) -> Vec<(u64, String)> {
+    rows(apps, |_| None).into_iter().map(|r| (r.id, r.name)).collect()
+}
+
 /// Look up the Claude session for each app using one process scan.
 pub fn claude_lookup() -> impl Fn(&AppListEntry) -> Option<SessionRef> {
     let edges = crate::claude::process_edges();

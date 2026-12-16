@@ -1,12 +1,13 @@
 //! Argument parsing and output text for `tuiui send`, kept pure so it can be
 //! tested without an apphost.
 
-pub const USAGE: &str = "usage: tuiui send <app-id> [--enter] [--keys] [--json] [--] <text...>";
+pub const USAGE: &str = "usage: tuiui send <app> [--enter] [--keys] [--json] [--] <text...>";
 
 /// Parsed `tuiui send` command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendArgs {
-    pub app: u64,
+    /// The app target: an id or a name, resolved by `target::resolve_app`.
+    pub app: String,
     /// Append `\r` (Enter) after the text.
     pub enter: bool,
     /// Read the text as space-separated key names (`Enter`, `C-c`, `Up`).
@@ -19,10 +20,10 @@ pub struct SendArgs {
 /// Parse the arguments after `send`. `--enter`, `--keys` and `--json` are
 /// recognised only BEFORE `--`; everything after it is text, so
 /// `send 5 -- --json` sends the literal `--json`. The first bare word is the
-/// app id and the rest are text words. Errors are usage errors.
+/// app target and the rest are text words. Errors are usage errors.
 pub fn parse(args: &[String]) -> Result<SendArgs, String> {
     let (mut enter, mut keys, mut json) = (false, false, false);
-    let mut app: Option<u64> = None;
+    let mut app: Option<String> = None;
     let mut words: Vec<&str> = Vec::new();
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -37,7 +38,7 @@ pub fn parse(args: &[String]) -> Result<SendArgs, String> {
             }
             v if v.starts_with("--") => return Err(format!("unknown option {v}\n{USAGE}")),
             v if app.is_none() => {
-                app = Some(v.parse().map_err(|_| format!("'{v}' is not an app id\n{USAGE}"))?);
+                app = Some(v.to_string());
             }
             v => words.push(v),
         }

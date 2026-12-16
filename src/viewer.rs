@@ -44,11 +44,12 @@ pub enum ResizeMode {
 /// Parsed `tuiui view` arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewOpts {
-    pub app: u64,
+    /// The app target: an id or a name, resolved by `target::resolve_app`.
+    pub app: String,
     pub resize: ResizeMode,
 }
 
-/// Parse `tuiui view [--resize|--force-resize] <app-id>`.
+/// Parse `tuiui view [--resize|--force-resize] <app>`.
 pub fn parse_args(args: &[String]) -> Result<ViewOpts, String> {
     let mut resize = ResizeMode::Never;
     let mut app = None;
@@ -57,11 +58,11 @@ pub fn parse_args(args: &[String]) -> Result<ViewOpts, String> {
             "--resize" => resize = ResizeMode::IfHidden,
             "--force-resize" => resize = ResizeMode::Force,
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
-            s => app = Some(s.parse::<u64>().map_err(|_| format!("'{s}' is not a numeric app id (see `tuiui ps`)"))?),
+            s => app = Some(s.to_string()),
         }
     }
     app.map(|app| ViewOpts { app, resize })
-        .ok_or_else(|| "usage: tuiui view [--resize|--force-resize] <app-id>   (ids: `tuiui ps`)".into())
+        .ok_or_else(|| "usage: tuiui view [--resize|--force-resize] <app>   (ids and names: `tuiui ps`)".into())
 }
 
 /// Where the app's `app` (cols, rows) grid goes on a `view` (cols, rows)
@@ -182,14 +183,8 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     // A pre-v3 apphost serves one frontend at a time, so while the desktop
     // daemon holds it we would wait forever for the roster.
     r.get_ref().set_read_timeout(Some(Duration::from_secs(3)))?;
-    let (proto, meta) = match recv::<HostEvt, _>(&mut r) {
-        Ok(Some(HostEvt::Roster { apps, proto })) => {
-            let Some(e) = apps.into_iter().find(|e| e.app == opts.app) else {
-                eprintln!("tuiui view: no app {} (see `tuiui ps`)", opts.app);
-                return Ok(1);
-            };
-            (proto, e.meta)
-        }
+    let (proto, roster) = match recv::<HostEvt, _>(&mut r) {
+        Ok(Some(HostEvt::Roster { apps, proto })) => (proto, apps),
         Ok(_) => {
             eprintln!("tuiui view: unexpected first message from the apphost");
             return Ok(1);
@@ -206,21 +201,57 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
         );
         return Ok(1);
     }
+    // A numeric target is an id as-is; a name needs the app list (the roster
+    // has no commands or titles), so ask for it and resolve like the other
+    // commands do.
+    let app = match opts.app.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            send(&mut writer, &HostReq::ListApps)?;
+            let mut listed = None;
+            for _ in 0..64 {
+                match recv::<HostEvt, _>(&mut r) {
+                    Ok(Some(HostEvt::AppList { apps })) => {
+                        listed = Some(apps);
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            let Some(apps) = listed else {
+                eprintln!("{}", crate::pslist::BUSY_HINT);
+                return Ok(1);
+            };
+            match crate::target::resolve_app(&opts.app, &crate::pslist::app_names(&apps)) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return Ok(e.exit_code());
+                }
+            }
+        }
+    };
+    let Some(entry) = roster.into_iter().find(|e| e.app == app) else {
+        eprintln!("tuiui view: no app {app} (see `tuiui ps`)");
+        return Ok(1);
+    };
+    let meta = entry.meta;
     r.get_ref().set_read_timeout(None)?;
-    send(&mut writer, &HostReq::Watch { apps: vec![opts.app] })?;
+    send(&mut writer, &HostReq::Watch { apps: vec![app] })?;
     let shown_on_desktop = crate::session::decode_window_meta(&meta).map(|m| !m.minimized).unwrap_or(false);
     let do_resize = match opts.resize {
         ResizeMode::Never => false,
         ResizeMode::Force => true,
         ResizeMode::IfHidden => {
             if shown_on_desktop {
-                eprintln!("tuiui view: app {} is showing on the desktop; not resizing it (use --force-resize)", opts.app);
+                eprintln!("tuiui view: app {} is showing on the desktop; not resizing it (use --force-resize)", app);
                 std::thread::sleep(Duration::from_millis(1200));
             }
             !shown_on_desktop
         }
     };
-    crate::dbg_log(&format!("view: app {} resize={do_resize}", opts.app));
+    crate::dbg_log(&format!("view: app {} resize={do_resize}", app));
 
     // Apphost events → channel.
     let (tx, rx) = mpsc::channel::<HostEvt>();
@@ -253,7 +284,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
         // Apphost events.
         loop {
             match rx.try_recv() {
-                Ok(HostEvt::Frame { app, grid: g, mouse: m, cursor: c, .. }) if app == opts.app => {
+                Ok(HostEvt::Frame { app: fa, grid: g, mouse: m, cursor: c, .. }) if fa == app => {
                     if original.is_none() {
                         original = Some((g.width(), g.height()));
                     }
@@ -262,8 +293,8 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                     cursor = c;
                     dirty = true;
                 }
-                Ok(HostEvt::Gone { app }) if app == opts.app => {
-                    exit_msg = Some(format!("tuiui view: app {} exited", opts.app));
+                Ok(HostEvt::Gone { app: ga }) if ga == app => {
+                    exit_msg = Some(format!("tuiui view: app {} exited", app));
                     break 'main;
                 }
                 Ok(_) => {}
@@ -275,7 +306,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
             }
         }
         if do_resize && original.is_some() && resized_to != Some((vw, vh)) {
-            send(&mut writer, &HostReq::Resize { app: opts.app, cols: vw, rows: vh })?;
+            send(&mut writer, &HostReq::Resize { app, cols: vw, rows: vh })?;
             resized_to = Some((vw, vh));
         }
         screen.set_mouse(mouse.captures_pointer());
@@ -303,10 +334,10 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
         match event::read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => match handle_key(&mut leader, k.code, k.modifiers) {
                 KeyOutcome::Quit => break 'main,
-                KeyOutcome::Send(bytes) => send(&mut writer, &HostReq::Input { app: opts.app, bytes })?,
+                KeyOutcome::Send(bytes) => send(&mut writer, &HostReq::Input { app, bytes })?,
                 KeyOutcome::Nothing => {}
             },
-            Event::Paste(text) => send(&mut writer, &HostReq::Input { app: opts.app, bytes: text.into_bytes() })?,
+            Event::Paste(text) => send(&mut writer, &HostReq::Input { app, bytes: text.into_bytes() })?,
             Event::Mouse(me) => {
                 let mods = crate::mouse::MouseMods {
                     shift: me.modifiers.contains(KeyModifiers::SHIFT),
@@ -321,7 +352,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                 if inside {
                     if let Some(ev) = crate::client::to_mouse_input(&me, local, mods) {
                         if let Some(bytes) = crate::mouse::encode(&ev, &mouse) {
-                            send(&mut writer, &HostReq::Input { app: opts.app, bytes })?;
+                            send(&mut writer, &HostReq::Input { app, bytes })?;
                         }
                     }
                 }
@@ -341,7 +372,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     if let (Some(to), Some((ow, oh))) = (resized_to, original) {
         let current = grid.as_ref().map(|g| (g.width(), g.height()));
         if current == Some(to) && to != (ow, oh) {
-            let _ = send(&mut writer, &HostReq::Resize { app: opts.app, cols: ow, rows: oh });
+            let _ = send(&mut writer, &HostReq::Resize { app, cols: ow, rows: oh });
         }
     }
     drop(screen);
@@ -361,11 +392,11 @@ mod tests {
 
     #[test]
     fn parses_view_args() {
-        assert_eq!(parse_args(&s(&["7"])), Ok(ViewOpts { app: 7, resize: ResizeMode::Never }));
+        assert_eq!(parse_args(&s(&["7"])), Ok(ViewOpts { app: "7".into(), resize: ResizeMode::Never }));
         assert_eq!(parse_args(&s(&["--resize", "7"])).unwrap().resize, ResizeMode::IfHidden);
         assert_eq!(parse_args(&s(&["7", "--force-resize"])).unwrap().resize, ResizeMode::Force);
         assert!(parse_args(&s(&[])).is_err());
-        assert!(parse_args(&s(&["x"])).is_err());
+        assert_eq!(parse_args(&s(&["foo"])).unwrap().app, "foo");
         assert!(parse_args(&s(&["--bogus", "1"])).is_err());
     }
 

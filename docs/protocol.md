@@ -407,14 +407,14 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   exits at once can vanish before it is seen); exit 2 on a usage error. It
   works with no client attached.
 - `tuiui ps --json`: list hosted apps.
-- `tuiui text <id> [--from N] [--count N]`: print an app's scrollback as text.
-- `tuiui capture <id> [--lines N] [--json]`: print the last N lines of an
+- `tuiui text <app> [--from N] [--count N]`: print an app's scrollback as text.
+- `tuiui capture <app> [--lines N] [--json]`: print the last N lines of an
   app's screen (default: the app's current rows), trailing blank lines
   trimmed, like `tmux capture-pane -p`. With `--json`,
   `{"app":ID,"lines":[...]}`. An app with no text yet prints nothing.
   Exit 0; 1 for no apphost, an unknown app id, an
   apphost older than protocol v4 or a timeout; 2 for bad arguments.
-- `tuiui restart <id> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace
+- `tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace
   the program in an app's pane, keeping its window, app id, label and dock
   entry. `--json` and `--cwd` are recognised only BEFORE `--`; everything
   after it is the new command, passed through untouched (`tuiui restart 5 --
@@ -427,7 +427,7 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   running), an apphost older than protocol v7 (`tuiui: the running app server
   is too old for restart (proto N, needs 7). ...`), a bad or missing roster,
   or the 5 second deadline; 2 for bad arguments. See "Respawn" below.
-- `tuiui send <id> [--enter] [--keys] [--json] [--] <text...>`: write input
+- `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>`: write input
   to an app's PTY. The text words are joined with single spaces. `--enter`,
   `--keys` and `--json` are recognised only BEFORE `--`, so `tuiui send 5 --
   --json` sends the literal text `--json`. `--enter` appends `\r` after the
@@ -449,9 +449,23 @@ The `tuiui` binary doubles as a scripting CLI; none of these need a terminal.
   if none arrives, or the app has not enabled DECSET 2004, the text is sent
   raw. `--keys` text is never wrapped. The `\r` from `--enter` goes after the
   closing marker.
-- `tuiui kill-app <id>`: close one hosted app.
+- `tuiui kill-app <app|all>`: close one hosted app (`all` reaps exited apps).
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
+
+**App targets.** Every command above that takes `<app>` (`text`, `capture`,
+`restart`, `send`, `kill-app`, `view`) accepts an app id or an app name, like a
+tmux target, because ids change when the app server restarts. The name is the
+`name` field of `tuiui ps --json`. Rules, in order: a target that parses as a
+number is an id, even if some app is named "5" (so numeric ids behave as they
+always did, and an unknown one keeps that command's `no app N` error); else an
+exact name match wins; else a unique case-insensitive prefix of a name wins.
+Several apps with the same exact name, or several prefix matches, are
+ambiguous. No match exits 1 with `tuiui: no app named <x> (see tuiui ps)`; an
+ambiguous target exits 2 with `tuiui: <x> matches apps <id1>, <id2>; use an
+id`. In `send` and `restart` only the app position is resolved; the text and
+the command after `--` are never touched. Example: `tuiui send taosmd-dev
+--enter "hi"`.
 
 **No terminal, no waiting.** Only bare `tuiui`, `tuiui open`, `tuiui attach`
 and `tuiui view` are interactive: with stdin not a TTY they exit 2 at once with
