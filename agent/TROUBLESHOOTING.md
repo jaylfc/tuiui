@@ -32,7 +32,7 @@ The source is at {{REPO}}. To fix a bug:
 ```sh
 git clone {{REPO}} && cd tuiui
 cargo build          # build
-cargo test           # 300+ tests must stay green
+cargo test           # 600+ tests must stay green
 ```
 
 Make the fix, keep the existing code style, add a regression test, and open a

@@ -24,6 +24,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **CLI robustness**: `tuiui version`, `--version` and `-V` reject unknown arguments with a usage line (exit 2); a closed pipe (`tuiui ps --json | head`) ends quietly instead of panicking; `tuiui start` serialises daemon spawns with a lock so racing starts spawn one daemon (the loser says "already running"), and reports what failed (lock, spawn, daemon timeout) instead of one generic message, while a slow app server only warns.
 
 ### Docs
+- README: Controls lists `Ctrl+Space` then `Q` (shut down), the `Ctrl+Alt` arrow shortcuts and the Activity Monitor keys; the CLI list gains `capture`, `send`, `restart` and `version`; the config example gains `page_keys_scroll`. docs/protocol.md: `tuiui ps --json` reports `instance`, and the apphost protocol is v8. The assistant's briefing (`agent/DESKTOP.md`) now covers `ps --json`, `capture`, `text`, `send`, `wait`, `restart` and `kill-app`.
 - README: new "After a reboot" section: what survives a reboot (client detach, SSH drops, frontend reloads and updates keep apps alive; the apphost or host stopping does not), how `tuiui service install` starts the apphost at boot with `loginctl enable-linger $USER`, and that agent CLIs resume their own sessions (`claude --resume <id>`; `tuiui ps --json` shows each app's Claude session id in its `claude` field).
 
 ## [0.2.19] - 2026-12-16

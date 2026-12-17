@@ -510,7 +510,9 @@ hang.
 Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
 busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
 error or a missing terminal.
-`tuiui ps --json` prints `{"proto":N,"apps":[...]}`. Besides the existing keys
+`tuiui ps --json` prints `{"proto":N,"instance":DIR,"apps":[...]}`, where
+`instance` is this instance's socket directory (the same path its daemon and
+apphost carry on argv as `--instance <dir>`, so cleanup scripts can match it). Besides the existing keys
 (`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`, `rows`, `group`,
 `label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`)
 each row has `name`, the window label scripts should target (the label, else
@@ -540,6 +542,8 @@ to 2 seconds for it to exit. All of this happens under the host lock, so no
 connection sees the app as dead and the daemon's `reap_dead` does not close its
 window. Window metadata is untouched.
 
-`PROTO_VERSION` is 7 and `MIN_COMPAT` is unchanged: the daemon never sends
+`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 8: v8 adds
+`HostEvt::Frame.scroll_offset`, the app's real scrollback offset, read as 0
+by an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and
 never answers, so the CLI checks the roster `proto >= 7` before sending it.

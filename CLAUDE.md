@@ -9,7 +9,7 @@ daemon/client socket, like a graphical tmux.
 
 ```sh
 cargo build           # MSRV: rust 1.95 (rust-version in Cargo.toml)
-cargo test            # 300+ tests; keep them green
+cargo test            # 600+ tests; keep them green
 cargo clippy --all-targets   # warning-clean; keep it that way
 ```
 
@@ -78,7 +78,9 @@ real terminal              composites frames, routes input    survives UI reload
   Apps survive frontend reloads because this process never restarts. The
   emulator keeps 10k lines of scrollback; `AppInstance::scroll` moves the
   display offset and `snapshot()` reflects it automatically (the wheel routes
-  here via `ClientMsg::ScrollAt`).
+  here via `ClientMsg::ScrollAt`). Keyboard scrollback (PageUp/PageDown,
+  `page_keys_scroll`) is decided in `src/scrollkeys.rs` from the apphost's
+  real offset, `HostEvt::Frame.scroll_offset` (apphost proto v8).
 
 ## Key seams and conventions
 
