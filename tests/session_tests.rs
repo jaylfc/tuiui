@@ -652,17 +652,50 @@ fn confirm_dialog_keyboard_left_wraps_to_cancel_confirm_closes_nothing() {
 }
 
 #[test]
-fn confirm_dialog_keyboard_other_key_swallowed_dialog_stays_open() {
-    let (mut core, _) = confirm_dialog_core();
-    let before = core.host_app_count();
-    // Send a random key 'x' - should be swallowed, not reach the app
+fn confirm_dialog_keyboard_other_key_never_reaches_the_app() {
+    // Lead review 11844 (blocker 1): the old version of this test only checked
+    // that the dialog stayed open and the counts were unchanged, which passes
+    // even when the key is forwarded to the app and ignored. This version proves
+    // NON-DELIVERY with an app that reports every byte it reads (the same
+    // od-reader pattern as the page-key tests): the app prints what `dd` saw,
+    // so a leaked 'x' would show up as 78 on screen.
+    let mut core = SessionCore::new(
+        100,
+        30,
+        Config { apps: vec![], desktop_enabled: false, ..Config::default() },
+    );
+    launch_script(
+        &mut core,
+        "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null | od -An -tx1; sleep 5",
+    );
+    assert!(wait_frame(&core, "READY", true), "app prints its READY banner");
+
+    // Open the confirm dialog on the app window (titlebar close glyph).
+    let r = core.focused_window_rect_for_test().unwrap();
+    let close = Point::new(r.x + r.w - 3, r.y);
+    core.apply(ClientMsg::MouseDown(close));
+    assert!(core.confirm_close_open(), "closing an app window opens the confirm dialog");
+
+    // Send a key that is NOT a navigation key while the modal is open. The
+    // session must swallow it: it must never be routed to the app.
     core.apply(ClientMsg::Key(b"x".to_vec()));
-    // Dialog should still be open
-    assert!(core.confirm_close_open(), "dialog stays open after swallowed key");
-    assert_eq!(core.window_count(), 1);
-    assert_eq!(core.host_app_count(), before);
-    // The app should not have received the key (we can't directly test this,
-    // but the dialog staying open proves the key wasn't passed through)
+    assert!(core.confirm_close_open(), "a swallowed key leaves the dialog open");
+
+    // Close the dialog, then send 'y' so the app's `dd` sees a byte and prints.
+    core.apply(ClientMsg::ConfirmCloseNo);
+    assert!(!core.confirm_close_open(), "ConfirmCloseNo dismisses the dialog");
+    core.apply(ClientMsg::Key(b"y".to_vec()));
+
+    // The app read exactly one byte: 'y' = 0x79. It must NEVER have read 'x'
+    // (0x78) while the dialog was open.
+    assert!(
+        wait_frame(&core, "79", true),
+        "the app received the post-dialog 'y' (0x79)"
+    );
+    assert!(
+        !frame_has(&core, "78"),
+        "the app must NEVER receive 'x' (0x78) while the dialog is open"
+    );
     core.shutdown();
 }
 
