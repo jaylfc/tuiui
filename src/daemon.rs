@@ -10,7 +10,7 @@
 
 use crate::compositor::Compositor;
 use crate::config::Config;
-use crate::protocol::{daemon_ctl_path, socket_dir, socket_path, FrameMsg};
+use crate::protocol::{daemon_ctl_path, server_argv, socket_dir, socket_path, FrameMsg};
 use crate::session::{ClientMsg, SessionCore};
 use std::fs::Permissions;
 use std::io::{BufReader, Write};
@@ -196,11 +196,12 @@ fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
     crate::apphost::RemoteAppHost::connect(&path)
 }
 
-/// Spawn `tuiui --apphost` detached into its own process group.
+/// Spawn `tuiui --apphost` detached into its own process group, tagged with
+/// this instance's socket dir so its processes are distinguishable in `ps`.
 fn spawn_detached_apphost() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
-        .arg("--apphost")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(server_argv("--apphost", &socket_dir()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

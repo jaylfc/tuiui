@@ -4,7 +4,7 @@
 //! dock group / label. Keep keys stable — external clients parse them.
 //!
 //! ```json
-//! {"proto":5,"apps":[{"id":3,"pid":4100,"cmd":"claude","args":[],"alive":true,
+//! {"proto":5,"instance":"/run/user/1000/tuiui-jay","apps":[{"id":3,"pid":4100,"cmd":"claude","args":[],"alive":true,
 //!   "age_secs":620,"cols":120,"rows":40,"group":"Claude Code",
 //!   "label":"Prism bugs","app_title":"✳ Prism bugs","user_renamed":false,
 //!   "on_desktop":true,"minimized":false,
@@ -16,6 +16,7 @@ use crate::apphost::AppListEntry;
 use crate::agentstate::State;
 use crate::claude::SessionRef;
 use serde::Serialize;
+use std::path::PathBuf;
 
 /// What the CLI prints when the apphost never answers: before protocol v3 it
 /// served one frontend at a time, and the desktop daemon stays connected for
@@ -78,6 +79,9 @@ pub struct PsClaude {
 pub struct PsList {
     /// The apphost protocol version that answered (0 = too old to say).
     pub proto: u32,
+    /// The socket dir this `ps` talks to (`$XDG_RUNTIME_DIR/tuiui-<user>`),
+    /// so scripts can match an instance's processes for cleanup.
+    pub instance: PathBuf,
     pub apps: Vec<PsRow>,
 }
 
@@ -237,9 +241,14 @@ mod tests {
 
     #[test]
     fn document_is_an_object_with_apps() {
-        let doc = PsList { proto: 3, apps: rows(&[entry(1, "sh", "", None)], |_| None) };
+        let doc = PsList {
+            proto: 3,
+            instance: PathBuf::from("/run/user/1000/tuiui-jay"),
+            apps: rows(&[entry(1, "sh", "", None)], |_| None),
+        };
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["proto"], 3);
+        assert_eq!(v["instance"], "/run/user/1000/tuiui-jay");
         assert!(v["apps"].is_array());
     }
 }

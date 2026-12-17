@@ -7,6 +7,7 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Added
+- **Process tagging**: daemons and apphosts are spawned with `--instance <socket-dir>` on argv so each instance's processes are distinguishable in `ps`, and `tuiui ps --json` reports `instance` at the top level, so cleanup targets one seat and never a real seat (see README, Scripting).
 - **Keyboard scrollback**: PageUp/PageDown page through an inline app's history (agy, shells), and Home/End jump to the top/bottom while scrolled back; any other key returns to the live screen. Alt-screen apps (vim, less, htop) still get the keys. Shift+PageUp/PageDown always scroll. Toggle: Settings, "PageUp/Down scroll history" (config `page_keys_scroll`, default on).
 - `tuiui view --read-only <app>` watches one app full-screen through an allowlist sink (only `Watch`/`ReadText` forwarded; no input, paste, mouse, resize, or control requests).
 - `tuiui ps --json` rows gain `state` (`working`/`idle`/`blocked`/`exited`/`unknown` from the Claude session file, never a screen-text guess), `state_since` (ms) and `waiting_for`; new `tuiui wait <app> --for ...` verb polls until a state is reached (exit 0), the app exits (exit 4), or the default 600 s timeout fires (exit 3), with `--after MS` to ignore stale states.

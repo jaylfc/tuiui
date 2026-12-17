@@ -116,6 +116,24 @@ tuiui attach             # attach (or `tuiui open` to take over from another cli
 tuiui kill               # stop the daemon and its apps
 ```
 
+### Scripting
+
+Every tuiui instance lives in its own socket directory (`$XDG_RUNTIME_DIR/tuiui-<user>`), and the daemon and apphost it spawns carry that dir on their argv:
+
+```
+tuiui --daemon --instance /run/user/1000/tuiui-jay
+tuiui --apphost --instance /run/user/1000/tuiui-jay
+```
+
+The `--instance` tag is informational only (the parser ignores it), but it makes each instance's processes distinguishable in `ps`, so cleanup can target one seat without touching another. Never `pkill -f "~/.local/bin/tuiui --apphost"` -- every instance's processes look identical in `ps`, so a binary-path pattern can kill a real seat. Instead, run the cleanup against a scratch runtime dir:
+
+```
+XDG_RUNTIME_DIR=<scratch> tuiui kill   # stop that instance's daemon and apphost
+pkill -f -- '--instance <scratch dir>' # catch any straggler
+```
+
+`tuiui ps --json` reports the instance dir at the top level (`"instance"`), so scripts can match it before killing.
+
 Update later from inside the app (**Settings → Updates → Check / Update**), or manually:
 
 ```bash
