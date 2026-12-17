@@ -40,6 +40,73 @@ enum WatcherMsg {
     RebindSockets,
 }
 
+/// Shared state for the control socket thread, allowing graceful shutdown.
+struct ControlThreadState {
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    ctl: Arc<AtomicU8>,
+    queue: CtlQueue,
+    attached: Arc<AtomicBool>,
+}
+
+impl ControlThreadState {
+    fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    fn queue(&self) -> CtlQueue {
+        Arc::clone(&self.queue)
+    }
+
+    fn attached(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.attached)
+    }
+
+    fn ctl(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.ctl)
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Wake up the control thread by connecting to the control socket.
+        // The socket path is the same, but the new listener is already bound.
+        // We connect to trigger the accept() on the old listener (which will fail
+        // because the fd is closed when we drop the old listener in spawn_control_thread).
+        // Actually, the old listener fd is still open until the thread exits.
+        // We just need to wait for the thread to notice the shutdown flag.
+        // The thread uses non-blocking accept with a timeout, so it will check
+        // the flag periodically.
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawn a control socket thread with the given listener and shared state.
+/// Returns a ControlThreadState that can be used to shut down the thread.
+fn spawn_control_thread(
+    listener: UnixListener,
+    shutdown: Arc<AtomicBool>,
+    ctl: Arc<AtomicU8>,
+    queue: CtlQueue,
+    attached: Arc<AtomicBool>,
+) -> ControlThreadState {
+    let ctl_clone = Arc::clone(&ctl);
+    let queue_clone = Arc::clone(&queue);
+    let attached_clone = Arc::clone(&attached);
+    let shutdown_clone = Arc::clone(&shutdown);
+    let handle = std::thread::spawn(move || {
+        serve_control(listener, ctl_clone, queue_clone, attached_clone, shutdown_clone);
+    });
+    ControlThreadState {
+        shutdown,
+        handle: Some(handle),
+        ctl,
+        queue,
+        attached,
+    }
+}
+
 /// Run the daemon event loop until `tuiui kill` (or a fatal socket error).
 pub fn run() -> std::io::Result<()> {
     crate::dbg_init();
@@ -53,7 +120,7 @@ pub fn run() -> std::io::Result<()> {
     }
 
     // Bind the main and control sockets.
-    let (mut listener, mut ctl_listener) = bind_sockets(&dir)?;
+    let (mut listener, ctl_listener) = bind_sockets(&dir)?;
 
     // Start the socket watcher thread. It watches the parent directory (XDG_RUNTIME_DIR)
     // for deletion/recreation of our socket directory.
@@ -66,10 +133,10 @@ pub fn run() -> std::io::Result<()> {
     // Whether a desktop client is attached right now (answered on the control
     // socket so a second `tuiui attach` can refuse / take over instead of hanging).
     let attached = Arc::new(AtomicBool::new(false));
-    let ctl_flag = Arc::clone(&ctl);
-    let queue = Arc::clone(&ctl_queue);
-    let attached_clone = Arc::clone(&attached);
-    std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached_clone));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    // Spawn the initial control socket thread with shutdown capability.
+    let mut ctl_thread = spawn_control_thread(ctl_listener, shutdown, Arc::clone(&ctl), Arc::clone(&ctl_queue), Arc::clone(&attached));
 
     let cfg = Config::load();
     crate::theme::set(&cfg.theme);
@@ -136,15 +203,9 @@ pub fn run() -> std::io::Result<()> {
         // Check for socket rebind request from the watcher thread.
         if watcher_rx.try_recv().is_ok() {
             crate::dbg_log("daemon: socket directory recreated, rebinding sockets");
-            match rebind_sockets(&dir, &mut listener, &mut ctl_listener) {
+            match rebind_sockets(&dir, &mut listener, &mut ctl_thread) {
                 Ok(()) => {
                     crate::dbg_log("daemon: sockets rebound successfully");
-                    // Restart the control socket thread with the new listener.
-                    let ctl_path = daemon_ctl_path();
-                    let ctl_flag = Arc::clone(&ctl);
-                    let queue = Arc::clone(&ctl_queue);
-                    let attached_clone = Arc::clone(&attached);
-                    std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached_clone));
                 }
                 Err(e) => {
                     crate::dbg_log(&format!("daemon: failed to rebind sockets: {e}"));
@@ -160,15 +221,9 @@ pub fn run() -> std::io::Result<()> {
             let ctl_path = daemon_ctl_path();
             if !path.exists() || !ctl_path.exists() {
                 crate::dbg_log("daemon: socket files missing, rebinding");
-                match rebind_sockets(&dir, &mut listener, &mut ctl_listener) {
+                match rebind_sockets(&dir, &mut listener, &mut ctl_thread) {
                     Ok(()) => {
                         crate::dbg_log("daemon: sockets rebound successfully");
-                        // Restart the control socket thread with the new listener.
-                        let ctl_path = daemon_ctl_path();
-                        let ctl_flag = Arc::clone(&ctl);
-                        let queue = Arc::clone(&ctl_queue);
-                        let attached_clone = Arc::clone(&attached);
-                        std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached_clone));
                     }
                     Err(e) => {
                         crate::dbg_log(&format!("daemon: failed to rebind sockets: {e}"));
@@ -220,6 +275,8 @@ pub fn run() -> std::io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(16));
     }
+    // Shutdown the control thread on exit.
+    ctl_thread.shutdown();
     let _ = std::fs::remove_file(socket_path());
     let _ = std::fs::remove_file(daemon_ctl_path());
     if !reloading {
@@ -249,11 +306,11 @@ fn bind_sockets(dir: &Path) -> std::io::Result<(UnixListener, UnixListener)> {
 }
 
 /// Rebind the sockets after the socket directory was recreated.
-/// Takes the existing listeners by mutable reference and replaces them.
+/// Takes the existing main listener by mutable reference and replaces the control thread.
 fn rebind_sockets(
     dir: &Path,
     listener: &mut UnixListener,
-    ctl_listener: &mut UnixListener,
+    ctl_thread: &mut ControlThreadState,
 ) -> std::io::Result<()> {
     // Ensure the directory exists with correct permissions.
     crate::protocol::ensure_private_dir(dir)?;
@@ -261,12 +318,18 @@ fn rebind_sockets(
     // Bind new sockets.
     let (new_listener, new_ctl_listener) = bind_sockets(dir)?;
 
-    // Replace the old listeners.
+    // Replace the old main listener.
     *listener = new_listener;
-    *ctl_listener = new_ctl_listener;
 
     // Set non-blocking on the new main listener.
     listener.set_nonblocking(true)?;
+
+    // Shutdown the old control thread and spawn a new one with the new listener.
+    let ctl = ctl_thread.ctl();
+    let queue = ctl_thread.queue();
+    let attached = ctl_thread.attached();
+    ctl_thread.shutdown();
+    *ctl_thread = spawn_control_thread(new_ctl_listener, ctl_thread.shutdown_flag(), ctl, queue, attached);
 
     Ok(())
 }
@@ -537,39 +600,61 @@ fn apply_ctl(ctl: &Arc<AtomicU8>, queue: &CtlQueue, core: &mut SessionCore) -> b
 
 /// Accept control connections for the daemon's lifetime, flipping the shared flag
 /// on `Shutdown` / `Reload`. Each connection is one short-lived message from the
-/// `tuiui kill` / `tuiui reload` CLI.
-fn serve_control(listener: UnixListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        if !crate::peercred::check_or_log(&stream, "daemon control") {
-            continue;
+/// `tuiui kill` / `tuiui reload` CLI. Exits when `shutdown` is set.
+fn serve_control(
+    mut listener: UnixListener,
+    ctl: Arc<AtomicU8>,
+    queue: CtlQueue,
+    attached: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    // Use non-blocking accept so we can check the shutdown flag periodically.
+    let _ = listener.set_nonblocking(true);
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
         }
-        let mut r = BufReader::new(stream);
-        let mut line: Vec<u8> = Vec::new();
-        let read = crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE);
-        if let Err(e) = &read {
-            if e.kind() == std::io::ErrorKind::InvalidData {
-                crate::dbg_log(&format!(
-                    "daemon: control peer sent a line over the {} byte limit; closing that connection",
-                    crate::protocol::MAX_CLIENT_LINE
-                ));
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if !crate::peercred::check_or_log(&stream, "daemon control") {
+                    continue;
+                }
+                let mut r = BufReader::new(stream);
+                let mut line: Vec<u8> = Vec::new();
+                let read = crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE);
+                if let Err(e) = &read {
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        crate::dbg_log(&format!(
+                            "daemon: control peer sent a line over the {} byte limit; closing that connection",
+                            crate::protocol::MAX_CLIENT_LINE
+                        ));
+                    }
+                }
+                if read.is_ok() {
+                    match serde_json::from_slice::<ClientMsg>(line.trim_ascii()) {
+                        Ok(ClientMsg::AttachStatus) => {
+                            let reply = format!("{{\"attached\":{}}}\n", attached.load(Ordering::SeqCst));
+                            let _ = r.get_mut().write_all(reply.as_bytes());
+                        }
+                        Ok(ClientMsg::Shutdown) => ctl.store(CTL_SHUTDOWN, Ordering::SeqCst),
+                        Ok(ClientMsg::Reload) => ctl.store(CTL_RELOAD, Ordering::SeqCst),
+                        // Any other message (e.g. `tuiui launch/tile/theme/msg` from the
+                        // CLI or the desktop assistant) queues for the render loop.
+                        Ok(msg) => {
+                            crate::dbg_log(&format!("ctl: queued {msg:?}"));
+                            queue.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
-        }
-        if read.is_ok() {
-            match serde_json::from_slice::<ClientMsg>(line.trim_ascii()) {
-                Ok(ClientMsg::AttachStatus) => {
-                    let reply = format!("{{\"attached\":{}}}\n", attached.load(Ordering::SeqCst));
-                    let _ = r.get_mut().write_all(reply.as_bytes());
-                }
-                Ok(ClientMsg::Shutdown) => ctl.store(CTL_SHUTDOWN, Ordering::SeqCst),
-                Ok(ClientMsg::Reload) => ctl.store(CTL_RELOAD, Ordering::SeqCst),
-                // Any other message (e.g. `tuiui launch/tile/theme/msg` from the
-                // CLI or the desktop assistant) queues for the render loop.
-                Ok(msg) => {
-                    crate::dbg_log(&format!("ctl: queued {msg:?}"));
-                    queue.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
-                }
-                Err(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // No connection ready, check shutdown flag and sleep briefly.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                crate::dbg_log(&format!("daemon: control accept error: {e}"));
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
