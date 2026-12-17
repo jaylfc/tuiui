@@ -18,7 +18,7 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 - **Configurable grid tiling** — set a rows×columns grid (e.g. 2×3 for an ultra-wide) and use drag-to-cell snapping (with a live preview), a one-key *tile-all*, an *auto-tile* mode, or send a window straight to a numbered cell.
 - **Menubar status tray** — clock + date, CPU/memory, volume, WiFi, Bluetooth, and battery (Linux sysfs / macOS `pmset`), with click-through popovers that control the **host's** volume, switch to a known WiFi network, and connect a paired Bluetooth device. Clicking the clock opens a **month calendar** (today highlighted, `◂ ▸` to browse months) that also shows your **upcoming events** and underlines their days when [`khal`](https://github.com/pimutils/khal) is installed.
 - **Notifications** — when a background or minimized app rings the terminal bell, its dock pill gets an attention dot and a 🔔 counter appears in the tray; the popover lists who rang and when — click an entry to jump to that window. Apps that copy via **OSC 52** (vim, tmux, …) have their clipboard forwarded to your real terminal.
-- **Native image viewing** — real raster images inside windows via the Kitty graphics protocol (Ghostty/Kitty/WezTerm), with a cell placeholder fallback elsewhere. Open one with a launcher entry `command = "@image"`, `args = ["~/pic.png"]`.
+- **Native image viewing**: real raster images inside windows via the Kitty graphics protocol (Ghostty/Kitty/WezTerm), with a cell placeholder fallback elsewhere. Open one with a launcher entry `command = "@image"`, `args = ["~/pic.png"]`, or from a script with `tuiui msg '{"OpenImage":"/path/to/pic.png"}'`.
 - **File manager** — a native, mouse-and-keyboard file browser (launcher entry **Files**, or `@files`): **icon-grid, list, and Miller-columns** views, **desktop-style icon tiles + image thumbnails** (via the Kitty graphics layer), a **preview pane** (text head / PDF text / metadata), **tabs**, **Get Info** (size, kind, Unix permissions, symlink target), folder navigation with history, single/ctrl/shift selection, new folder, rename, copy/cut/paste, and **delete-to-Trash** (never a hard delete). Double-click/Enter opens each file with its default app; **right-click an entry** for the context menu (open / rename / delete / copy / …).
 - **Default Apps** — a configurable file-type → app map (**Settings → Default Apps**): images open in the built-in viewer, text/code in your `$EDITOR`, and you can cycle the handler for each role. The file manager uses it to open files "just like a real OS."
 - **Desktop icons** — clickable icons on the wallpaper, merged from your live `~/Desktop` folder and pinned shortcuts, **auto-refreshing within ~2s** when something else (a terminal, the file manager) changes the folder. Double-click to open (via Default Apps), drag to rearrange (snaps to a grid, positions persisted), and right-click for a context menu (open / rename / move to Trash / new folder). Image files show thumbnails on Kitty-graphics terminals.
@@ -29,7 +29,8 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 - **Theming** — four built-in palettes (midnight, nord, gruvbox, dracula), switchable live from **Settings → Appearance**.
 - **Dock app-grouping + window rename** — windows of the same app collapse into one dock pill with a colored **letter badge** (per-app color, configurable in `[dock.badges]`); click a grouped pill to choose between its windows. **Right-click a pill** for a context menu (minimise / maximise / close / reset size — Reset re-centres a stranded or mis-sized window at half the work area). **Rename** any window (double-click its titlebar or `Ctrl+Space r`) — the label changes but it stays grouped with its app.
 - **Simple view mode** — a top-bar toggle (`⊞` desktop ⇄ `▦` simple) that flips to a tmux-style full-screen-single-app view (no window decorations), keeping the menubar + dock; the dock is your app switcher. Same running apps in both modes.
-- **Persistent daemon + thin client, with live updates** (tmux-style): apps run in a separate **apphost** process and survive client detach, SSH disconnects, **and a frontend reload** — update the binary and **reload the UI without killing your apps** (menubar **Restart**, `tuiui reload`, or **Settings → Update & Reload**). Closing an app window (titlebar **✕**) asks for confirmation first since it ends the process; built-in panels (Store/Settings/Files) close without asking. `tuiui kill` stops everything (daemon + apphost), and works even while a client is attached.
+- **Persistent daemon + thin client, with live updates** (tmux-style): apps run in a separate **apphost** process and survive client detach, SSH disconnects, **and a frontend reload**: update the binary and **reload the UI without killing your apps** (menubar **Restart**, `tuiui reload`, or **Settings → Update & Reload**). Closing an app window (titlebar **✕**) asks **Detach / Kill / Cancel**: Detach (the default, `Enter` or `y`) minimizes the window and keeps the app running, **Kill** (click) closes it and ends the process, `Esc` or `n` cancels; built-in panels (Store/Settings/Files) close without asking. Every close is logged with its cause in `~/tuiui-debug.log`. `tuiui kill` stops everything (daemon + apphost), and works even while a client is attached.
+- **Scriptable from any shell**: `tuiui start` runs the desktop headless, `tuiui launch` opens apps (`--cwd`, `--name`, `--max`, `--json`), `tuiui ps --json` lists them with their name, directory and agent state, `tuiui send` types into an app, `tuiui capture` / `tuiui text` read its screen or scrollback, `tuiui wait` blocks until a Claude Code app is idle, blocked or exited, `tuiui restart` swaps the program in a pane, and `tuiui view` / `tuiui open` show one app or the whole desktop in another terminal (only those two, `attach` and bare `tuiui` need a terminal). Apps are addressed by id or name; see [Scripting](#scripting).
 - **Bare-console mouse (Linux)** — on a raw Linux VT with no GUI terminal, tuiui reads the mouse directly from the **gpm** daemon (`apt install gpm`); see [the gpm section](#mouse-on-a-bare-linux-console-gpm).
 - **In-app updater** — check for and install updates from **Settings → Updates**. The default **main** channel installs the latest **prebuilt release** (a fast download, not a source recompile), reloads, and reopens Settings on the Updates screen — apps intact. A **dev** channel (toggle in the same section) tracks the dev branch from source for testing. Mouse-clickable. Updates never close your running apps — and if a future update ever required restarting the app server, a **safety dialog** warns you first and lets you save your work (with a "restart later" row in Settings → Updates).
 - **Systems switcher** — hop between tuiui sessions on different machines from the power menu (**host name ▾ → Systems**). Saved machines show a live **●/○ reachability dot** and switch in one click over ssh; **+ Add Remote…** asks for an ssh target (+ optional password and per-system theme), then transfers your SSH key (`ssh-copy-id`, generating one if needed), installs tuiui on the remote (mac / Linux / WSL2) plus **gpm** for console mouse, and connects. Exiting the remote session drops you straight back into your local desktop — whose apps never stopped. Each system can carry its **own theme**, applied on attach via `TUIUI_THEME`. Passwords are used once for the key copy (via `sshpass`, which the installer sets up) and never saved.
@@ -41,20 +42,23 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 
 tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with macOS, your terminal, or the focused app. Press the leader, release, then a key:
 
-| Shortcut | Action |
-|---|---|
-| `Ctrl+Space` then `Space` | Spotlight launcher (type to filter, ↑/↓, Enter) |
-| `Ctrl+Space` then `a` | App menu (dropdown) |
-| `Ctrl+Space` then `m` / `n` | Maximize / minimize focused window |
-| `Ctrl+Space` then `[` / `]` | Snap focused window left / right half |
-| `Ctrl+Space` then `t` | Tile all windows into the grid |
-| `Ctrl+Space` then `T` | Toggle auto-tile mode |
-| `Ctrl+Space` then `1`–`9` | Send focused window to grid cell N |
-| `Ctrl+Space` then `s` / `,` | Open the Store / Settings |
-| `Ctrl+Space` then `A` | **Activity Monitor** — see and kill hosted apps |
-| `Ctrl+Space` then `r` | **Rename** the focused window (type a new name, Enter) |
-| `Ctrl+Space` then `?` | **Help** — show this shortcut cheatsheet in-app (any key dismisses) |
-| `Ctrl+Space` then `q` | Detach (apps keep running in the background) |
+| Shortcut | Action | Script / API |
+|---|---|---|
+| `Ctrl+Space` then `Space` | Spotlight launcher (type to filter, ↑/↓, Enter) | `tuiui msg '"ToggleSpotlight"'` |
+| `Ctrl+Space` then `a` | App menu (dropdown) | `tuiui msg '"ToggleMenu"'` |
+| `Ctrl+Space` then `m` / `n` | Maximize / minimize focused window | `tuiui msg '"MaximizeFocused"'` / `'"MinimizeFocused"'` |
+| `Ctrl+Space` then `[` / `]` (or `←` / `→`) | Snap focused window left / right half | `tuiui msg '{"SnapFocused":"Left"}'` (or `"Right"`) |
+| `Ctrl+Space` then `t` | Tile all windows into the grid | `tuiui tile` |
+| `Ctrl+Space` then `T` | Toggle auto-tile mode | `tuiui msg '"ToggleAutoTile"'` |
+| `Ctrl+Space` then `1`–`9` | Send focused window to grid cell N | `tuiui msg '{"SendToCell":3}'` |
+| `Ctrl+Space` then `s` / `,` | Open the Store / Settings | `tuiui msg '"OpenStore"'` / `'"OpenSettings"'` |
+| `Ctrl+Space` then `A` | **Activity Monitor**: see and kill hosted apps | `tuiui msg '"OpenActivity"'`, or `tuiui ps --json` + `tuiui kill-app` |
+| `Ctrl+Space` then `r` | **Rename** the focused window (type a new name, Enter) | `tuiui msg '"RenameFocused"'` |
+| `Ctrl+Space` then `?` (or `h`) | **Help**: show this shortcut cheatsheet in-app (any key dismisses) | `tuiui msg '"ToggleHelp"'` |
+| `Ctrl+Space` then `q` | Detach (apps keep running in the background) | `tuiui msg '"DetachClient"'` (what `tuiui attach --takeover` sends) |
+| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app) | `tuiui kill` |
+
+Without the leader: `Ctrl+Alt+↑` / `↓` maximize / minimize, `Ctrl+Alt+←` / `→` snap left / right, `Ctrl+Alt+q` detaches.
 
 Exit/Restart/Shutdown live in the top-right **host-name menu** (`▾`): **Exit** detaches, **Restart** reloads the UI keeping apps alive, **Shutdown** stops everything. **Systems** cascades the machine switcher: click a saved machine to ssh into its tuiui session (its `✕` opens a confirm, with an opt-in toggle to also revoke this PC's SSH key on that host), or **+ Add Remote…** to set up a new one (Tab/↑↓ between fields, `←`/`→` picks the theme, Enter connects). Setup also copies your terminal's **terminfo** to the remote (so Ghostty/Kitty `TERM`s like `xterm-ghostty` don't break curses apps there — with an automatic `xterm-256color` fallback on every connect) and syncs your saved-systems list. Troubleshooting a switch: every step logs to `~/tuiui-debug.log` (open it in-app via launcher → tuiui → **Logs**, press `c` to copy it); `TUIUI_DEBUG=1` additionally prints the exact ssh/setup script before it runs.
 
@@ -64,9 +68,11 @@ Forget a shortcut? Press **`Ctrl+Space` then `?`** for the in-app cheatsheet.
 
 Set the grid (rows × columns), gap, and auto-tile from **Settings → Windows**.
 
+In the **Activity Monitor** (`Ctrl+Space` then `A`): `↑`/`↓` select an app, `Enter` or `k` kills it (confirm with `Enter`/`y`, cancel with `Esc`/`n`), `K` kills every exited app, `r` refreshes, `Esc` closes. From scripts: `tuiui ps --json` and `tuiui kill-app <app|all>`.
+
 In the **working-directory picker** (opens when launching a coding agent): `↑`/`↓` to move, `→`/`←` to expand/collapse, `n` to make a new folder, `.` to toggle hidden dirs, `Enter` to open there, `Esc` to cancel.
 
-In the **file manager** (launcher → **Files**): `↑`/`↓`/`←`/`→` move the cursor, `Enter` opens (folder → navigate, file → default app), `Backspace` goes up, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy/cut/paste, `Delete` moves to Trash (with confirm), `F2` renames, `Ctrl+N` makes a new folder, `1`/`2`/`3` switch icon/list/columns views, `Space` toggles the preview pane, `.` toggles hidden files, `Esc` closes. **Tabs:** `Ctrl+T` new, `Ctrl+W` close, `Tab` switch. **Get Info** (size, kind, Unix permissions, symlink target) is on the context menu. Click an entry to select, the toolbar `◂ ▸ ▲` to navigate, and the scroll wheel to move through long folders. Image folders show **thumbnails** in icon view on terminals with the Kitty graphics protocol.
+In the **file manager** (launcher → **Files**, or `tuiui msg '"OpenFileManager"'`): `↑`/`↓`/`←`/`→` move the cursor, `Enter` opens (folder → navigate, file → default app), `Backspace` goes up, `Ctrl+C`/`Ctrl+X`/`Ctrl+V` copy/cut/paste, `Delete` moves to Trash (with confirm), `F2` renames, `Ctrl+N` makes a new folder, `1`/`2`/`3` switch icon/list/columns views, `Space` toggles the preview pane, `.` toggles hidden files, `Esc` closes. **Tabs:** `Ctrl+T` new, `Ctrl+W` close, `Tab` switch. **Get Info** (size, kind, Unix permissions, symlink target) is on the context menu. Click an entry to select, the toolbar `◂ ▸ ▲` to navigate, and the scroll wheel to move through long folders. Image folders show **thumbnails** in icon view on terminals with the Kitty graphics protocol.
 
 On the **desktop** (the empty wallpaper): click an icon to select, **double-click to open** (folders → the file manager, files → their default app, pins → the app), **drag** an icon to rearrange it (snaps to a grid, position saved), and **right-click** an icon (open / rename / move to Trash) or the empty desktop (new folder / clean up). Icons come from your `~/Desktop` folder plus pinned shortcuts.
 
@@ -78,7 +84,7 @@ Requires a [Rust toolchain](https://rustup.rs).
 
 ### Install
 
-**Prebuilt binary** (macOS arm64/x86_64, Linux x86_64 — no Rust needed):
+**Prebuilt binary** (macOS arm64/x86_64, Linux x86_64/arm64, no Rust needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jaylfc/tuiui/main/install.sh | sh
@@ -121,8 +127,8 @@ tuiui kill               # stop the daemon and its apps
 Every tuiui instance lives in its own socket directory (`$XDG_RUNTIME_DIR/tuiui-<user>`), and the daemon and apphost it spawns carry that dir on their argv:
 
 ```
-tuiui --daemon --instance /run/user/1000/tuiui-jay
-tuiui --apphost --instance /run/user/1000/tuiui-jay
+tuiui --daemon --instance /run/user/1000/tuiui-<user>
+tuiui --apphost --instance /run/user/1000/tuiui-<user>
 ```
 
 The `--instance` tag is informational only (the parser ignores it), but it makes each instance's processes distinguishable in `ps`, so cleanup can target one seat without touching another. Never `pkill -f "~/.local/bin/tuiui --apphost"` -- every instance's processes look identical in `ps`, so a binary-path pattern can kill a real seat. Instead, run the cleanup against a scratch runtime dir:
@@ -185,7 +191,11 @@ tuiui text <app>  # print an app's scrollback as plain text (--from N --count N)
 tuiui view <app>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --resize fits its PTY to this terminal if no desktop window shows it
                  # --read-only watches without sending input or resizing (numeric id only)
-tuiui kill-app <app|all>  # kill one (or every) hosted app
+tuiui capture <app>  # print the last N lines of an app's screen (--lines N, --json)
+tuiui send <app> [--enter] [--keys] <text>  # type into an app (--keys reads names like C-c Up Enter)
+tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, same window
+tuiui kill-app <app|all>  # kill one hosted app (`all` reaps exited apps)
+tuiui version   # print the version (--json adds the protocol numbers)
 tuiui kill       # shut the daemon down (closes all windows)
 
 # Control a running desktop from any shell (also how the AI assistant drives it):
@@ -315,6 +325,7 @@ grid_rows = 2
 grid_cols = 3
 tile_gap = 0
 auto_tile = false
+page_keys_scroll = true   # PageUp/PageDown page an inline app's history (Settings → Windows)
 launch_maximized = false  # true = new windows open maximized (Settings → Windows)
 headless_size = "160x45"  # desktop size before any client attaches (COLSxROWS; cols 40-1000, rows 10-500)
 
@@ -385,16 +396,17 @@ The client<->daemon wire protocol is documented in [`docs/protocol.md`](docs/pro
 - **✅ Dock grouping + window rename + app badges:** same-app windows group into one pill with a colored letter badge; rename windows (double-click titlebar / `Ctrl+Space r`).
 - **✅ Bare-console mouse (Linux):** native `gpm` support for a mouse on a raw Linux VT (no GUI terminal needed).
 - **✅ Apphost as a service:** `tuiui service install` runs the apphost as a per-user service (launchd / systemd `--user` / `~/.profile` fallback) that auto-starts on login and restarts on crash; the macOS LaunchAgent also restores Keychain access (e.g. Claude Code login) inside tuiui.
-- **✅ Smart installs:** the store detects a missing toolchain (Go/Rust/Node/Python) before an install and offers to set it up first; a confirm dialog guards closing an app window (which ends its process).
+- **✅ Smart installs:** the store detects a missing toolchain (Go/Rust/Node/Python) before an install and offers to set it up first; a Detach / Kill / Cancel dialog guards closing an app window.
 - **✅ Terminal office suite:** word processor (`wordgrinder`), spreadsheets (`sheets`/`sc-im`/`visidata`), presentations (`slides`/`presenterm`), email (`himalaya`/`aerc`), calendar (`khal`/`calcure`), contacts (`khard`/`abook`), and notes (`nb`/`nap`) — all in the store.
 - **✅ Systems switcher:** power menu → Systems — saved machines with live ●/○ dots; Add Remote transfers SSH keys, installs tuiui + gpm + your terminal's terminfo on the remote, syncs the systems list, and connects; per-system themes; drop back to the local desktop when the remote session ends.
 - **✅ Clock + calendar:** date+time in the menubar; click for a month calendar with `◂ ▸` navigation and `khal` events.
 - **✅ Notifications:** background bell → dock attention dot + 🔔 tray popover (click to focus); apps' OSC-52 copies forwarded to the host clipboard.
 - **✅ Remote files:** browse saved systems over ssh in the file manager; copy between machines with Ctrl+C/Ctrl+V (background scp, `-3` for remote↔remote).
 - **✅ Logs viewer:** launcher → tuiui → Logs; `c` copies the log to the host clipboard via OSC 52.
-- **✅ Scrollback:** the mouse wheel pages back through any app window's history.
+- **✅ Scrollback:** the mouse wheel, or `PgUp`/`PgDn` on the focused app, pages back through any app window's history.
 - **✅ Versioned releases + update channels:** semver in `Cargo.toml`, a `CHANGELOG`, and a main/dev channel switcher in Settings → Updates (main installs prebuilt releases fast; dev builds from source).
 - **✅ AI assistant:** the ✦ chat panel/window — switchable between the opencode CLI (model-agnostic, MCP-extensible) and hermes (Settings → Assistant), the repo `agent/` briefing pack, desktop control via the `tuiui` CLI, cross-machine awareness.
+- **✅ Scripting CLI:** headless `start`, `launch` flags, `send`, `capture`, `text`, `wait`, `restart`, `view` (incl. `--read-only`), `open`/`attach --takeover`, and `ps --json` with names, cwd, agent state and the instance dir.
 - **Slice 6 — GUI/Wayland mode** (host real GUI apps; audio/video streaming to the client) — plus a parked idea: a fullscreen **browser PWA** of tuiui (multiple simultaneous frontends on one apphost).
 - **Slice 7 — Standalone "TUI-OS" app** (bundle a GPU terminal + tuiui into a fullscreen app).
 

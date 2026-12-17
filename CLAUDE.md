@@ -9,7 +9,7 @@ daemon/client socket, like a graphical tmux.
 
 ```sh
 cargo build           # MSRV: rust 1.95 (rust-version in Cargo.toml)
-cargo test            # 300+ tests; keep them green
+cargo test            # 600+ tests; keep them green
 cargo clippy --all-targets   # warning-clean; keep it that way
 ```
 
@@ -21,6 +21,14 @@ Clippy is currently warning-clean — keep it that way.
 `Cargo.toml` carries the semver version (currently 0.2.19); update `CHANGELOG.md`
 in the same commit as user-visible changes (roll `[Unreleased]` into a new
 `[x.y.z]` heading).
+
+**CHANGELOG rule:** every user- or operator-visible change ships its
+`CHANGELOG.md` `[Unreleased]` entry in the SAME PR, written for the person
+using it: what changed and where (setting, command, key), why, how (keyboard
+AND CLI/API path), upgrade and rollback notes, breaking changes under their own
+`### Breaking` heading, limitations and planned items never written as shipped.
+Group under Added/Changed/Fixed/Removed/Security/Deprecated. A one-line "fix
+bug" entry is a review block.
 
 **Releases are automated — cut one by merging a version bump.** Bump
 `Cargo.toml` + `Cargo.lock`, roll the CHANGELOG, open a PR, merge it.
@@ -78,7 +86,9 @@ real terminal              composites frames, routes input    survives UI reload
   Apps survive frontend reloads because this process never restarts. The
   emulator keeps 10k lines of scrollback; `AppInstance::scroll` moves the
   display offset and `snapshot()` reflects it automatically (the wheel routes
-  here via `ClientMsg::ScrollAt`).
+  here via `ClientMsg::ScrollAt`). Keyboard scrollback (PageUp/PageDown,
+  `page_keys_scroll`) is decided in `src/scrollkeys.rs` from the apphost's
+  real offset, `HostEvt::Frame.scroll_offset` (apphost proto v8).
 
 ## Key seams and conventions
 

@@ -142,10 +142,11 @@ Input:
 - `ScrollAt { p, lines }`: scroll the scrollback of the PTY window under `p`.
 
 Window ops:
-- `Launch { name, command, args, cwd }`: spawn a new PTY-backed app window.
-  `cwd` is optional (`#[serde(default)]`, an absolute path the child starts
-  in); senders that predate it omit it and the child starts in the default
-  directory.
+- `Launch { name, command, args, cwd, maximized }`: spawn a new PTY-backed
+  app window. `cwd` is optional (`#[serde(default)]`, an absolute path the
+  child starts in); senders that predate it omit it and the child starts in
+  the default directory. `maximized` (`#[serde(default)]`, false) opens the
+  window maximized whatever `launch_maximized` says.
 - `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
 - `SnapFocused(SnapZone)`: snap to a screen half.
 - `TileAll`, `ToggleAutoTile`: tile all windows / toggle auto-tile.
@@ -175,6 +176,18 @@ Widgets and panels:
   `DirPickerBackspace`: working-directory picker.
 - `DesktopChar(char)`, `DesktopBackspace`, `DesktopCommit`, `DesktopCancel`: desktop overlay.
 - `ToggleMenu`, `ToggleSpotlight`, `ToggleHelp`: launcher / spotlight / help.
+- `LauncherUp/Down/Left/Right`, `LauncherEnter`, `LauncherEsc`,
+  `LauncherChar(char)`, `LauncherBackspace`: navigate the open launcher menu
+  or type into spotlight.
+- `LogsUp/Down`, `LogsPageUp/PageDown`, `LogsCopy`, `LogsRefresh`,
+  `LogsClose`: the Logs viewer.
+- `ConfirmCloseYes`, `ConfirmCloseNo`: the close-window dialog's keyboard
+  answers. `ConfirmCloseYes` is Detach (the window is minimized, the app
+  keeps running); Kill has no message and is a click on the dialog's button.
+- `LaunchWarnYes`, `LaunchWarnNo`: launch or cancel an entry behind a warning.
+- `PowerFormChar(char)`, `PowerFormBackspace`, `PowerFormNext/Prev`,
+  `PowerFormLeft/Right`, `PowerFormCommit`, `PowerFormCancel`: the Systems
+  "Add Remote" form.
 - `SetTheme(String)`: apply and persist a theme by name.
 
 Lifecycle:
@@ -322,6 +335,16 @@ the next attach.
 focused app", `src/session.rs:ClientMsg`); the daemon forwards them straight to
 the focused app's PTY with no terminal-code translation on either side
 (`src/session.rs:apply`, `ClientMsg::Key` → `self.apphost.input(aid, &bytes)`).
+One exception: keyboard scrollback. Before forwarding, the daemon checks the
+bytes against the xterm page/navigation keys (`src/scrollkeys.rs:classify`:
+`ESC[5~`, `ESC[6~`, `ESC[5;2~`, `ESC[6;2~`, and Home/End in their `ESC[H`,
+`ESC[F`, `ESC[1~`/`ESC[7~`, `ESC[4~`/`ESC[8~` and `ESC O` forms). For an app
+on the main screen, PageUp/PageDown scroll its history instead of reaching
+it when `page_keys_scroll` is on (default), Shift+PageUp/PageDown always do,
+and Home/End jump to the top/bottom only while already scrolled back
+(`src/session.rs:page_key_scroll`, deciding from the apphost's
+`Frame.scroll_offset`, apphost proto v8). An app on the alternate screen
+(vim, less) always gets the bytes.
 
 The terminal client encodes keys with modifiers in `src/client.rs:encode_key`:
 `Char` + `Control` → `(c.to_ascii_uppercase() as u8).wrapping_sub(0x40)`
@@ -333,7 +356,10 @@ characters. Plain
 `Char` with no `Control` → UTF-8 bytes (`c.to_string().into_bytes()`), which
 also covers `Alt`+`Char` since `encode_key` only special-cases `Control` and
 ignores `Alt`; `Enter` → `\r`, `Backspace` → 0x7f, `Tab` → `\t`, `Esc` → 0x1b,
-arrow keys → CSI sequences, every other code → an empty vector. It is called
+arrow keys → CSI sequences (`ESC[A`..`ESC[D`), `Home` → `ESC[H`, `End` →
+`ESC[F`, `PageUp`/`PageDown` → `ESC[5~`/`ESC[6~` (with Shift:
+`ESC[5;2~`/`ESC[6;2~`), `Delete` → `ESC[3~`, `BackTab` (Shift+Tab) → `ESC[Z`,
+every other code → an empty vector. It is called
 from the key branch (`src/client.rs:run`, the non-ctrl-alt branch) and from the
 ctrl-alt fallback (`src/client.rs:run`, the `ctrl_alt` branch). Shift is already
 reflected in the character crossterm reports.
@@ -487,7 +513,7 @@ except `tuiui view`, which renders full-screen in the current one.
 - `tuiui kill`: stop the daemon and the apphost.
 
 **App targets.** Every command above that takes `<app>` (`text`, `capture`,
-`restart`, `send`, `kill-app`, `view`) accepts an app id or an app name, like a
+`restart`, `send`, `kill-app`, `view`, `wait`) accepts an app id or an app name, like a
 tmux target, because ids change when the app server restarts. The name is the
 `name` field of `tuiui ps --json`. Rules, in order: a target that parses as a
 number is an id, even if some app is named "5" (so numeric ids behave as they
@@ -510,7 +536,9 @@ hang.
 Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
 busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
 error or a missing terminal.
-`tuiui ps --json` prints `{"proto":N,"apps":[...]}`. Besides the existing keys
+`tuiui ps --json` prints `{"proto":N,"instance":DIR,"apps":[...]}`, where
+`instance` is this instance's socket directory (the same path its daemon and
+apphost carry on argv as `--instance <dir>`, so cleanup scripts can match it). Besides the existing keys
 (`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`, `rows`, `group`,
 `label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`)
 each row has `name`, the window label scripts should target (the label, else
@@ -540,6 +568,8 @@ to 2 seconds for it to exit. All of this happens under the host lock, so no
 connection sees the app as dead and the daemon's `reap_dead` does not close its
 window. Window metadata is untouched.
 
-`PROTO_VERSION` is 7 and `MIN_COMPAT` is unchanged: the daemon never sends
+`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 8: v8 adds
+`HostEvt::Frame.scroll_offset`, the app's real scrollback offset, read as 0
+by an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and
 never answers, so the CLI checks the roster `proto >= 7` before sending it.
