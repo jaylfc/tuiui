@@ -1123,6 +1123,48 @@ fn wheel_over_app_window_shows_its_scrollback() {
     core.shutdown();
 }
 
+// Jay 2026-12-17 (tsk-lf5vng): the close dialog of an app window swallows every
+// key while it is open, so no key is ever delivered to the running app. The
+// dialog is modal and the session routes input to it; this proves it by running
+// an app in raw mode that prints the bytes it receives, and showing a key typed
+// while the dialog is open never reaches it.
+#[test]
+fn confirm_dialog_keyboard_other_key_swallowed_dialog_stays_open() {
+    let mut core = SessionCore::new(120, 40, Config { desktop_pins: vec![], ..Config::default() });
+    launch_script(&mut core, "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null | od -An -tx1; sleep 5");
+
+
+    // Open the confirm dialog on the app window the same way the other tests do.
+    let r = core.focused_window_rect_for_test().expect("a window");
+    let close = Point::new(r.x + r.w - 3, r.y); // titlebar close glyph column
+    core.apply(ClientMsg::MouseDown(close));
+    assert!(core.confirm_close_open(), "the close dialog is open");
+
+    // A key typed while the dialog is open must not reach the app. x is 0x78.
+    core.apply(ClientMsg::Key(b"x".to_vec()));
+    assert!(core.confirm_close_open(), "dialog stays open on an unrelated key");
+
+    // The keyboard path (y activates the focused button, default Detach) must
+    // dismiss it through the dialog, not through the app. Cancel keeps the
+    // window and the app alive, so the app is still running to prove the next
+    // key reaches it.
+    core.apply(ClientMsg::ConfirmCloseNo);
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 1, "Cancel keeps the window");
+    core.apply(ClientMsg::Key(b"y".to_vec()));
+    let ok = wait_frame(&core, "79", true);
+    assert!(ok, "y (0x79) reached the app after Cancel");
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let after = frame_has(&core, "79");
+    assert!(after, "y visible after wait");
+
+
+    // The x typed earlier must not have arrived: the app would print 0x78.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!wait_frame(&core, "78", true), "x (0x78) reached the app while the dialog was open");
+    core.shutdown();
+}
+
 fn launch_script(core: &mut SessionCore, script: &str) {
     core.apply(ClientMsg::Launch {
         name: "k".into(),

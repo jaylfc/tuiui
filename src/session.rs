@@ -1664,6 +1664,18 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.wm.focused().and_then(|id| self.wm.get(id)).map(|w| w.rect)
     }
 
+    /// The window id that holds focus, for tests.
+    #[doc(hidden)]
+    pub fn focused_window_id_for_test(&self) -> Option<WindowId> { self.wm.focused() }
+
+    /// Close the focused window (used by tests that need a non-key dismiss).
+    #[doc(hidden)]
+    pub fn close_focused_for_test(&mut self) {
+        if let Some(id) = self.wm.focused() {
+            self.close(id, CloseCause::ConfirmClick);
+        }
+    }
+
     /// Return the screen-space hit regions for every dock pill.
     ///
     /// Each tuple is `(pill_index, Rect)` where the rect is a 1-row slice on the
@@ -1861,7 +1873,9 @@ or a remote-side error — its authorized_keys was left untouched)",
                         }
                         self.last_app_input.insert(aid, std::time::Instant::now());
                         let bytes = crate::paste::prepare_paste(&bytes, self.apphost.bracketed_paste(aid));
+                        let n = bytes.len();
                         self.apphost.input(aid, &bytes);
+                        crate::dbg_log(&format!("Key to app {aid:?}: {:?} ({} bytes)", String::from_utf8_lossy(&bytes), n));
                     }
                 }
             }
