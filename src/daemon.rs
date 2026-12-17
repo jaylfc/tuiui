@@ -12,11 +12,13 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::protocol::{daemon_ctl_path, server_argv, socket_dir, socket_path, FrameMsg};
 use crate::session::{ClientMsg, SessionCore};
+use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event};
 use std::fs::Permissions;
 use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -32,6 +34,12 @@ const CTL_NONE: u8 = 0;
 const CTL_SHUTDOWN: u8 = 1;
 const CTL_RELOAD: u8 = 2;
 
+/// Message from the socket watcher thread to the main loop.
+enum WatcherMsg {
+    /// The socket directory was recreated; rebind the sockets.
+    RebindSockets,
+}
+
 /// Run the daemon event loop until `tuiui kill` (or a fatal socket error).
 pub fn run() -> std::io::Result<()> {
     crate::dbg_init();
@@ -44,30 +52,24 @@ pub fn run() -> std::io::Result<()> {
         return Err(e);
     }
 
-    let path = socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    // Bind the main and control sockets.
+    let (mut listener, mut ctl_listener) = bind_sockets(&dir)?;
 
-    // Out-of-band control socket so `tuiui kill` / `tuiui reload` are honored even
-    // while a client is attached (the client socket is served serially, so a
-    // control message there would queue behind the attached client forever). A
-    // listener thread reads Shutdown/Reload and flips this shared flag, which the
-    // render loop polls each tick.
+    // Start the socket watcher thread. It watches the parent directory (XDG_RUNTIME_DIR)
+    // for deletion/recreation of our socket directory.
+    let (watcher_tx, watcher_rx) = mpsc::channel::<WatcherMsg>();
+    let _watcher_thread = spawn_socket_watcher(&dir, watcher_tx);
+
     let ctl_path = daemon_ctl_path();
-    let _ = std::fs::remove_file(&ctl_path);
     let ctl = Arc::new(AtomicU8::new(CTL_NONE));
     let ctl_queue: CtlQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
     // Whether a desktop client is attached right now (answered on the control
     // socket so a second `tuiui attach` can refuse / take over instead of hanging).
     let attached = Arc::new(AtomicBool::new(false));
-    if let Ok(ctl_listener) = UnixListener::bind(&ctl_path) {
-        let _ = std::fs::set_permissions(&ctl_path, Permissions::from_mode(0o600));
-        let ctl_flag = Arc::clone(&ctl);
-        let queue = Arc::clone(&ctl_queue);
-        let attached = Arc::clone(&attached);
-        std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached));
-    }
+    let ctl_flag = Arc::clone(&ctl);
+    let queue = Arc::clone(&ctl_queue);
+    let attached_clone = Arc::clone(&attached);
+    std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached_clone));
 
     let cfg = Config::load();
     crate::theme::set(&cfg.theme);
@@ -127,7 +129,54 @@ pub fn run() -> std::io::Result<()> {
     // socket (a no-op connection) to wake this accept — see `main.rs`. Either way
     // we re-check the control flag on each wake.
     let mut reloading = false;
-    for stream in listener.incoming() {
+    // Use a non-blocking accept loop with a timeout so we can check the watcher channel.
+    listener.set_nonblocking(true)?;
+    let mut last_socket_check = std::time::Instant::now();
+    loop {
+        // Check for socket rebind request from the watcher thread.
+        if watcher_rx.try_recv().is_ok() {
+            crate::dbg_log("daemon: socket directory recreated, rebinding sockets");
+            match rebind_sockets(&dir, &mut listener, &mut ctl_listener) {
+                Ok(()) => {
+                    crate::dbg_log("daemon: sockets rebound successfully");
+                    // Restart the control socket thread with the new listener.
+                    let ctl_path = daemon_ctl_path();
+                    let ctl_flag = Arc::clone(&ctl);
+                    let queue = Arc::clone(&ctl_queue);
+                    let attached_clone = Arc::clone(&attached);
+                    std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached_clone));
+                }
+                Err(e) => {
+                    crate::dbg_log(&format!("daemon: failed to rebind sockets: {e}"));
+                }
+            }
+        }
+
+        // Periodically check if our socket files still exist (e.g. XDG_RUNTIME_DIR
+        // was recreated by logind). If they're gone, rebind them.
+        if last_socket_check.elapsed() >= Duration::from_secs(1) {
+            last_socket_check = std::time::Instant::now();
+            let path = socket_path();
+            let ctl_path = daemon_ctl_path();
+            if !path.exists() || !ctl_path.exists() {
+                crate::dbg_log("daemon: socket files missing, rebinding");
+                match rebind_sockets(&dir, &mut listener, &mut ctl_listener) {
+                    Ok(()) => {
+                        crate::dbg_log("daemon: sockets rebound successfully");
+                        // Restart the control socket thread with the new listener.
+                        let ctl_path = daemon_ctl_path();
+                        let ctl_flag = Arc::clone(&ctl);
+                        let queue = Arc::clone(&ctl_queue);
+                        let attached_clone = Arc::clone(&attached);
+                        std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached_clone));
+                    }
+                    Err(e) => {
+                        crate::dbg_log(&format!("daemon: failed to rebind sockets: {e}"));
+                    }
+                }
+            }
+        }
+
         let ctl_handled = apply_ctl(&ctl, &ctl_queue, &mut core);
         // Headless launches (`tuiui launch` with no client) create windows here;
         // push their meta to the apphost now, since the per-frame sync only
@@ -137,17 +186,29 @@ pub fn run() -> std::io::Result<()> {
         if ctl_handled {
             // A control message arrived while unattached; this stream is the wake
             // poke. Don't serve it as a client.
-        } else if let Some(stream) = stream.ok().filter(|s| crate::peercred::check_or_log(s, "daemon")) {
-            // A detach queued while nobody was attached (a late takeover) must
-            // not bounce the client that is attaching now.
-            core.clear_quit();
-            attached.store(true, Ordering::SeqCst);
-            serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue);
-            attached.store(false, Ordering::SeqCst);
-            // A CLI that saw us attached skipped its wake poke; apply anything
-            // it queued now rather than waiting for the next connection.
-            apply_ctl(&ctl, &ctl_queue, &mut core);
-            core.sync_app_meta();
+        } else {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if crate::peercred::check_or_log(&stream, "daemon") {
+                        // A detach queued while nobody was attached (a late takeover) must
+                        // not bounce the client that is attaching now.
+                        core.clear_quit();
+                        attached.store(true, Ordering::SeqCst);
+                        serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue);
+                        attached.store(false, Ordering::SeqCst);
+                        // A CLI that saw us attached skipped its wake poke; apply anything
+                        // it queued now rather than waiting for the next connection.
+                        apply_ctl(&ctl, &ctl_queue, &mut core);
+                        core.sync_app_meta();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // No connection ready, continue loop.
+                }
+                Err(e) => {
+                    crate::dbg_log(&format!("daemon: accept error: {e}"));
+                }
+            }
         }
         core.clear_quit();
         if core.shutdown_requested() {
@@ -157,9 +218,10 @@ pub fn run() -> std::io::Result<()> {
             reloading = true;
             break;
         }
+        std::thread::sleep(Duration::from_millis(16));
     }
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&ctl_path);
+    let _ = std::fs::remove_file(socket_path());
+    let _ = std::fs::remove_file(daemon_ctl_path());
     if !reloading {
         core.shutdown(); // full stop: kills apps + tells the apphost to exit
     } else {
@@ -168,6 +230,101 @@ pub fn run() -> std::io::Result<()> {
     // On reload we just drop `core` (its RemoteAppHost disconnects); the apphost
     // keeps running so the next frontend can restore the apps.
     Ok(())
+}
+
+/// Bind the main daemon socket and the control socket in `dir`.
+/// Returns (main_listener, control_listener).
+fn bind_sockets(dir: &Path) -> std::io::Result<(UnixListener, UnixListener)> {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+
+    let ctl_path = daemon_ctl_path();
+    let _ = std::fs::remove_file(&ctl_path);
+    let ctl_listener = UnixListener::bind(&ctl_path)?;
+    std::fs::set_permissions(&ctl_path, Permissions::from_mode(0o600))?;
+
+    Ok((listener, ctl_listener))
+}
+
+/// Rebind the sockets after the socket directory was recreated.
+/// Takes the existing listeners by mutable reference and replaces them.
+fn rebind_sockets(
+    dir: &Path,
+    listener: &mut UnixListener,
+    ctl_listener: &mut UnixListener,
+) -> std::io::Result<()> {
+    // Ensure the directory exists with correct permissions.
+    crate::protocol::ensure_private_dir(dir)?;
+
+    // Bind new sockets.
+    let (new_listener, new_ctl_listener) = bind_sockets(dir)?;
+
+    // Replace the old listeners.
+    *listener = new_listener;
+    *ctl_listener = new_ctl_listener;
+
+    // Set non-blocking on the new main listener.
+    listener.set_nonblocking(true)?;
+
+    Ok(())
+}
+
+/// Spawn a thread that watches the parent directory of `socket_dir` for
+/// deletion/recreation of our socket directory.
+fn spawn_socket_watcher(socket_dir: &Path, tx: mpsc::Sender<WatcherMsg>) -> std::thread::JoinHandle<()> {
+    let socket_dir = socket_dir.to_path_buf();
+    let parent_dir = socket_dir.parent().map(PathBuf::from);
+    let our_dir_name = socket_dir.file_name().map(|s| s.to_os_string());
+
+    std::thread::spawn(move || {
+        let (parent_dir, our_dir_name) = match (parent_dir, our_dir_name) {
+            Some((p, n)) => (p, n),
+            None => {
+                crate::dbg_log("daemon: cannot determine parent dir for socket watcher");
+                return;
+            }
+        };
+
+        let mut watcher = match RecommendedWatcher::new(
+            move |res: Result<Event, notify::Error>| {
+                if let Ok(event) = res {
+                    // Check if the event concerns our socket directory.
+                    // We care about Create(Folder) and Remove(Folder) events.
+                    let is_create_folder = matches!(event.kind, EventKind::Create(event::CreateKind::Folder));
+                    let is_remove_folder = matches!(event.kind, EventKind::Remove(event::RemoveKind::Folder));
+                    if is_create_folder || is_remove_folder {
+                        for path in &event.paths {
+                            if path.file_name() == Some(&our_dir_name) {
+                                // Our socket directory was created or removed.
+                                // We only care about creation (recreation after removal).
+                                if path.exists() && path.is_dir() {
+                                    let _ = tx.send(WatcherMsg::RebindSockets);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            NotifyConfig::default(),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                crate::dbg_log(&format!("daemon: failed to create socket watcher: {e}"));
+                return;
+            }
+        };
+
+        if let Err(e) = watcher.watch(&parent_dir, RecursiveMode::NonRecursive) {
+            crate::dbg_log(&format!("daemon: failed to watch parent dir {}: {e}", parent_dir.display()));
+            return;
+        }
+
+        // Keep the watcher alive by parking the thread.
+        // The watcher runs its callbacks on a background thread.
+        std::thread::park();
+    })
 }
 
 /// Ensure the apphost process is running and return a connected handle. Spawns

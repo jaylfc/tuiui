@@ -67,31 +67,71 @@ pub fn run() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Rebind the apphost socket if it's gone (e.g. XDG_RUNTIME_DIR was recreated).
+fn rebind_apphost_socket(listener: &mut UnixListener, path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        crate::protocol::ensure_private_dir(parent)?;
+    }
+    let _ = std::fs::remove_file(path);
+    let new_listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    *listener = new_listener;
+    Ok(())
+}
+
 /// Accept frontends on `listener` (bound at `path`) until one sends
 /// `Shutdown`, serving each on its own thread. Returns once shut down; the
 /// caller kills the apps.
 pub fn serve(listener: UnixListener, path: &Path, local: &SharedHost) {
     let shutdown = Arc::new(AtomicBool::new(false));
-    for stream in listener.incoming() {
+    let mut listener = listener;
+    let mut last_socket_check = std::time::Instant::now();
+    listener.set_nonblocking(true).ok();
+    loop {
         if shutdown.load(Ordering::SeqCst) {
             break; // woken by the thread that saw Shutdown
         }
-        let Ok(stream) = stream else { continue };
-        if !crate::peercred::check_or_log(&stream, "apphost") {
-            continue;
-        }
-        let local = Arc::clone(local);
-        let flag = Arc::clone(&shutdown);
-        let wake_path = path.to_path_buf();
-        std::thread::spawn(move || {
-            serve_frontend(&local, stream, &flag);
-            if flag.load(Ordering::SeqCst) {
-                // Unblock the accept loop so it sees the flag and exits.
-                let _ = UnixStream::connect(&wake_path);
-            } else {
-                crate::dbg_log("apphost: frontend detached; apps stay alive");
+
+        // Periodically check if our socket file still exists (e.g. XDG_RUNTIME_DIR
+        // was recreated by logind). If it's gone, rebind it.
+        if last_socket_check.elapsed() >= Duration::from_secs(1) {
+            last_socket_check = std::time::Instant::now();
+            if !path.exists() {
+                crate::dbg_log("apphost: socket file missing, rebinding");
+                if let Err(e) = rebind_apphost_socket(&mut listener, path) {
+                    crate::dbg_log(&format!("apphost: failed to rebind socket: {e}"));
+                } else {
+                    crate::dbg_log("apphost: socket rebound successfully");
+                }
             }
-        });
+        }
+
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if !crate::peercred::check_or_log(&stream, "apphost") {
+                    continue;
+                }
+                let local = Arc::clone(local);
+                let flag = Arc::clone(&shutdown);
+                let wake_path = path.to_path_buf();
+                std::thread::spawn(move || {
+                    serve_frontend(&local, stream, &flag);
+                    if flag.load(Ordering::SeqCst) {
+                        // Unblock the accept loop so it sees the flag and exits.
+                        let _ = UnixStream::connect(&wake_path);
+                    } else {
+                        crate::dbg_log("apphost: frontend detached; apps stay alive");
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // No connection ready, continue loop.
+            }
+            Err(e) => {
+                crate::dbg_log(&format!("apphost: accept error: {e}"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
     }
 }
 

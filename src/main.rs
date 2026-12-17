@@ -230,10 +230,16 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     // Fail fast, with the usual wording, when no daemon answers.
     match UnixStream::connect(tuiui::protocol::daemon_ctl_path()) {
         Ok(s) => bound(&s),
-        Err(_) => {
-            eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            // Check if the daemon is still running but its sockets are gone.
+            if let Some(msg) = check_daemon_socket_gone() {
+                eprintln!("tuiui: {msg}");
+            } else {
+                eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+            }
             std::process::exit(1);
         }
+        Err(e) => return Err(e),
     }
     wait_apphost(std::time::Instant::now() + Duration::from_secs(3));
     let (_, before) = fetch_app_list()?;
@@ -291,7 +297,12 @@ fn ctl(msg: &tuiui::session::ClientMsg) -> std::io::Result<()> {
     if send_control(msg)? {
         println!("tuiui: sent");
     } else {
-        eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        // Check if the daemon is still running but its sockets are gone.
+        if let Some(msg) = check_daemon_socket_gone() {
+            eprintln!("tuiui: {msg}");
+        } else {
+            eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        }
         std::process::exit(1);
     }
     Ok(())
@@ -352,7 +363,12 @@ fn attach(spawn_if_missing: bool, takeover: bool) -> std::io::Result<()> {
         }
         if UnixStream::connect(&path).is_err() {
             if !spawn_if_missing {
-                eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+                // Check if the daemon is still running but its sockets are gone.
+                if let Some(msg) = check_daemon_socket_gone() {
+                    eprintln!("tuiui: {msg}");
+                } else {
+                    eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+                }
                 return Ok(());
             }
             spawn_daemon()?;
@@ -565,6 +581,17 @@ fn start(rest: &[String]) -> std::io::Result<()> {
         note_size(&size);
         return Ok(());
     }
+    // If attach_status returns None, the daemon might still be running but its
+    // sockets are gone (e.g. XDG_RUNTIME_DIR was recreated). Check for this case.
+    if let Some(msg) = check_daemon_socket_gone() {
+        if json {
+            put_line(&format!("{{\"started\":false,\"running\":true,\"note\":\"{msg}\"}}"))?;
+        } else {
+            put_line(&format!("tuiui: {msg}"))?;
+        }
+        note_size(&size);
+        return Ok(());
+    }
     match spawn_daemon_sized(size.as_deref()) {
         Ok(Spawned::Started) => say(true, "tuiui: started"),
         Ok(Spawned::ApphostSlow) => {
@@ -735,11 +762,69 @@ fn attach_status() -> Option<bool> {
     serde_json::from_slice::<serde_json::Value>(line.trim_ascii()).ok()?.get("attached")?.as_bool()
 }
 
+/// Check if a daemon process is running for the current socket directory.
+/// Returns the PID if found.
+fn find_daemon_pid() -> Option<u32> {
+    let instance_dir = tuiui::protocol::socket_dir().to_string_lossy().to_string();
+    // Look for a process with `--instance <instance_dir>` in its command line.
+    // Use `ps` to list all processes and grep for our instance.
+    let output = std::process::Command::new("ps")
+        .args(["-eo", "pid,args"])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if line.contains("--daemon") && line.contains(&instance_dir) {
+            // Extract PID from the first column.
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pid_str) = parts.first() {
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Check if the apphost socket exists but the daemon's control socket is gone,
+/// indicating the runtime dir was recreated. If so, check for a live daemon
+/// and return a helpful message.
+fn check_daemon_socket_gone() -> Option<String> {
+    let apphost_path = tuiui::protocol::apphost_socket_path();
+    let daemon_ctl_path = tuiui::protocol::daemon_ctl_path();
+    let daemon_path = tuiui::protocol::socket_path();
+
+    // If apphost socket exists but daemon sockets don't, the daemon might still
+    // be running but its sockets were lost.
+    if apphost_path.exists() && (!daemon_path.exists() || !daemon_ctl_path.exists()) {
+        if let Some(pid) = find_daemon_pid() {
+            return Some(format!(
+                "daemon running (pid {pid}) but its socket is gone; run `tuiui reload`"
+            ));
+        }
+    }
+    // Also check if no sockets exist at all but daemon process is running.
+    if !apphost_path.exists() && !daemon_path.exists() && !daemon_ctl_path.exists() {
+        if let Some(pid) = find_daemon_pid() {
+            return Some(format!(
+                "daemon running (pid {pid}) but all sockets are gone; run `tuiui reload`"
+            ));
+        }
+    }
+    None
+}
+
 /// Tell a running daemon to reload its frontend (apps keep running via the
 /// apphost). An attached client reconnects on its own.
 fn reload() -> std::io::Result<()> {
     if !send_control(&tuiui::session::ClientMsg::Reload)? {
-        eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        // Check if the daemon is still running but its sockets are gone.
+        if let Some(msg) = check_daemon_socket_gone() {
+            eprintln!("tuiui: {msg}");
+        } else {
+            eprintln!("tuiui: no daemon running (start it with `tuiui`)");
+        }
         std::process::exit(1);
     }
     // An attached client respawns the daemon on its own. Headless (`tuiui
@@ -778,7 +863,12 @@ fn kill() -> std::io::Result<()> {
     if send_control(&tuiui::session::ClientMsg::Shutdown)? {
         println!("tuiui: shutdown requested");
     } else {
-        println!("tuiui: no daemon running");
+        // Check if the daemon is still running but its sockets are gone.
+        if let Some(msg) = check_daemon_socket_gone() {
+            println!("tuiui: {msg}");
+        } else {
+            println!("tuiui: no daemon running");
+        }
     }
     // Also stop the apphost directly. When a daemon is attached it shuts the
     // apphost down in-band; this covers the case where the apphost is running
@@ -831,10 +921,19 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
     // changes as the apphost grows new fields).
     const LIST_APPS_MIN_PROTO: u32 = 2;
     let path = tuiui::protocol::apphost_socket_path();
-    let s = UnixStream::connect(&path).unwrap_or_else(|_| {
-        eprintln!("tuiui: no apphost running (start it with `tuiui`)");
-        std::process::exit(1);
-    });
+    let s = match UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            // Check if the daemon is still running but its sockets are gone.
+            if let Some(msg) = check_daemon_socket_gone() {
+                eprintln!("tuiui: {msg}");
+            } else {
+                eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+            }
+            std::process::exit(1);
+        }
+        Err(e) => return Err(e),
+    };
     // The apphost sends a Roster on every accepted connection before it
     // processes any commands. Read it first so we can:
     //   1. Bail out cleanly against a pre-v2 apphost (one that doesn't
@@ -1038,7 +1137,12 @@ impl HostConn {
         let s = match UnixStream::connect(tuiui::protocol::apphost_socket_path()) {
             Ok(s) => s,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
-                eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+                // Check if the daemon is still running but its sockets are gone.
+                if let Some(msg) = check_daemon_socket_gone() {
+                    eprintln!("tuiui: {msg}");
+                } else {
+                    eprintln!("tuiui: no apphost running (start it with `tuiui`)");
+                }
                 std::process::exit(1);
             }
             Err(e) => return Err(e),
