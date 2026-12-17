@@ -10,7 +10,7 @@ Upgrade notes for this release:
 - Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
 - Several fixes below live in the **app server** (apphost, apphost protocol v8) and only take effect once it is restarted: run `tuiui kill`, then `tuiui` (or `tuiui start` for a headless seat). **This closes every running app**, so save your work first. `MIN_COMPAT` is unchanged, so nothing forces this restart: an older app server keeps working with the new UI, it just lacks those fixes. Entries that need it say so.
 - The desktop key-encoder fix lives in the **client** you attached with: after `tuiui reload`, detach (`Ctrl+Space` then `q`) and run `tuiui` again so the new binary is the one reading your keys.
-- Roll back by reinstalling the previous release: `cargo install --git https://github.com/jaylfc/tuiui --tag v0.2.19 --force` (or download the 0.2.19 binary from its GitHub Release), then `tuiui reload`.
+- Roll back by reinstalling the previous release over the binary you run (`command -v tuiui`): download the 0.2.19 binary from its GitHub Release into that directory, or `cargo install --git https://github.com/jaylfc/tuiui --tag v0.2.19 --root ~/.local --force` for the default `~/.local/bin` (cargo appends `/bin` to `--root`; without it the build lands in `~/.cargo/bin`), then `tuiui reload`.
 
 ### Breaking
 - **Enter / `y` in the close-window dialog no longer kills the app; it detaches.** Before, the titlebar ✕ dialog's keyboard confirm closed the window and killed the app. Now the keyboard default is Detach: the window is minimized and the app keeps running. If you relied on ✕ then Enter to end an app, click **Kill** instead, or use the Activity Monitor (`Ctrl+Space` then `A`, select the app, `Enter`, confirm with `Enter`) or `tuiui kill-app <app>`. Why: a reflexive Enter used to destroy a running agent session with no way back.
@@ -22,7 +22,7 @@ Upgrade notes for this release:
 - **Instance tags on server processes.** Why: cleanup scripts that matched tuiui processes by binary path could kill a real seat. What: every spawned daemon and app server carries `--instance <socket-dir>` on its command line (informational, the parser ignores it), and `tuiui ps --json` reports the same dir as top-level `instance`. How: stop a scratch instance with `XDG_RUNTIME_DIR=<scratch> tuiui kill`, and match stragglers on the whole command line; see README, Scripting.
 
 ### Changed
-- **The close-window dialog offers Detach, Kill or Cancel.** Where: clicking an app window's titlebar ✕. How: Detach (the default: `Enter` or `y`, or click) minimizes the window and keeps the app running; Kill (click) closes the window and kills the app; Cancel (`Esc`, `n`, or click) does nothing. Built-in panels (Store, Settings, Files) still close at once. See Breaking above for the keyboard change. Limitation: Kill has no keyboard path in the dialog yet; from the keyboard use the Activity Monitor or `tuiui kill-app <app>`.
+- **The close-window dialog offers Detach, Kill or Cancel.** Where: clicking an app window's titlebar ✕. How: Detach (the default: `Enter` or `y`, or click) minimizes the window and keeps the app running; Kill (click) closes the window and kills the app; Cancel (`Esc`, `n`, or click) does nothing. Built-in panels (Store, Settings, Files) still close at once. See Breaking above for the keyboard change. Upgrade: the dialog is part of the UI, so it takes effect on `tuiui reload`; no app server restart. Limitation: Kill has no keyboard path in the dialog yet; from the keyboard use the Activity Monitor or `tuiui kill-app <app>`.
 
 ### Fixed
 - **A vanished window can now be explained from the log.** Why: windows that disappeared left no trace of whether a click or the app exiting closed them. What: every window close writes one line to `~/tuiui-debug.log` with its cause, e.g. `close window WindowId(1) cause=confirm-click` (Kill clicked), `cause=panel`, or `cause=app-exited cmd=claude`. Detach is logged separately (`detach window ... (minimized, app kept)`) and is not a close. Read it in-app via launcher → tuiui → Logs (`c` copies it).
@@ -38,7 +38,7 @@ Upgrade notes for this release:
 
 ## [0.2.19] - 2026-12-16
 
-Upgrade: update from **Settings → Updates**, then `tuiui reload`; apps keep running. The `tuiui send` fix is partly in the app server and is complete only after it is restarted (`tuiui kill`, then `tuiui`; this closes running apps). Roll back with `cargo install --git https://github.com/jaylfc/tuiui --tag v0.2.18 --force`, then `tuiui reload`.
+Upgrade: update from **Settings → Updates**, then `tuiui reload`; apps keep running. The `tuiui send` fix is partly in the app server and is complete only after it is restarted (`tuiui kill`, then `tuiui`; this closes running apps). Roll back by putting the 0.2.18 binary where `command -v tuiui` points (its GitHub Release, or `cargo install --git https://github.com/jaylfc/tuiui --tag v0.2.18 --root ~/.local --force` for the default `~/.local/bin`), then `tuiui reload`.
 
 ### Added
 

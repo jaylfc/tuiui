@@ -513,7 +513,7 @@ except `tuiui view`, which renders full-screen in the current one.
 - `tuiui kill`: stop the daemon and the apphost.
 
 **App targets.** Every command above that takes `<app>` (`text`, `capture`,
-`restart`, `send`, `kill-app`, `view`) accepts an app id or an app name, like a
+`restart`, `send`, `kill-app`, `view`, `wait`) accepts an app id or an app name, like a
 tmux target, because ids change when the app server restarts. The name is the
 `name` field of `tuiui ps --json`. Rules, in order: a target that parses as a
 number is an id, even if some app is named "5" (so numeric ids behave as they
