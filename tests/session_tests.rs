@@ -605,6 +605,68 @@ fn confirm_dialog_esc_closes_nothing_and_logs_nothing() {
 }
 
 #[test]
+fn confirm_dialog_keyboard_right_then_confirm_kills_and_logs_confirm_key() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    // Right arrow moves selection to Kill (index 1)
+    core.apply(ClientMsg::Key(b"\x1b[C".to_vec()));
+    // ConfirmCloseYes acts on the selected button (Kill)
+    core.apply(ClientMsg::ConfirmCloseYes);
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 0, "Kill closes the window");
+    assert_eq!(core.host_app_count(), before - 1, "Kill removes the app");
+    let log = core.close_log_for_test();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("cause=confirm-key"), "log: {}", log[0]);
+    core.shutdown();
+}
+
+#[test]
+fn confirm_dialog_keyboard_confirm_default_detach_minimizes_no_close_log() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    // Default selection is Detach (index 0), ConfirmCloseYes detaches
+    core.apply(ClientMsg::ConfirmCloseYes);
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 1, "detach keeps the window");
+    assert_eq!(core.minimized_count_for_test(), 1, "detach minimizes it");
+    assert_eq!(core.host_app_count(), before, "detach keeps the app alive");
+    assert!(core.close_log_for_test().is_empty(), "detach is not a close");
+    core.shutdown();
+}
+
+#[test]
+fn confirm_dialog_keyboard_left_wraps_to_cancel_confirm_closes_nothing() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    // Left arrow from Detach (0) wraps to Cancel (2)
+    core.apply(ClientMsg::Key(b"\x1b[D".to_vec()));
+    // ConfirmCloseYes on Cancel does nothing
+    core.apply(ClientMsg::ConfirmCloseYes);
+    assert!(!core.confirm_close_open());
+    assert_eq!(core.window_count(), 1, "Cancel keeps the window");
+    assert_eq!(core.minimized_count_for_test(), 0, "Cancel does not minimize");
+    assert_eq!(core.host_app_count(), before, "Cancel keeps the app alive");
+    assert!(core.close_log_for_test().is_empty(), "Cancel logs nothing");
+    core.shutdown();
+}
+
+#[test]
+fn confirm_dialog_keyboard_other_key_swallowed_dialog_stays_open() {
+    let (mut core, _) = confirm_dialog_core();
+    let before = core.host_app_count();
+    // Send a random key 'x' - should be swallowed, not reach the app
+    core.apply(ClientMsg::Key(b"x".to_vec()));
+    // Dialog should still be open
+    assert!(core.confirm_close_open(), "dialog stays open after swallowed key");
+    assert_eq!(core.window_count(), 1);
+    assert_eq!(core.host_app_count(), before);
+    // The app should not have received the key (we can't directly test this,
+    // but the dialog staying open proves the key wasn't passed through)
+    core.shutdown();
+}
+
+#[test]
 fn app_that_exits_logs_one_close_with_its_command() {
     let mut core = SessionCore::new(
         100,

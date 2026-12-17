@@ -124,6 +124,12 @@ pub struct Flags {
     /// The confirm-close dialog is open; the client routes Enter/Esc and y/n to
     /// it (confirm / cancel) instead of the focused app.
     pub confirm_close: bool,
+    /// The daemon understands navigation keys (Left/Right/Tab/BackTab) while the
+    /// confirm-close dialog is open. An old daemon omits this field (defaults to
+    /// false), so the client must not send navigation keys that would be typed
+    /// into the app behind the dialog.
+    #[serde(default)]
+    pub confirm_close_nav: bool,
     /// The launch-warning dialog is open (launching an app entry flagged
     /// `warn`); the client routes Enter/Esc and y/n to it (launch / cancel).
     pub launch_warn: bool,

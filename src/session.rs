@@ -151,6 +151,8 @@ impl WinContent {
 pub enum CloseCause {
     /// Kill clicked in the confirm-close dialog.
     ConfirmClick,
+    /// Kill confirmed via keyboard (Enter on Kill button) in the confirm-close dialog.
+    ConfirmKey,
     /// The app's process exited on its own.
     AppExited,
     /// A built-in panel (Store, Settings, File Manager, Logs, Activity) closed.
@@ -162,6 +164,7 @@ impl CloseCause {
     pub fn token(self) -> &'static str {
         match self {
             CloseCause::ConfirmClick => "confirm-click",
+            CloseCause::ConfirmKey => "confirm-key",
             CloseCause::AppExited => "app-exited",
             CloseCause::Panel => "panel",
         }
@@ -1853,6 +1856,23 @@ or a remote-side error — its authorized_keys was left untouched)",
                 self.handle_mouse(MouseKind::Up, p);
             }
             ClientMsg::Key(bytes) => {
+                // If the confirm-close dialog is open, handle navigation keys here
+                // BEFORE any app routing. Right/Tab -> select_next, Left/BackTab -> select_prev.
+                // Any other key is swallowed (never typed into the app while modal is open).
+                if self.confirm_close.is_open() {
+                    match bytes.as_slice() {
+                        b"\x1b[C" | b"\t" => { // Right arrow or Tab
+                            self.confirm_close.select_next();
+                        }
+                        b"\x1b[D" | b"\x1b[Z" => { // Left arrow or BackTab (Shift+Tab)
+                            self.confirm_close.select_prev();
+                        }
+                        _ => {
+                            // Swallow all other keys while the modal is open.
+                        }
+                    }
+                    return;
+                }
                 if let Some(id) = self.wm.focused() {
                     if let Some(WinContent::App(aid)) = self.contents.get(&id) {
                         let aid = *aid;
@@ -2288,8 +2308,12 @@ or a remote-side error — its authorized_keys was left untouched)",
                 self.rename = None;
             }
             ClientMsg::ConfirmCloseYes => {
-                if let Some(id) = self.confirm_close.confirm() {
-                    self.detach(id);
+                if let Some(action) = self.confirm_close.confirm() {
+                    match action {
+                        CloseAction::Detach(id) => self.detach(id),
+                        CloseAction::Kill(id) => self.close(id, CloseCause::ConfirmKey),
+                        CloseAction::Cancel => {}
+                    }
                 }
             }
             ClientMsg::ConfirmCloseNo => self.confirm_close.cancel(),
@@ -3924,6 +3948,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             desktop_editing: self.desktop_editing(),
             renaming: self.renaming(),
             confirm_close: self.confirm_close_open(),
+            confirm_close_nav: self.confirm_close_open(),
             launch_warn: self.launch_warn_open(),
             power_editing: self.power_form_editing(),
             logs_focused: self.focused_is_logs(),
