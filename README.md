@@ -129,8 +129,12 @@ The `--instance` tag is informational only (the parser ignores it), but it makes
 
 ```
 XDG_RUNTIME_DIR=<scratch> tuiui kill   # stop that instance's daemon and apphost
-pkill -f -- '--instance <scratch dir>' # catch any straggler
+# catch any straggler: -x matches the WHOLE command line, so a dir that is
+# only a prefix of another instance's (e.g. /run/user/1000) can never match it
+pkill -x -f -- ".*/tuiui --(daemon|apphost) --instance <scratch>/tuiui-$USER"
 ```
+
+Use the full instance dir (`<scratch>/tuiui-<user>`, as `tuiui ps --json` reports it), never a bare substring match: `pkill -f -- '--instance /run/user/1000'` would also match every real seat under that dir.
 
 `tuiui ps --json` reports the instance dir at the top level (`"instance"`), so scripts can match it before killing.
 
