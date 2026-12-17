@@ -142,10 +142,11 @@ Input:
 - `ScrollAt { p, lines }`: scroll the scrollback of the PTY window under `p`.
 
 Window ops:
-- `Launch { name, command, args, cwd }`: spawn a new PTY-backed app window.
-  `cwd` is optional (`#[serde(default)]`, an absolute path the child starts
-  in); senders that predate it omit it and the child starts in the default
-  directory.
+- `Launch { name, command, args, cwd, maximized }`: spawn a new PTY-backed
+  app window. `cwd` is optional (`#[serde(default)]`, an absolute path the
+  child starts in); senders that predate it omit it and the child starts in
+  the default directory. `maximized` (`#[serde(default)]`, false) opens the
+  window maximized whatever `launch_maximized` says.
 - `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
 - `SnapFocused(SnapZone)`: snap to a screen half.
 - `TileAll`, `ToggleAutoTile`: tile all windows / toggle auto-tile.
@@ -175,6 +176,18 @@ Widgets and panels:
   `DirPickerBackspace`: working-directory picker.
 - `DesktopChar(char)`, `DesktopBackspace`, `DesktopCommit`, `DesktopCancel`: desktop overlay.
 - `ToggleMenu`, `ToggleSpotlight`, `ToggleHelp`: launcher / spotlight / help.
+- `LauncherUp/Down/Left/Right`, `LauncherEnter`, `LauncherEsc`,
+  `LauncherChar(char)`, `LauncherBackspace`: navigate the open launcher menu
+  or type into spotlight.
+- `LogsUp/Down`, `LogsPageUp/PageDown`, `LogsCopy`, `LogsRefresh`,
+  `LogsClose`: the Logs viewer.
+- `ConfirmCloseYes`, `ConfirmCloseNo`: the close-window dialog's keyboard
+  answers. `ConfirmCloseYes` is Detach (the window is minimized, the app
+  keeps running); Kill has no message and is a click on the dialog's button.
+- `LaunchWarnYes`, `LaunchWarnNo`: launch or cancel an entry behind a warning.
+- `PowerFormChar(char)`, `PowerFormBackspace`, `PowerFormNext/Prev`,
+  `PowerFormLeft/Right`, `PowerFormCommit`, `PowerFormCancel`: the Systems
+  "Add Remote" form.
 - `SetTheme(String)`: apply and persist a theme by name.
 
 Lifecycle:
@@ -322,6 +335,16 @@ the next attach.
 focused app", `src/session.rs:ClientMsg`); the daemon forwards them straight to
 the focused app's PTY with no terminal-code translation on either side
 (`src/session.rs:apply`, `ClientMsg::Key` → `self.apphost.input(aid, &bytes)`).
+One exception: keyboard scrollback. Before forwarding, the daemon checks the
+bytes against the xterm page/navigation keys (`src/scrollkeys.rs:classify`:
+`ESC[5~`, `ESC[6~`, `ESC[5;2~`, `ESC[6;2~`, and Home/End in their `ESC[H`,
+`ESC[F`, `ESC[1~`/`ESC[7~`, `ESC[4~`/`ESC[8~` and `ESC O` forms). For an app
+on the main screen, PageUp/PageDown scroll its history instead of reaching
+it when `page_keys_scroll` is on (default), Shift+PageUp/PageDown always do,
+and Home/End jump to the top/bottom only while already scrolled back
+(`src/session.rs:page_key_scroll`, deciding from the apphost's
+`Frame.scroll_offset`, apphost proto v8). An app on the alternate screen
+(vim, less) always gets the bytes.
 
 The terminal client encodes keys with modifiers in `src/client.rs:encode_key`:
 `Char` + `Control` → `(c.to_ascii_uppercase() as u8).wrapping_sub(0x40)`
@@ -333,7 +356,10 @@ characters. Plain
 `Char` with no `Control` → UTF-8 bytes (`c.to_string().into_bytes()`), which
 also covers `Alt`+`Char` since `encode_key` only special-cases `Control` and
 ignores `Alt`; `Enter` → `\r`, `Backspace` → 0x7f, `Tab` → `\t`, `Esc` → 0x1b,
-arrow keys → CSI sequences, every other code → an empty vector. It is called
+arrow keys → CSI sequences (`ESC[A`..`ESC[D`), `Home` → `ESC[H`, `End` →
+`ESC[F`, `PageUp`/`PageDown` → `ESC[5~`/`ESC[6~` (with Shift:
+`ESC[5;2~`/`ESC[6;2~`), `Delete` → `ESC[3~`, `BackTab` (Shift+Tab) → `ESC[Z`,
+every other code → an empty vector. It is called
 from the key branch (`src/client.rs:run`, the non-ctrl-alt branch) and from the
 ctrl-alt fallback (`src/client.rs:run`, the `ctrl_alt` branch). Shift is already
 reflected in the character crossterm reports.

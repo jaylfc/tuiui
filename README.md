@@ -29,7 +29,8 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 - **Theming** — four built-in palettes (midnight, nord, gruvbox, dracula), switchable live from **Settings → Appearance**.
 - **Dock app-grouping + window rename** — windows of the same app collapse into one dock pill with a colored **letter badge** (per-app color, configurable in `[dock.badges]`); click a grouped pill to choose between its windows. **Right-click a pill** for a context menu (minimise / maximise / close / reset size — Reset re-centres a stranded or mis-sized window at half the work area). **Rename** any window (double-click its titlebar or `Ctrl+Space r`) — the label changes but it stays grouped with its app.
 - **Simple view mode** — a top-bar toggle (`⊞` desktop ⇄ `▦` simple) that flips to a tmux-style full-screen-single-app view (no window decorations), keeping the menubar + dock; the dock is your app switcher. Same running apps in both modes.
-- **Persistent daemon + thin client, with live updates** (tmux-style): apps run in a separate **apphost** process and survive client detach, SSH disconnects, **and a frontend reload** — update the binary and **reload the UI without killing your apps** (menubar **Restart**, `tuiui reload`, or **Settings → Update & Reload**). Closing an app window (titlebar **✕**) asks **Detach / Kill / Cancel**: Detach (the default, `Enter` or `y`) minimizes the window and keeps the app running, **Kill** (click) closes it and ends the process, `Esc` or `n` cancels; built-in panels (Store/Settings/Files) close without asking. Every close is logged with its cause in `~/tuiui-debug.log`. `tuiui kill` stops everything (daemon + apphost), and works even while a client is attached.
+- **Persistent daemon + thin client, with live updates** (tmux-style): apps run in a separate **apphost** process and survive client detach, SSH disconnects, **and a frontend reload**: update the binary and **reload the UI without killing your apps** (menubar **Restart**, `tuiui reload`, or **Settings → Update & Reload**). Closing an app window (titlebar **✕**) asks **Detach / Kill / Cancel**: Detach (the default, `Enter` or `y`) minimizes the window and keeps the app running, **Kill** (click) closes it and ends the process, `Esc` or `n` cancels; built-in panels (Store/Settings/Files) close without asking. Every close is logged with its cause in `~/tuiui-debug.log`. `tuiui kill` stops everything (daemon + apphost), and works even while a client is attached.
+- **Scriptable from any shell**: `tuiui start` runs the desktop headless, `tuiui launch` opens apps (`--cwd`, `--name`, `--max`, `--json`), `tuiui ps --json` lists them with their name, directory and agent state, `tuiui send` types into an app, `tuiui capture` / `tuiui text` read its screen or scrollback, `tuiui wait` blocks until a Claude Code app is idle, blocked or exited, `tuiui restart` swaps the program in a pane, and `tuiui view` / `tuiui open` show one app or the whole desktop in another terminal (only those two, `attach` and bare `tuiui` need a terminal). Apps are addressed by id or name; see [Scripting](#scripting).
 - **Bare-console mouse (Linux)** — on a raw Linux VT with no GUI terminal, tuiui reads the mouse directly from the **gpm** daemon (`apt install gpm`); see [the gpm section](#mouse-on-a-bare-linux-console-gpm).
 - **In-app updater** — check for and install updates from **Settings → Updates**. The default **main** channel installs the latest **prebuilt release** (a fast download, not a source recompile), reloads, and reopens Settings on the Updates screen — apps intact. A **dev** channel (toggle in the same section) tracks the dev branch from source for testing. Mouse-clickable. Updates never close your running apps — and if a future update ever required restarting the app server, a **safety dialog** warns you first and lets you save your work (with a "restart later" row in Settings → Updates).
 - **Systems switcher** — hop between tuiui sessions on different machines from the power menu (**host name ▾ → Systems**). Saved machines show a live **●/○ reachability dot** and switch in one click over ssh; **+ Add Remote…** asks for an ssh target (+ optional password and per-system theme), then transfers your SSH key (`ssh-copy-id`, generating one if needed), installs tuiui on the remote (mac / Linux / WSL2) plus **gpm** for console mouse, and connects. Exiting the remote session drops you straight back into your local desktop — whose apps never stopped. Each system can carry its **own theme**, applied on attach via `TUIUI_THEME`. Passwords are used once for the key copy (via `sshpass`, which the installer sets up) and never saved.
@@ -41,21 +42,21 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 
 tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with macOS, your terminal, or the focused app. Press the leader, release, then a key:
 
-| Shortcut | Action |
-|---|---|
-| `Ctrl+Space` then `Space` | Spotlight launcher (type to filter, ↑/↓, Enter) |
-| `Ctrl+Space` then `a` | App menu (dropdown) |
-| `Ctrl+Space` then `m` / `n` | Maximize / minimize focused window |
-| `Ctrl+Space` then `[` / `]` (or `←` / `→`) | Snap focused window left / right half |
-| `Ctrl+Space` then `t` | Tile all windows into the grid |
-| `Ctrl+Space` then `T` | Toggle auto-tile mode |
-| `Ctrl+Space` then `1`–`9` | Send focused window to grid cell N |
-| `Ctrl+Space` then `s` / `,` | Open the Store / Settings |
-| `Ctrl+Space` then `A` | **Activity Monitor** — see and kill hosted apps |
-| `Ctrl+Space` then `r` | **Rename** the focused window (type a new name, Enter) |
-| `Ctrl+Space` then `?` (or `h`) | **Help** — show this shortcut cheatsheet in-app (any key dismisses) |
-| `Ctrl+Space` then `q` | Detach (apps keep running in the background) |
-| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app) |
+| Shortcut | Action | Script / API |
+|---|---|---|
+| `Ctrl+Space` then `Space` | Spotlight launcher (type to filter, ↑/↓, Enter) | `tuiui msg '"ToggleSpotlight"'` |
+| `Ctrl+Space` then `a` | App menu (dropdown) | `tuiui msg '"ToggleMenu"'` |
+| `Ctrl+Space` then `m` / `n` | Maximize / minimize focused window | `tuiui msg '"MaximizeFocused"'` / `'"MinimizeFocused"'` |
+| `Ctrl+Space` then `[` / `]` (or `←` / `→`) | Snap focused window left / right half | `tuiui msg '{"SnapFocused":"Left"}'` (or `"Right"`) |
+| `Ctrl+Space` then `t` | Tile all windows into the grid | `tuiui tile` |
+| `Ctrl+Space` then `T` | Toggle auto-tile mode | `tuiui msg '"ToggleAutoTile"'` |
+| `Ctrl+Space` then `1`–`9` | Send focused window to grid cell N | `tuiui msg '{"SendToCell":3}'` |
+| `Ctrl+Space` then `s` / `,` | Open the Store / Settings | `tuiui msg '"OpenStore"'` / `'"OpenSettings"'` |
+| `Ctrl+Space` then `A` | **Activity Monitor**: see and kill hosted apps | `tuiui msg '"OpenActivity"'`, or `tuiui ps --json` + `tuiui kill-app` |
+| `Ctrl+Space` then `r` | **Rename** the focused window (type a new name, Enter) | `tuiui msg '"RenameFocused"'` |
+| `Ctrl+Space` then `?` (or `h`) | **Help**: show this shortcut cheatsheet in-app (any key dismisses) | `tuiui msg '"ToggleHelp"'` |
+| `Ctrl+Space` then `q` | Detach (apps keep running in the background) | client only; `tuiui attach --takeover` elsewhere also detaches it |
+| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app) | `tuiui kill` |
 
 Without the leader: `Ctrl+Alt+↑` / `↓` maximize / minimize, `Ctrl+Alt+←` / `→` snap left / right, `Ctrl+Alt+q` detaches.
 
@@ -83,7 +84,7 @@ Requires a [Rust toolchain](https://rustup.rs).
 
 ### Install
 
-**Prebuilt binary** (macOS arm64/x86_64, Linux x86_64 — no Rust needed):
+**Prebuilt binary** (macOS arm64/x86_64, Linux x86_64/arm64, no Rust needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jaylfc/tuiui/main/install.sh | sh
@@ -405,6 +406,7 @@ The client<->daemon wire protocol is documented in [`docs/protocol.md`](docs/pro
 - **✅ Scrollback:** the mouse wheel, or `PgUp`/`PgDn` on the focused app, pages back through any app window's history.
 - **✅ Versioned releases + update channels:** semver in `Cargo.toml`, a `CHANGELOG`, and a main/dev channel switcher in Settings → Updates (main installs prebuilt releases fast; dev builds from source).
 - **✅ AI assistant:** the ✦ chat panel/window — switchable between the opencode CLI (model-agnostic, MCP-extensible) and hermes (Settings → Assistant), the repo `agent/` briefing pack, desktop control via the `tuiui` CLI, cross-machine awareness.
+- **✅ Scripting CLI:** headless `start`, `launch` flags, `send`, `capture`, `text`, `wait`, `restart`, `view` (incl. `--read-only`), `open`/`attach --takeover`, and `ps --json` with names, cwd, agent state and the instance dir.
 - **Slice 6 — GUI/Wayland mode** (host real GUI apps; audio/video streaming to the client) — plus a parked idea: a fullscreen **browser PWA** of tuiui (multiple simultaneous frontends on one apphost).
 - **Slice 7 — Standalone "TUI-OS" app** (bundle a GPU terminal + tuiui into a fullscreen app).
 
