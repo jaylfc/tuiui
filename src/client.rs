@@ -162,6 +162,8 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
 
                     if f.confirm_close {
                         // The confirm-close dialog is modal: Enter/y confirm, Esc/n cancel.
+                        // When confirm_close_nav is true, also allow Left/Right/Tab/BackTab
+                        // to navigate between buttons.
                         leader = false;
                         match k.code {
                             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -169,6 +171,12 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                             }
                             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                                 send(&mut out_stream, &ClientMsg::ConfirmCloseNo)?
+                            }
+                            KeyCode::Right | KeyCode::Tab if f.confirm_close_nav => {
+                                send(&mut out_stream, &ClientMsg::Key(encode_key(k.code, k.modifiers)))?
+                            }
+                            KeyCode::Left | KeyCode::BackTab if f.confirm_close_nav => {
+                                send(&mut out_stream, &ClientMsg::Key(encode_key(k.code, k.modifiers)))?
                             }
                             _ => {}
                         }

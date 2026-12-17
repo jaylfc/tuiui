@@ -138,3 +138,22 @@ fn old_launch_json_without_cwd_parses() {
     let m: ClientMsg = serde_json::from_str(r#"{"Launch":{"name":"a","command":"sh","args":[],"cwd":"/tmp"}}"#).unwrap();
     assert!(matches!(m, ClientMsg::Launch { cwd: Some(c), .. } if c == "/tmp"));
 }
+
+#[test]
+fn flags_json_without_confirm_close_nav_defaults_false() {
+    // A frame from a daemon that predates confirm_close_nav must parse with it false.
+    let f: Flags = serde_json::from_str(r#"{"confirm_close":true}"#).unwrap();
+    assert!(f.confirm_close);
+    assert!(!f.confirm_close_nav);
+}
+
+#[test]
+fn flags_json_with_confirm_close_nav_parses() {
+    // A frame with confirm_close_nav set should parse correctly.
+    let f: Flags = serde_json::from_str(r#"{"confirm_close":true,"confirm_close_nav":true}"#).unwrap();
+    assert!(f.confirm_close);
+    assert!(f.confirm_close_nav);
+    let f: Flags = serde_json::from_str(r#"{"confirm_close":true,"confirm_close_nav":false}"#).unwrap();
+    assert!(f.confirm_close);
+    assert!(!f.confirm_close_nav);
+}

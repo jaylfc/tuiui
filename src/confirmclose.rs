@@ -18,6 +18,7 @@ use crate::window::WindowId;
 #[derive(Default)]
 pub struct ConfirmClose {
     target: Option<(WindowId, String)>,
+    selected: usize,
 }
 
 // ── Geometry (shared by render + hit-test so they can never drift) ──────────────
@@ -76,16 +77,28 @@ impl ConfirmClose {
     /// Open the dialog for `id` (showing `title` in the message).
     pub fn open(&mut self, id: WindowId, title: String) {
         self.target = Some((id, title));
+        self.selected = 0;
     }
 
     /// Dismiss without closing the window.
     pub fn close(&mut self) {
         self.target = None;
+        self.selected = 0;
     }
 
     /// The window awaiting confirmation, if any.
     pub fn target(&self) -> Option<WindowId> {
         self.target.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Move selection to the next button (wraps around).
+    pub fn select_next(&mut self) {
+        self.selected = (self.selected + 1) % 3;
+    }
+
+    /// Move selection to the previous button (wraps around).
+    pub fn select_prev(&mut self) {
+        self.selected = (self.selected + 2) % 3;
     }
 
     /// Route a click while open. Returns the chosen action when a button is hit
@@ -116,12 +129,18 @@ impl ConfirmClose {
         Point::new(r.x + r.w / 2, r.y)
     }
 
-    /// Keyboard confirm (Enter / y): the default, safe choice, Detach. Returns
-    /// the window to detach (minimize).
-    pub fn confirm(&mut self) -> Option<WindowId> {
-        let id = self.target();
+    /// Keyboard confirm (Enter / y): returns the action of the currently
+    /// selected button (Detach / Kill / Cancel). The dialog dismisses when an
+    /// action is returned.
+    pub fn confirm(&mut self) -> Option<CloseAction> {
+        let id = self.target()?;
+        let action = match self.selected {
+            0 => CloseAction::Detach(id),
+            1 => CloseAction::Kill(id),
+            _ => CloseAction::Cancel,
+        };
         self.close();
-        id
+        Some(action)
     }
 
     /// Keyboard cancel (Esc / n). Dismisses without closing.
@@ -175,15 +194,21 @@ impl ConfirmClose {
         if d.h - 2 > 3 {
             buf.write_str(2, 3, "Detach keeps it running.", t.text, t.window_bg);
         }
-        // Buttons (local coords; pad labels to fill their hit rects). Detach is
-        // the default, drawn selected.
+        // Buttons (local coords; pad labels to fill their hit rects). The selected
+        // button is drawn highlighted (title_fg on title_focus), others unselected.
         let (detach, kill, cancel) = dialog_buttons(w, h);
-        let detach_s = format!("{:^width$}", "Detach", width = detach.w as usize);
-        buf.write_str(detach.x - d.x, detach.y - d.y, &detach_s, t.title_fg, t.title_focus);
-        let kill_s = format!("{:^width$}", "Kill", width = kill.w as usize);
-        buf.write_str(kill.x - d.x, kill.y - d.y, &kill_s, t.close_fg, t.active_bg);
-        let cancel_s = format!("{:^width$}", "Cancel", width = cancel.w as usize);
-        buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, t.text, t.active_bg);
+        let buttons = [(detach, "Detach"), (kill, "Kill"), (cancel, "Cancel")];
+        for (i, (r, label)) in buttons.iter().enumerate() {
+            let label_s = format!("{:^width$}", label, width = r.w as usize);
+            let (fg, bg) = if i == self.selected {
+                (t.title_fg, t.title_focus)
+            } else if i == 1 {
+                (t.close_fg, t.active_bg)
+            } else {
+                (t.text, t.active_bg)
+            };
+            buf.write_str(r.x - d.x, r.y - d.y, &label_s, fg, bg);
+        }
         vec![Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None }]
     }
 }
@@ -194,6 +219,71 @@ mod tests {
 
     fn center(r: Rect) -> Point {
         Point::new(r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    /// UI-acceptance text capture (bus 11844 blocker 3). Renders the dialog at a
+    /// given screen width with focus on button `i` (0 Detach, 1 Kill, 2 Cancel)
+    /// and dumps the dialog's cells to text. On the button row, a cell carrying
+    /// the theme's `title_focus` background (the highlight the real compositor
+    /// paints for the focused button) is marked `#`; every other cell is drawn as
+    /// its glyph. The title bar is drawn normally so it is not confused with the
+    /// button focus marker.
+    fn capture_dialog(w: i32, h: i32, focus: usize) -> String {
+        let mut c = ConfirmClose::new();
+        c.open(WindowId(1), "htop".into());
+        for _ in 0..focus {
+            c.select_next();
+        }
+        let layer = c.render(w, h).remove(0);
+        let t = crate::theme::current();
+        // Only the button row gets the focus marker; the title bar also uses
+        // title_focus as its background, so it must not be marked.
+        let d = dialog_rect(w, h);
+        let (_, _, cancel) = dialog_buttons(w, h);
+        let button_row_local = cancel.y - d.y;
+        let mut out = String::new();
+        for y in 0..layer.buf.height() {
+            let mut row = String::new();
+            for x in 0..layer.buf.width() {
+                let cell = layer.buf.get(x, y).copied().unwrap_or_default();
+                let on_button_row = y == button_row_local;
+                if on_button_row && cell.bg == t.title_focus && cell.ch != ' ' {
+                    row.push('#');
+                } else {
+                    row.push(cell.ch);
+                }
+            }
+            out.push_str(row.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn ui_acceptance_capture_focus_on_each_button_at_widths_36_and_normal() {
+        let mut report = String::new();
+        for (label, w) in [("width 36", 36), ("width 120 (normal)", 120)] {
+            for (focus, name) in [(0usize, "Detach"), (1, "Kill"), (2, "Cancel")] {
+                report.push_str(&format!("\n=== {label}, focus on {name} ===\n{}", capture_dialog(w, 24, focus)));
+            }
+        }
+        eprintln!("{report}");
+        // Sanity: in every capture at least one non-space cell really carries the
+        // focus-highlight background (not just a moved index).
+        for (w, focus) in [(36i32, 0usize), (36, 1), (36, 2), (120, 0), (120, 1), (120, 2)] {
+            let mut c = ConfirmClose::new();
+            c.open(WindowId(1), "htop".into());
+            for _ in 0..focus {
+                c.select_next();
+            }
+            let t = crate::theme::current();
+            let layer = c.render(w, 24).remove(0);
+            let any_highlight = (0..layer.buf.height()).any(|y| {
+                (0..layer.buf.width())
+                    .any(|x| layer.buf.get(x, y).is_some_and(|cell| cell.bg == t.title_focus && cell.ch != ' '))
+            });
+            assert!(any_highlight, "w={w} focus={focus}: a button renders with the focus highlight");
+        }
     }
 
     #[test]
@@ -283,12 +373,44 @@ mod tests {
     fn keyboard_confirm_is_detach_and_cancel_dismisses() {
         let mut c = ConfirmClose::new();
         c.open(WindowId(9), "bash".into());
-        assert_eq!(c.confirm(), Some(WindowId(9)));
+        assert_eq!(c.confirm(), Some(CloseAction::Detach(WindowId(9))));
         assert!(!c.is_open());
 
         c.open(WindowId(9), "bash".into());
         c.cancel();
         assert!(!c.is_open());
+    }
+
+    #[test]
+    fn select_next_prev_wrap_and_confirm_returns_selected() {
+        let mut c = ConfirmClose::new();
+        c.open(WindowId(7), "test".into());
+        // Default is Detach (index 0)
+        assert_eq!(c.confirm(), Some(CloseAction::Detach(WindowId(7))));
+
+        c.open(WindowId(7), "test".into());
+        c.select_next(); // -> Kill (1)
+        assert_eq!(c.confirm(), Some(CloseAction::Kill(WindowId(7))));
+
+        c.open(WindowId(7), "test".into());
+        c.select_next(); // -> Kill (1)
+        c.select_next(); // -> Cancel (2)
+        assert_eq!(c.confirm(), Some(CloseAction::Cancel));
+
+        c.open(WindowId(7), "test".into());
+        c.select_prev(); // -> Cancel (2, wraps from 0)
+        assert_eq!(c.confirm(), Some(CloseAction::Cancel));
+
+        c.open(WindowId(7), "test".into());
+        c.select_prev(); // -> Cancel (2)
+        c.select_prev(); // -> Kill (1)
+        assert_eq!(c.confirm(), Some(CloseAction::Kill(WindowId(7))));
+
+        c.open(WindowId(7), "test".into());
+        c.select_prev(); // -> Cancel (2)
+        c.select_prev(); // -> Kill (1)
+        c.select_prev(); // -> Detach (0)
+        assert_eq!(c.confirm(), Some(CloseAction::Detach(WindowId(7))));
     }
 
     #[test]
