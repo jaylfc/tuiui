@@ -606,13 +606,19 @@ pub(crate) fn encode_key(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
         KeyCode::Home => b"\x1b[H".to_vec(),
         KeyCode::End => b"\x1b[F".to_vec(),
         // Shift+PageUp/PageDown always page tuiui's scrollback (scrollkeys.rs).
-        KeyCode::PageUp if mods.contains(KeyModifiers::SHIFT) => b"\x1b[5;2~".to_vec(),
-        KeyCode::PageDown if mods.contains(KeyModifiers::SHIFT) => b"\x1b[6;2~".to_vec(),
-        KeyCode::PageUp => b"\x1b[5~".to_vec(),
-        KeyCode::PageDown => b"\x1b[6~".to_vec(),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
-        _ => vec![],
+KeyCode::PageUp if mods.contains(KeyModifiers::SHIFT) && mods.contains(KeyModifiers::CONTROL) => b"\x1b[5;6~".to_vec(),
+         KeyCode::PageUp if mods.contains(KeyModifiers::CONTROL) => b"\x1b[5;4~".to_vec(),
+         KeyCode::PageUp if mods.contains(KeyModifiers::ALT) && !mods.contains(KeyModifiers::SHIFT) => b"\x1b[5;2~".to_vec(),
+         KeyCode::PageUp if mods.contains(KeyModifiers::SHIFT) => b"\x1b[5;2~".to_vec(),
+         KeyCode::PageUp => b"\x1b[5~".to_vec(),
+         KeyCode::PageDown if mods.contains(KeyModifiers::SHIFT) && mods.contains(KeyModifiers::CONTROL) => b"\x1b[6;6~".to_vec(),
+         KeyCode::PageDown if mods.contains(KeyModifiers::CONTROL) => b"\x1b[6;4~".to_vec(),
+         KeyCode::PageDown if mods.contains(KeyModifiers::ALT) && !mods.contains(KeyModifiers::SHIFT) => b"\x1b[6;3~".to_vec(),
+         KeyCode::PageDown if mods.contains(KeyModifiers::SHIFT) => b"\x1b[6;2~".to_vec(),
+         KeyCode::PageDown => b"\x1b[6~".to_vec(),
+         KeyCode::Delete => b"\x1b[3~".to_vec(),
+         KeyCode::BackTab => b"\x1b[Z".to_vec(),
+         _ => vec![],
     }
 }
 
