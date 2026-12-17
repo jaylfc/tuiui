@@ -22,6 +22,14 @@ Clippy is currently warning-clean — keep it that way.
 in the same commit as user-visible changes (roll `[Unreleased]` into a new
 `[x.y.z]` heading).
 
+**CHANGELOG rule:** every user- or operator-visible change ships its
+`CHANGELOG.md` `[Unreleased]` entry in the SAME PR, written for the person
+using it: what changed and where (setting, command, key), why, how (keyboard
+AND CLI/API path), upgrade and rollback notes, breaking changes under their own
+`### Breaking` heading, limitations and planned items never written as shipped.
+Group under Added/Changed/Fixed/Removed/Security/Deprecated. A one-line "fix
+bug" entry is a review block.
+
 **Releases are automated — cut one by merging a version bump.** Bump
 `Cargo.toml` + `Cargo.lock`, roll the CHANGELOG, open a PR, merge it.
 `.github/workflows/release.yml` triggers on push to `main`; when the version is
