@@ -27,9 +27,10 @@ fn resize_changes_grid_dims() {
 /// application cursor keys), then hex-dumps the first `n` bytes it reads.
 fn alt_screen_reader(decckm: bool, n: usize) -> AppInstance {
     let modes = if decckm { "\\033[?1049h\\033[?1h" } else { "\\033[?1049h" };
-    let script = format!("printf '{modes}'; stty raw -echo; dd bs=1 count={n} 2>/dev/null | od -An -tx1; sleep 3");
+    let script =
+        format!("printf '{modes}'; stty raw -echo; printf READY; dd bs=1 count={n} 2>/dev/null | od -An -tx1; sleep 3");
     let app = AppInstance::spawn("sh", &["-c".into(), script], 60, 5, None).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_text(&app, "READY", std::time::Instant::now() + Duration::from_secs(5));
     app
 }
 
@@ -40,8 +41,7 @@ fn screen_text(app: &AppInstance) -> String {
     lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn wait_for_text(app: &AppInstance, want: &str) -> String {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+fn wait_for_text(app: &AppInstance, want: &str, deadline: std::time::Instant) -> String {
     loop {
         let t = screen_text(app);
         if t.contains(want) || std::time::Instant::now() >= deadline {
@@ -59,7 +59,7 @@ fn wheel_on_alt_screen_without_mouse_mode_sends_arrow_keys() {
     let mut app = alt_screen_reader(false, 6);
     app.scroll(1); // wheel up one line -> ESC [ A
     app.scroll(-1); // wheel down one line -> ESC [ B
-    let t = wait_for_text(&app, "1b 5b 42");
+    let t = wait_for_text(&app, "1b 5b 42", std::time::Instant::now() + Duration::from_secs(3));
     assert!(t.contains("1b 5b 41 1b 5b 42"), "app read: {t:?}");
     app.kill();
 }
@@ -68,7 +68,7 @@ fn wheel_on_alt_screen_without_mouse_mode_sends_arrow_keys() {
 fn wheel_on_alt_screen_honours_application_cursor_keys() {
     let mut app = alt_screen_reader(true, 6);
     app.scroll(2); // two lines up -> ESC O A twice
-    let t = wait_for_text(&app, "1b 4f 41 1b 4f 41");
+    let t = wait_for_text(&app, "1b 4f 41 1b 4f 41", std::time::Instant::now() + Duration::from_secs(3));
     assert!(t.contains("1b 4f 41 1b 4f 41"), "app read: {t:?}");
     app.kill();
 }
@@ -77,8 +77,8 @@ fn wheel_on_alt_screen_honours_application_cursor_keys() {
 // the app, the view moves into history instead.
 #[test]
 fn wheel_on_primary_screen_scrolls_history() {
-    let mut app = AppInstance::spawn("sh", &["-c".into(), "seq 1 40; sleep 3".into()], 20, 5, None).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let mut app = AppInstance::spawn("sh", &["-c".into(), "seq 1 40; printf READY; sleep 3".into()], 20, 5, None).unwrap();
+    wait_for_text(&app, "READY", std::time::Instant::now() + Duration::from_secs(5));
     let row0 = |app: &AppInstance| -> String {
         let g = app.snapshot();
         (0..g.width()).map(|x| g.get(x, 0).map(|c| c.ch).unwrap_or(' ')).collect::<String>().trim().to_string()
