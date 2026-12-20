@@ -118,6 +118,17 @@ mod private_dir {
     }
 
     #[test]
+    fn ensure_refuses_a_regular_file() {
+        let root = fresh("ens-regular");
+        let file = root.join("tuiui-x");
+        std::fs::File::create(&file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = ensure_private_dir(&file).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(file.is_file(), "regular file must not be replaced");
+    }
+
+    #[test]
     fn verdict_cases() {
         assert!(private_dir_verdict(false, true, 2, 1, 0o700).is_err());
         assert!(private_dir_verdict(true, false, 1, 1, 0o700).is_err());

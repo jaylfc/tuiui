@@ -282,7 +282,7 @@ and to have `tuiui start` open your [saved seats](#saved-seats) once each time:
 ```bash
 tuiui service install      # set up and start the service for this platform
 tuiui service status       # what is installed, what runs, and whether it starts at boot
-tuiui service uninstall    # remove it; on macOS and systemd this stops the apphost and its apps
+tuiui service uninstall    # remove it; on macOS and systemd this closes the desktop and its apps
 ```
 
 Per platform (chosen automatically):
