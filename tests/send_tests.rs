@@ -193,18 +193,25 @@ fn multiline_to_a_2004_app_is_bracketed() {
     assert!(c.contains("^[[200~"), "expected paste markers: {c}");
 }
 
+/// The app's first read must hold only the text and its next one the Enter.
+/// Bytes are compared as words: BSD and GNU `od` space them differently.
 #[test]
 fn send_enter_is_a_separate_write() {
     let env = Env::new("j");
     let id = env.app(
-        "stty raw -echo; echo ready; dd bs=4096 count=1 2>/dev/null | od -An -tx1; echo end; sleep 30",
+        "stty raw -echo opost onlcr; echo ready; \
+         for n in 1 2; do dd bs=4096 count=1 2>/dev/null | od -An -tx1; echo end$n; done; sleep 30",
     );
     env.wait_capture(id, |c| c.contains("ready"));
     let (out, _) = env.run(&["send", &id.to_string(), "--enter", "hello"]);
     assert!(out.status.success(), "send failed: {out:?}");
-    let c = env.wait_capture(id, |c| c.contains("end"));
-    assert!(c.contains("68 65 6c 6c 6f"), "text hex: {c}");
-    assert!(!c.contains("0d"), "Enter in first read: {c}");
+    let c = env.wait_capture(id, |c| c.contains("end2"));
+    let words: Vec<&str> = c.split_whitespace().collect();
+    assert_eq!(
+        words,
+        ["ready", "68", "65", "6c", "6c", "6f", "end1", "0d", "end2"],
+        "reads seen by the app: {c}"
+    );
 }
 
 /// Bad key names and oversized input are usage errors (exit 2), refused before
