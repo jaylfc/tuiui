@@ -11,11 +11,10 @@
 use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::protocol::{daemon_ctl_path, server_argv, socket_dir, socket_path, FrameMsg};
+use crate::rebind::RebindListener;
 use crate::session::{ClientMsg, SessionCore};
-use std::fs::Permissions;
 use std::io::{BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -45,9 +44,8 @@ pub fn run() -> std::io::Result<()> {
     }
 
     let path = socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let listener = RebindListener::bind(&path, "daemon")?;
+    listener.watch();
 
     // Out-of-band control socket so `tuiui kill` / `tuiui reload` are honored even
     // while a client is attached (the client socket is served serially, so a
@@ -55,18 +53,18 @@ pub fn run() -> std::io::Result<()> {
     // listener thread reads Shutdown/Reload and flips this shared flag, which the
     // render loop polls each tick.
     let ctl_path = daemon_ctl_path();
-    let _ = std::fs::remove_file(&ctl_path);
     let ctl = Arc::new(AtomicU8::new(CTL_NONE));
     let ctl_queue: CtlQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
     // Whether a desktop client is attached right now (answered on the control
     // socket so a second `tuiui attach` can refuse / take over instead of hanging).
     let attached = Arc::new(AtomicBool::new(false));
-    if let Ok(ctl_listener) = UnixListener::bind(&ctl_path) {
-        let _ = std::fs::set_permissions(&ctl_path, Permissions::from_mode(0o600));
+    let ctl_listener = RebindListener::bind(&ctl_path, "daemon control").ok();
+    if let Some(ctl_listener) = ctl_listener.clone() {
+        ctl_listener.watch();
         let ctl_flag = Arc::clone(&ctl);
         let queue = Arc::clone(&ctl_queue);
         let attached = Arc::clone(&attached);
-        std::thread::spawn(move || serve_control(ctl_listener, ctl_flag, queue, attached));
+        std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached));
     }
 
     let cfg = Config::load();
@@ -127,7 +125,7 @@ pub fn run() -> std::io::Result<()> {
     // socket (a no-op connection) to wake this accept — see `main.rs`. Either way
     // we re-check the control flag on each wake.
     let mut reloading = false;
-    for stream in listener.incoming() {
+    while let Some(stream) = listener.accept(|| true) {
         let ctl_handled = apply_ctl(&ctl, &ctl_queue, &mut core);
         // Headless launches (`tuiui launch` with no client) create windows here;
         // push their meta to the apphost now, since the per-frame sync only
@@ -137,7 +135,7 @@ pub fn run() -> std::io::Result<()> {
         if ctl_handled {
             // A control message arrived while unattached; this stream is the wake
             // poke. Don't serve it as a client.
-        } else if let Some(stream) = stream.ok().filter(|s| crate::peercred::check_or_log(s, "daemon")) {
+        } else if crate::peercred::check_or_log(&stream, "daemon") {
             // A detach queued while nobody was attached (a late takeover) must
             // not bounce the client that is attaching now.
             core.clear_quit();
@@ -158,8 +156,10 @@ pub fn run() -> std::io::Result<()> {
             break;
         }
     }
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&ctl_path);
+    listener.close();
+    if let Some(ctl_listener) = &ctl_listener {
+        ctl_listener.close();
+    }
     if !reloading {
         core.shutdown(); // full stop: kills apps + tells the apphost to exit
     } else {
@@ -381,9 +381,8 @@ fn apply_ctl(ctl: &Arc<AtomicU8>, queue: &CtlQueue, core: &mut SessionCore) -> b
 /// Accept control connections for the daemon's lifetime, flipping the shared flag
 /// on `Shutdown` / `Reload`. Each connection is one short-lived message from the
 /// `tuiui kill` / `tuiui reload` CLI.
-fn serve_control(listener: UnixListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>) {
+    while let Some(stream) = listener.accept(|| true) {
         if !crate::peercred::check_or_log(&stream, "daemon control") {
             continue;
         }
