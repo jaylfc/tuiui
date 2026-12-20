@@ -93,6 +93,8 @@ fn run_paste(script: &str, expect_2004: bool) -> String {
         args: vec!["-c".into(), script.into()],
         cwd: None,
         maximized: false,
+        answers: vec![],
+        answer_timeout: 60,
     });
     let mut comp = Compositor::new(80, 24);
     // Wait for the app to be ready (prints READY after setting its modes).

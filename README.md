@@ -112,6 +112,11 @@ tuiui launch --max <cmd> # open it maximized, so its PTY fills the desktop
 tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and permanent name;
                          # `tuiui send myseat ...` works even after its title changes;
                          # prints the new app id (--json for scripts)
+tuiui launch --answer '❯ 1. Yes=Enter' <cmd>   # answer the app's own confirmation prompt
+                         # when TEXT appears on one screen line (repeatable;
+                         # --answer-timeout SECS, default 60); the daemon answers even
+                         # with no client attached, and a rule that never matched shows
+                         # up in `tuiui ps --json` as answers_unmatched
 tuiui ps                 # list hosted apps (--json for scripts)
 tuiui wait <app> --for idle|blocked|working|exited|change [--after MS] [--timeout SECS] [--json]
                           # poll an app's agent state: exit 0 when a

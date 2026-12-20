@@ -280,7 +280,7 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
-    if !send_control(&ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized })? {
+    if !send_control(&ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized, answers: la.answers, answer_timeout: la.answer_timeout })? {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
     }

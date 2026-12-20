@@ -50,12 +50,16 @@ impl Root {
         self.dir.join("answer.hex")
     }
 
-    /// Wait for the fixture's answer file; returns its contents or "".
+    /// Wait for the fixture's answer file; returns its contents or "". The
+    /// shell creates the file empty when the fixture's pipeline starts, so an
+    /// empty file means "not answered yet".
     fn wait_answer(&self, secs: u64) -> String {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < deadline {
             if let Ok(s) = std::fs::read_to_string(self.answer_file()) {
-                return s;
+                if !s.is_empty() {
+                    return s;
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -71,7 +75,11 @@ impl Drop for Root {
 }
 
 /// A prompt that starts on "No" and prints, as hex, the bytes it reads:
-/// `Down Enter` must arrive as `1b420d`.
+/// `Down Enter` must arrive as `1b5b420d` (4 bytes: ESC [ B CR). The app's
+/// PTY is cooked by default, so the fixture turns canonical mode off (a line
+/// only submits on NL, and with ICRNL off a CR never would), ICRNL off (the
+/// CR must stay a CR), and echo off. OPOST and ISIG stay on so the prompt's
+/// lines lay out correctly.
 fn write_fixture(root: &Root) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = root.dir.join("prompt.sh");
@@ -81,7 +89,8 @@ fn write_fixture(root: &Root) -> PathBuf {
          printf 'Proceed with the delete?\\n'\n\
          printf '  \\342\\235\\256 No\\n'\n\
          printf '    Yes\\n'\n\
-         dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n' > answer.hex\n",
+         stty -icanon -icrnl -echo 2>/dev/null || true\n\
+         dd bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n' > answer.hex\n",
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -113,5 +122,37 @@ fn an_unattended_launch_answers_the_prompt() {
         String::from_utf8_lossy(&launch.stderr)
     );
     // Down (\x1b[B) then Enter (\r), answered with no client attached.
-    assert_eq!(root.wait_answer(20), "1b420d", "the prompt was not answered");
+    assert_eq!(root.wait_answer(20), "1b5b420d", "the prompt was not answered");
+}
+
+/// The frame loop (a client attached) steps the rules too. In-process: the
+/// same pump a client's frame runs.
+#[test]
+fn an_attached_client_answers_the_prompt_too() {
+    let root = Root::new("a2");
+    let fixture = write_fixture(&root);
+    let mut core = tuiui::session::SessionCore::new(80, 24, tuiui::config::Config::default());
+    core.apply(tuiui::session::ClientMsg::Launch {
+        name: "probe".into(),
+        command: fixture.to_string_lossy().into_owned(),
+        args: vec![],
+        cwd: Some(root.dir.to_string_lossy().into_owned()),
+        maximized: false,
+        answers: vec![tuiui::autoanswer::AnswerSpec {
+            text: "Yes".into(),
+            keys: tuiui::sendkeys::encode_keys("Down Enter").unwrap(),
+        }],
+        answer_timeout: 60,
+    });
+    // Step the frame-loop pump until the answer file appears (or 20 s pass).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        core.sync_app_titles();
+        if !std::fs::read_to_string(root.answer_file()).unwrap_or_default().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read_to_string(root.answer_file()).unwrap_or_default(), "1b5b420d");
+    core.shutdown();
 }

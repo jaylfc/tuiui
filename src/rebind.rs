@@ -26,6 +26,14 @@ const ACCEPT_TICK_MS: i32 = 1000;
 /// Device and inode of the socket file: tells our file from someone else's.
 type Ident = (u64, u64);
 
+/// What [`RebindListener::accept_tick`] returned: a connection, a poll
+/// tick wake-up (only when `wake_on_tick` allowed it), or a stop.
+pub enum AcceptOutcome {
+    Client(UnixStream),
+    Tick,
+    Stop,
+}
+
 pub struct RebindListener {
     /// Log prefix: `apphost`, `daemon`, `daemon control`.
     name: &'static str,
@@ -172,16 +180,39 @@ impl RebindListener {
     /// Next connection, or `None` once `keep_going` says stop (asked at least
     /// once per tick, so a stop never depends on the path being reachable).
     pub fn accept(&self, keep_going: impl Fn() -> bool) -> Option<UnixStream> {
+        match self.accept_tick(keep_going, || false) {
+            AcceptOutcome::Client(s) => Some(s),
+            // With `wake_on_tick` always false the loop never yields these.
+            AcceptOutcome::Tick | AcceptOutcome::Stop => None,
+        }
+    }
+
+    /// Next connection, a tick wake-up, or a stop.
+    ///
+    /// Like [`accept`](Self::accept), but a poll timeout returns
+    /// [`AcceptOutcome::Tick`] when `wake_on_tick` says so, instead of
+    /// continuing to wait. The daemon's idle loop uses this to step pending
+    /// `--answer` rules while nobody is attached; with `wake_on_tick` false
+    /// (the default everywhere else) behaviour is exactly `accept`. A tick is
+    /// a wake-up, never a stop: only `keep_going` false stops.
+    pub fn accept_tick(
+        &self,
+        keep_going: impl Fn() -> bool,
+        wake_on_tick: impl Fn() -> bool,
+    ) -> AcceptOutcome {
         while keep_going() {
             let listener = Arc::clone(&self.state().listener);
             let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd, and `listener` keeps its fd open.
             if unsafe { libc::poll(&mut fd, 1, ACCEPT_TICK_MS) } <= 0 {
+                if wake_on_tick() {
+                    return AcceptOutcome::Tick;
+                }
                 continue;
             }
             match listener.accept() {
                 // macOS hands the listener's non-blocking flag to the stream.
-                Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => return Some(stream),
+                Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => return AcceptOutcome::Client(stream),
                 Err(e) if e.kind() != ErrorKind::WouldBlock => {
                     // Out of descriptors, say: the peer stays queued, so do not spin.
                     std::thread::sleep(Duration::from_millis(50));
@@ -189,7 +220,7 @@ impl RebindListener {
                 _ => {}
             }
         }
-        None
+        AcceptOutcome::Stop
     }
 
     /// Stop watching and remove the socket file if it is still ours.

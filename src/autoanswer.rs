@@ -58,14 +58,56 @@ impl AnswerRule {
 
     /// Decide this tick's action from the app's current screen, the clock, and
     /// whether the person typed into the app since the last step.
+    ///
+    /// The rule fires when TEXT sits on one row across two consecutive reads at
+    /// least [`MIN_STABLE`] apart, at most once; it ends (without answering) at
+    /// its deadline or the moment the person types into the app.
     pub fn step(
         &mut self,
-        _screen: Option<&crate::buffer::CellBuffer>,
-        _now: Instant,
-        _person_typed: bool,
+        screen: Option<&crate::buffer::CellBuffer>,
+        now: Instant,
+        person_typed: bool,
     ) -> Step {
-        // SKELETON (red): the real state machine lands with the fix commit.
-        Step::Wait
+        // The person taking over ends the rule at once, fired or not.
+        if person_typed {
+            return Step::Finished;
+        }
+        // A fired rule is done; the pump removes it, but a stray step must not
+        // send the bytes twice.
+        if self.fired {
+            return Step::Finished;
+        }
+        // Every rule ends at its timeout.
+        if now >= self.deadline {
+            return Step::Finished;
+        }
+        let Some(grid) = screen else {
+            // No screen to read (app gone between spawns): keep waiting.
+            return Step::Wait;
+        };
+        // TEXT must sit on ONE row: scan row by row, never across rows.
+        let on_row = (0..grid.height()).any(|y| {
+            let row: String = (0..grid.width())
+                .map(|x| grid.get(x, y).map(|c| c.ch).unwrap_or(' '))
+                .collect();
+            row.contains(&self.spec.text)
+        });
+        if !on_row {
+            // The text vanished: the two-consecutive-reads window starts over.
+            self.seen = None;
+            return Step::Wait;
+        }
+        match self.seen {
+            None => {
+                self.seen = Some(now);
+                Step::Wait
+            }
+            Some(first) if now.duration_since(first) >= MIN_STABLE => {
+                self.fired = true;
+                Step::Send(self.spec.keys.clone())
+            }
+            Some(_) => Step::Wait,
+        }
     }
 }
 
