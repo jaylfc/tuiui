@@ -454,8 +454,10 @@ except `tuiui view`, which renders full-screen in the current one.
   `HostReq::Kill`. `list --json` prints an array of `{"name","cwd","max",
   "command","args","answers","answer_timeout","enabled","running"}`; no app
   server is not an error there, nothing is running then. `answers` holds the
-  `--answer` rules as typed (`TEXT=KEYS`), sent with every launch of the seat. Exit 2 for a usage error or an argument that looks
-  like a credential, 1 for anything else that fails.
+  `--answer` rules as typed (`TEXT=KEYS`), sent with every launch of the seat;
+  `answer_timeout` is the seconds in effect, 60 when none was saved. Exit 2
+  for a usage error or an argument that looks like a credential, 1 for anything
+  else that fails.
 - `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--max] [--json] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] <cmd> [args...]`:
   open an app window in the running desktop. Flags are accepted in any order
   but only BEFORE the command (`--` also ends them); everything from the
