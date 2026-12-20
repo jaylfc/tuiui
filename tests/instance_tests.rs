@@ -109,3 +109,150 @@ fn apphost_starts_with_instance_tag() {
     assert!(roster, "apphost did not send a Roster{}",
         first_err.map(|e| format!(" (first recv error: {e})")).unwrap_or_default());
 }
+
+/// One private root holding HOME, TMPDIR, XDG_RUNTIME_DIR and every instance
+/// directory a test uses, so no command here can look anywhere shared. Drop
+/// stops each instance by its own directory.
+struct Root {
+    dir: PathBuf,
+}
+
+impl Root {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["home", "tmp", "xdg"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::set_permissions(dir.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Root { dir }
+    }
+
+    /// Run `tuiui <args>` with every shared location pointing inside the root.
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_tuiui"))
+            .args(args)
+            .env("HOME", self.dir.join("home"))
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("XDG_RUNTIME_DIR", self.dir.join("xdg"))
+            .env("XDG_CONFIG_HOME", self.dir.join("home/.config"))
+            .env("USER", "it")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run tuiui")
+    }
+
+    fn inst(&self, name: &str) -> String {
+        self.dir.join(name).to_string_lossy().into_owned()
+    }
+
+    /// The pids of the apps `ps --json` lists, or `None` when no host answers.
+    fn pids(&self, flag: &[&str]) -> Option<(PathBuf, Vec<u64>)> {
+        let o = self.run(&[flag, &["ps", "--json"]].concat());
+        if !o.status.success() {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).ok()?;
+        let pids = v["apps"].as_array()?.iter().filter_map(|a| a["pid"].as_u64()).collect();
+        Some((PathBuf::from(v["instance"].as_str()?), pids))
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        for n in ["a", "b"] {
+            let dir = self.inst(n);
+            let _ = self.run(&["--instance", &dir, "kill"]);
+        }
+        // The default instance of this private environment: root/xdg/tuiui-it.
+        let _ = self.run(&["kill"]);
+    }
+}
+
+fn ok(o: &std::process::Output, what: &str) {
+    assert!(
+        o.status.success(),
+        "{what} failed ({}): {}{}",
+        o.status,
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// `--instance DIR` reaches exactly DIR: with no host there it finds nothing
+/// and kills nothing, even while a default host and another explicit one run.
+#[test]
+fn explicit_instance_never_reaches_another_host() {
+    let r = Root::new("ix");
+    let (a, b) = (r.inst("a"), r.inst("b"));
+    let on_a = ["--instance", a.as_str()];
+    ok(&r.run(&["start"]), "start the default host");
+    ok(&r.run(&["launch", "--name", "def", "cat"]), "launch on the default host");
+    ok(&r.run(&["--instance", &a, "start"]), "start host a");
+    ok(&r.run(&["--instance", &a, "launch", "--name", "one", "cat"]), "launch on host a");
+    let (default_dir, default_pids) = r.pids(&[]).expect("default host answers");
+    let (a_dir, a_pids) = r.pids(&on_a).expect("host a answers");
+    assert_eq!(a_dir, Path::new(&a));
+    assert_ne!(default_dir, a_dir);
+    assert_eq!((default_pids.len(), a_pids.len()), (1, 1));
+    assert_ne!(default_pids, a_pids);
+
+    // Nothing runs in b: ps finds nothing, and kill reaches nobody.
+    assert!(r.pids(&["--instance", &b]).is_none(), "ps on an empty instance found a host");
+    let o = r.run(&["--instance", &b, "kill"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("no daemon running"), "{o:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(r.pids(&[]).expect("default host survived").1, default_pids);
+    assert_eq!(r.pids(&on_a).expect("host a survived").1, a_pids);
+
+    // Positive control: the same kill aimed at a stops a, and only a.
+    ok(&r.run(&["--instance", &a, "kill"]), "kill host a");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while r.pids(&on_a).is_some() {
+        assert!(Instant::now() < deadline, "host a outlived its own kill");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(r.pids(&[]).expect("default host survived a's kill").1, default_pids);
+}
+
+/// A reload respawns the daemon in the same instance, with its apps intact.
+#[test]
+fn reload_stays_in_its_instance() {
+    let r = Root::new("ir");
+    let a = r.inst("a");
+    let on_a = ["--instance", a.as_str()];
+    ok(&r.run(&["--instance", &a, "start"]), "start host a");
+    ok(&r.run(&["--instance", &a, "launch", "--name", "one", "cat"]), "launch on host a");
+    let before = r.pids(&on_a).expect("host a answers");
+    ok(&r.run(&["--instance", &a, "reload"]), "reload host a");
+    assert_eq!(r.pids(&on_a).expect("host a answers after the reload"), before);
+    assert!(r.pids(&[]).is_none(), "the reload started a default host");
+}
+
+#[test]
+fn bad_instance_arguments_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Root::new("ib");
+    let a = r.inst("a");
+    let long = r.inst(&"x".repeat(200));
+    for args in [
+        vec!["--instance"],
+        vec!["--instance", "", "ps"],
+        vec!["--instance", "relative/dir", "ps"],
+        vec!["--instance", &long, "ps"],
+        vec!["--instance", &a, "service", "status"],
+    ] {
+        let o = r.run(&args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--instance"), "{args:?}: {o:?}");
+    }
+    // An existing directory that is not private is refused, never chmodded:
+    // `--instance ~` must not change the mode of a home directory.
+    let shared = r.dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = r.run(&["--instance", &shared.to_string_lossy(), "start"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o755);
+}
