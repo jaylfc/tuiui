@@ -137,6 +137,17 @@ fn add(args: &[String]) -> Outcome {
     Ok(Some(out))
 }
 
+/// What to say when this instance has no seats but the file does. The default
+/// directory follows the environment, so the seats may just be in another one.
+fn elsewhere(all: &Seats, scope: &Scope) -> Option<String> {
+    let dirs: std::collections::BTreeSet<&str> = all.seats.iter().filter_map(|s| s.instance.as_deref()).collect();
+    if dirs.is_empty() || all.seats.iter().any(|s| scope.owns(s)) {
+        return None;
+    }
+    let dirs: Vec<&str> = dirs.into_iter().collect();
+    Some(format!("no saved seats for {}; there are some for {}", scope.dir().display(), dirs.join(", ")))
+}
+
 fn list(args: &[String]) -> Outcome {
     let json = match args {
         [] => false,
@@ -161,7 +172,7 @@ fn list(args: &[String]) -> Outcome {
         return Ok(Some(serde_json::Value::from(rows).to_string()));
     }
     if seats.is_empty() {
-        return Ok(Some("(no saved seats)".into()));
+        return Ok(Some(elsewhere(&all, &scope).unwrap_or_else(|| "(no saved seats)".into())));
     }
     let yn = |b: bool| if b { "yes" } else { "no" };
     let mut out = format!("{:<20} {:<7} {:<7}  COMMAND", "NAME", "ENABLED", "RUNNING");
@@ -323,6 +334,10 @@ pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
     let scope = Scope::current();
     // No seats, no locks and no files: most people have none.
     if !known.seats.iter().any(|s| scope.owns(s) && s.enabled) {
+        // Somebody who named an instance knows which one it is.
+        if let Some(line) = elsewhere(known, &scope).filter(|_| scope.is_default()) {
+            note(&line);
+        }
         return Ok(true);
     }
     need_host()?;

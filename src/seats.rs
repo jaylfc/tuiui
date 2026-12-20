@@ -30,8 +30,10 @@ pub struct Seat {
     /// Whether `tuiui start` brings it up; `seat stop` clears it.
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Socket directory of the instance the seat belongs to; absent for the
-    /// default instance. The file is shared by all instances, the seats are not.
+    /// Socket directory of the instance the seat belongs to. The file is shared
+    /// by all instances, the seats are not. `seat add` always records it, because
+    /// the default directory depends on the environment; absent (a file written
+    /// by hand) means the default instance, whichever that is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
 }
@@ -62,9 +64,13 @@ impl Scope {
         }
     }
 
-    /// The value to store in [`Seat::instance`].
-    fn tag(&self) -> Option<String> {
-        (!self.default).then(|| self.dir.to_string_lossy().into_owned())
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether this is the default instance.
+    pub fn is_default(&self) -> bool {
+        self.default
     }
 }
 
@@ -83,9 +89,14 @@ impl Seats {
             // Not the error's own Display: it quotes the line, which may hold
             // something private.
             let line = e.span().map(|s| text.as_bytes()[..s.start.min(text.len())].iter().filter(|b| **b == b'\n').count() + 1);
+            // A value of the wrong type is quoted in the message too.
+            let msg = match e.message().rsplit_once(", expected ") {
+                Some((got, want)) if got.starts_with("invalid ") => format!("wrong value, expected {want}"),
+                _ => e.message().to_string(),
+            };
             match line {
-                Some(n) => format!("line {n}: {}", e.message()),
-                None => e.message().to_string(),
+                Some(n) => format!("line {n}: {msg}"),
+                None => msg,
             }
         })?;
         for (i, s) in all.seats.iter().enumerate() {
@@ -229,7 +240,8 @@ pub fn parse_add(args: &[String], cur_dir: &Path, scope: &Scope) -> Result<Seat,
     }
     // `.` and the like mean nothing to the daemon that launches it later.
     let cwd = std::path::absolute(la.cwd.as_deref().unwrap_or(cur_dir)).map_err(|e| format!("--cwd: {e}"))?;
-    let cwd = cwd.into_os_string().into_string().map_err(|d| format!("directory {d:?} is not valid UTF-8"))?;
+    let utf8 = |p: PathBuf| p.into_os_string().into_string().map_err(|d| format!("directory {d:?} is not valid UTF-8"));
+    let cwd = utf8(cwd)?;
     Ok(Seat {
         name: name.clone(),
         cwd,
@@ -237,7 +249,7 @@ pub fn parse_add(args: &[String], cur_dir: &Path, scope: &Scope) -> Result<Seat,
         command: la.command,
         args: la.args,
         enabled: true,
-        instance: scope.tag(),
+        instance: Some(utf8(scope.dir.clone())?),
     })
 }
 
@@ -352,7 +364,7 @@ mod tests {
         let seat = add(&["one", "--max", "--", "tool", "--name", "x", "--json"]).unwrap();
         assert_eq!((seat.cwd.as_str(), seat.max, seat.command.as_str()), ("/", true, "tool"));
         assert_eq!(seat.args, v(&["--name", "x", "--json"]));
-        assert_eq!(seat.instance, None);
+        assert_eq!(seat.instance.as_deref(), Some("/run/t"));
         for bad in [
             &["one", "--json", "tool"][..],
             &["one", "--place", "p", "tool"],

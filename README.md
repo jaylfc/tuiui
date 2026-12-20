@@ -139,7 +139,7 @@ tuiui seat remove work   # forget the seat; its app keeps running
 
 `seat stop --all` stops every seat and `seat start --all` starts every enabled one. Seats open `seat_stagger_secs` apart (`config.toml`, default 20). `tuiui start` exits 1 if a seat could not be started; the others still are.
 
-Seats are kept in `~/.config/tuiui/seats.toml`, readable only by you. Each belongs to the instance it was added in (see `--instance` below). It is a plain file, so a command with an argument that looks like a credential (`--api-key`, `--token`, `API_KEY=...`) is refused: let the program use its own login or read a file.
+Seats are kept in `~/.config/tuiui/seats.toml`, readable only by you. Each belongs to the instance it was added in (see `--instance` below), also when that is the default one: in a script where `XDG_RUNTIME_DIR` differs, name the directory with `--instance`. It is a plain file, so a command with an argument that looks like a credential (`--api-key`, `--token`, `API_KEY=...`) is refused: let the program use its own login or read a file.
 
 ### Scripting
 
