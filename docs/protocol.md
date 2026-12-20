@@ -148,8 +148,8 @@ Window ops:
   child starts in the default directory. `maximized` (`#[serde(default)]`,
   false) opens the window maximized whatever `launch_maximized` says.
   `answers` (`#[serde(default)]`, empty) is the list of `TEXT=KEYS` rules the
-  `tuiui launch --answer` flags build (see `autoanswer::AnswerSpec`); the daemon
-  answers the first one whose TEXT appears on a screen line. `answer_timeout`
+  `tuiui launch --answer` flags build (see `autoanswer::AnswerSpec`); each rule
+  sends its keys once, when its TEXT appears on a screen line. `answer_timeout`
   (`#[serde(default)]`, 0) is the seconds a rule may wait; 0 means the 60 s
   default, and any other value is clamped to 1..=600.
 - `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
