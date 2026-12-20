@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tuiui::apphost::AppListEntry;
 use tuiui::seats::{parse_add, Scope, Seat, Seats, Store, ADD_USAGE};
 
-const USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] -- <command> [args...]
+const USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] -- <command> [args...]
        tuiui seat list [--json]
        tuiui seat remove <name>
        tuiui seat start <name>|--all
@@ -165,7 +165,7 @@ fn list(args: &[String]) -> Outcome {
             .map(|s| {
                 serde_json::json!({
                     "name": s.name, "cwd": s.cwd, "max": s.max, "command": s.command, "args": s.args,
-                    "enabled": s.enabled, "running": up(s),
+                    "answers": s.answers, "answer_timeout": s.answer_secs(), "enabled": s.enabled, "running": up(s),
                 })
             })
             .collect();
@@ -314,7 +314,7 @@ fn launch(seat: &Seat) -> Result<Launched, String> {
     if !std::path::Path::new(&seat.cwd).is_dir() {
         return Err(format!("{} is not an existing directory", seat.cwd));
     }
-    launch_app(&seat.launch_args()).map_err(bare)
+    launch_app(&seat.launch_args()?).map_err(bare)
 }
 
 /// For `tuiui start`: read the seats before anything is spawned, so a broken

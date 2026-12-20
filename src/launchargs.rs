@@ -102,7 +102,7 @@ pub fn parse_launch_args(args: &[String], cur_dir: &Path) -> Result<LaunchArgs, 
 /// Parse one `--answer 'TEXT=KEYS'` rule. The split is on the LAST `=`, so a
 /// key list may contain `=` (it does not today, but TEXT may). An empty TEXT
 /// or an unknown key name is a usage error (the CLI exits 2).
-fn parse_answer(raw: &str) -> Result<crate::autoanswer::AnswerSpec, String> {
+pub(crate) fn parse_answer(raw: &str) -> Result<crate::autoanswer::AnswerSpec, String> {
     let Some((text, keys)) = raw.rsplit_once('=') else {
         return Err(format!("--answer {raw:?}: expected TEXT=KEYS\n{USAGE}"));
     };

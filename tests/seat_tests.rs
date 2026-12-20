@@ -301,8 +301,8 @@ fn the_seats_file_is_private_and_lists_what_was_saved() {
     let list = |r: &Root| -> Value { serde_json::from_str(&r.ok("a", &["seat", "list", "--json"])).unwrap() };
     let want = |running: bool| {
         json!([
-            {"name": "one", "cwd": r.path("w1"), "max": false, "command": "sleep", "args": ["300"], "enabled": true, "running": running},
-            {"name": "two", "cwd": r.path("w2"), "max": false, "command": "sleep", "args": ["300"], "enabled": true, "running": running},
+            {"name": "one", "cwd": r.path("w1"), "max": false, "command": "sleep", "args": ["300"], "answers": [], "answer_timeout": 60, "enabled": true, "running": running},
+            {"name": "two", "cwd": r.path("w2"), "max": false, "command": "sleep", "args": ["300"], "answers": [], "answer_timeout": 60, "enabled": true, "running": running},
         ])
     };
     // No host is not an error: nothing is running, that is all.
@@ -357,4 +357,29 @@ fn a_seat_that_cannot_start_fails_alone() {
     assert!(text(&o.stderr).contains("lost"), "{}", show(&o));
     assert!(text(&o.stderr).contains(&r.path("gone")), "{}", show(&o));
     assert_eq!(r.names("a"), ["one"]);
+}
+
+/// A saved `--answer` rule has to work at every start: the reason to save one is
+/// that nobody is there after a reboot.
+#[test]
+fn a_saved_answer_is_given_at_every_start() {
+    let r = Root::new("sk");
+    // Prints a prompt, then writes the four bytes it reads as hex.
+    let script = "stty -icanon -icrnl -echo; echo 'Trust this? Yes'; \
+                  dd bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n' > answer.new; mv answer.new answer.hex; sleep 300";
+    let file = r.dir.join("w1/answer.hex");
+    r.ok("a", &[
+        "seat", "add", "one", "--cwd", &r.path("w1"), "--answer", "Trust this? Yes=Down Enter", "--answer-timeout", "30",
+        "--", "sh", "-c", script,
+    ]);
+    for round in ["first start", "start after the host was gone"] {
+        let _ = std::fs::remove_file(&file);
+        r.ok("a", &["start"]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "1b5b420d", "{round}: the prompt was not answered");
+        r.kill("a");
+    }
 }
