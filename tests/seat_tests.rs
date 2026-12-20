@@ -383,3 +383,140 @@ fn a_saved_answer_is_given_at_every_start() {
         r.kill("a");
     }
 }
+
+// ── tsk-cednkh: a saved seat that exits by itself is restarted ─────────────
+//
+// The observable is a marker file the seat's script appends to on every run
+// (same pattern as a_saved_answer_is_given_at_every_start): a restart gains a
+// line, a seat that is not restarted keeps one. `ps --json` is NOT used: the
+// apphost removes an exited app from its list within ~16 ms (collect_frames),
+// so a dead app never stays listed there: verified against the running
+// binary, see the card's delivery message. Every test names its own instance
+// directory; nothing is ever looked for in a shared directory.
+
+/// A seat script that appends one line per run to `marker` (relative to the
+/// seat's cwd), stays alive a moment so the launching CLI can confirm the app
+/// (it polls the apphost for 5 s; an instant-exit app is reaped before it is
+/// seen), then exits with `code`.
+fn exit_script(marker: &str, code: u32) -> String {
+    format!("echo run >> {marker}; sleep 1; exit {code}")
+}
+
+fn marker_lines(r: &Root, file: &str) -> usize {
+    std::fs::read_to_string(r.dir.join("w1").join(file)).map(|t| t.lines().count()).unwrap_or(0)
+}
+
+/// Wait until `pred` holds or the deadline passes; returns whether it held.
+fn wait_until(deadline: Duration, pred: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    pred()
+}
+
+/// The card's core case: a seat whose program crashes comes back on its own,
+/// with nobody attached. The daemon is started detached and never gets a
+/// client; the restart must still happen.
+#[test]
+fn a_crashed_seat_is_relaunched_while_nobody_is_attached() {
+    let r = Root::new("sw1");
+    let script = exit_script("crash.marker", 3);
+    r.ok("a", &["seat", "add", "crashy", "--cwd", &r.path("w1"), "--", "sh", "-c", &script]);
+    r.ok("a", &["start"]);
+    assert_eq!(marker_lines(&r, "crash.marker"), 1, "the seat ran once to start");
+    // First restart delay is 5 s; give it a generous window.
+    assert!(
+        wait_until(Duration::from_secs(25), || marker_lines(&r, "crash.marker") >= 2),
+        "the crashed seat was not relaunched while detached; marker has {}",
+        marker_lines(&r, "crash.marker")
+    );
+}
+
+/// A deliberate stop is never a crash to restart: `kill-app` ends the seat and
+/// it stays ended. (The card wants the CLI to disable the seat before killing,
+/// so even a racing restart cannot bring it back.)
+#[test]
+fn a_seat_ended_with_kill_app_is_not_relaunched() {
+    let r = Root::new("sw2");
+    r.ok("a", &["seat", "add", "sleeper", "--cwd", &r.path("w1"), "--", "sleep", "300"]);
+    r.ok("a", &["start"]);
+    r.ok("a", &["kill-app", "sleeper"]);
+    // Well past the first restart delay: if the kill were read as a crash, a
+    // relaunch would show up here. The seat has no marker of its own (sleep
+    // writes none), so the check is that it stays dead and `seat list` shows
+    // it disabled.
+    std::thread::sleep(Duration::from_millis(8000));
+    let list: serde_json::Value = serde_json::from_str(&r.ok("a", &["seat", "list", "--json"])).unwrap();
+    let row = list.as_array().unwrap().iter().find(|s| s["name"] == "sleeper").expect("seat listed");
+    assert_eq!(row["enabled"], false, "kill-app must leave the seat disabled");
+    assert_eq!(row["running"], false, "the killed seat must stay down");
+}
+
+/// A clean exit (code 0) counts as deliberate: the seat is not restarted.
+#[test]
+fn a_seat_that_exits_cleanly_is_not_relaunched() {
+    let r = Root::new("sw3");
+    let script = exit_script("clean.marker", 0);
+    r.ok("a", &["seat", "add", "cleany", "--cwd", &r.path("w1"), "--", "sh", "-c", &script]);
+    r.ok("a", &["start"]);
+    assert_eq!(marker_lines(&r, "clean.marker"), 1, "the seat ran once to start");
+    std::thread::sleep(Duration::from_millis(8000));
+    assert_eq!(marker_lines(&r, "clean.marker"), 1, "a clean exit must not be restarted");
+}
+
+/// The same crash, then a client attaches right away: exactly one relaunch,
+/// and the restart count stays one. The attach must not make the daemon count
+/// or restart the exit a second time.
+#[test]
+fn a_crash_with_an_attach_at_once_relaunches_exactly_once() {
+    let r = Root::new("sw4");
+    let script = exit_script("once.marker", 3);
+    r.ok("a", &["seat", "add", "crashy", "--cwd", &r.path("w1"), "--", "sh", "-c", &script]);
+    r.ok("a", &["start"]);
+    // Attach immediately: the detached restart and the attached path race.
+    // The drain thread owns the socket for the rest of the process life (the
+    // instance kill in Root::drop ends the daemon); joining it would hang.
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(r.dir.join("a").join("daemon.sock")).expect("attach");
+    s.write_all(b"{\"Resize\":{\"w\":120,\"h\":40}}\n").expect("send the size");
+    let _drain = std::thread::spawn(move || {
+        let mut s = s;
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    assert!(
+        wait_until(Duration::from_secs(25), || marker_lines(&r, "once.marker") >= 2),
+        "the crashed seat was not relaunched after an attach; marker has {}",
+        marker_lines(&r, "once.marker")
+    );
+    // Give a second restart window the chance to fire wrongly, then it must
+    // still be exactly one relaunch (two runs), not more.
+    std::thread::sleep(Duration::from_millis(8000));
+    assert_eq!(marker_lines(&r, "once.marker"), 2, "the exit was handled more than once");
+}
+
+/// An ordinary app (not a seat) that exits while detached is left alone: the
+/// seat watch must not invent a restart for it. (The apphost still lists exited
+/// apps for ~16 ms, then removes them; what matters here is that nothing
+/// relaunches it.)
+#[test]
+fn an_ordinary_app_that_exits_while_detached_is_not_relaunched() {
+    let r = Root::new("sw5");
+    let script = exit_script("plain.marker", 3);
+    r.ok("a", &["start"]);
+    // Pin the app's cwd to w1 so the marker lands where marker_lines reads it.
+    r.ok("a", &["launch", "--name", "plain", "--cwd", &r.path("w1"), "sh", "-c", &script]);
+    assert_eq!(marker_lines(&r, "plain.marker"), 1, "the app ran once");
+    std::thread::sleep(Duration::from_millis(8000));
+    assert_eq!(marker_lines(&r, "plain.marker"), 1, "a non-seat app must never be relaunched");
+}
