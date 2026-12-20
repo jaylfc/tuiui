@@ -1,7 +1,12 @@
-use tuiui::target::{resolve_app, TargetError};
+use tuiui::target::{reads_as_id, resolve_app, AppRef, TargetError};
 
-fn apps(v: &[(u64, &str)]) -> Vec<(u64, String)> {
-    v.iter().map(|(i, n)| (*i, n.to_string())).collect()
+fn app(id: u64, launch_name: &str, name: &str) -> AppRef {
+    AppRef { id, launch_name: launch_name.into(), name: name.into(), alive: true }
+}
+
+/// Apps whose current name is still their launch name.
+fn apps(v: &[(u64, &str)]) -> Vec<AppRef> {
+    v.iter().map(|(i, n)| app(*i, n, n)).collect()
 }
 
 #[test]
@@ -61,8 +66,51 @@ fn ambiguous_message_and_code() {
 
 #[test]
 fn empty_target_never_resolves() {
-    let apps = vec![(4u64, "only".to_string())];
+    let apps = apps(&[(4, "only")]);
     let e = tuiui::target::resolve_app("", &apps).unwrap_err();
     assert_eq!(e.exit_code(), 2);
     assert!(tuiui::target::resolve_app("  ", &apps).is_err());
+}
+
+#[test]
+fn launch_name_stays_an_address_after_a_rename() {
+    let a = [app(1, "seat-a", "Fix the bug"), app(2, "seat-b", "seat-b")];
+    assert_eq!(resolve_app("seat-a", &a), Ok(1));
+    assert_eq!(resolve_app("Fix the bug", &a), Ok(1));
+    assert_eq!(resolve_app("SEAT-A", &a), Ok(1));
+    assert_eq!(resolve_app("fix", &a), Ok(1));
+}
+
+#[test]
+fn launch_name_beats_another_apps_current_name() {
+    let a = [app(1, "seat-a", "Other"), app(2, "seat-b", "seat-a")];
+    assert_eq!(resolve_app("seat-a", &a), Ok(1));
+    assert_eq!(resolve_app("seat-b", &a), Ok(2));
+}
+
+#[test]
+fn shared_launch_name() {
+    // The exact current name decides, but only among the apps that share it.
+    let a = [app(1, "sh", "logs"), app(2, "sh", "sh"), app(3, "x", "sh")];
+    assert_eq!(resolve_app("sh", &a), Ok(2));
+    let a = [app(1, "sh", "logs"), app(2, "sh", "build"), app(3, "x", "sh")];
+    assert_eq!(resolve_app("sh", &a), Err(TargetError::Ambiguous("sh".into(), vec![1, 2])));
+}
+
+#[test]
+fn a_running_app_beats_its_exited_namesake() {
+    let dead = |id| AppRef { alive: false, ..app(id, "seat-a", "seat-a") };
+    let a = [dead(1), app(2, "seat-a", "Busy")];
+    assert_eq!(resolve_app("seat-a", &a), Ok(2));
+    assert_eq!(resolve_app("seat-a", &[dead(1)]), Ok(1));
+}
+
+#[test]
+fn names_that_read_as_ids() {
+    for n in ["5", "+5", "99999999999999999999999"] {
+        assert!(reads_as_id(n), "{n}");
+    }
+    for n in ["", "seat-5", "5a", "-5"] {
+        assert!(!reads_as_id(n), "{n}");
+    }
 }

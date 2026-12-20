@@ -8,9 +8,10 @@ They are how you open windows and arrange the user's desktop.
     with **no args** automatically opens a shell with the tool's `--help`
     printed first, instead of a window that prints usage and dies. Passing
     args runs the command exactly as given.
-  - `--cwd DIR` starts it in DIR, `--name NAME` sets its window/dock name,
-    `--max` opens it maximized, `--json` prints `{"app","pid","name"}`
-    (flags go before the command).
+  - `--cwd DIR` starts it in DIR, `--name NAME` gives it a permanent name
+    to target it by (refused if a running app has it), `--max` opens it
+    maximized, `--json` prints `{"app","pid","name"}` (flags go before the
+    command).
 - `tuiui tile`                       tile all windows into the configured grid
 - `tuiui theme <name>`               switch theme (midnight|nord|gruvbox|dracula)
 - `tuiui reload`                     reload the UI (apps keep running)
@@ -23,8 +24,8 @@ tuiui msg '{"SendToCell":3}'
 tuiui msg '{"Launch":{"name":"btop","command":"btop","args":[]}}'
 ```
 
-Reading and typing into running apps (`<app>` is an id or a name from
-`tuiui ps --json`):
+Reading and typing into running apps (`<app>` is an id, a `launch_name` or a
+`name` from `tuiui ps --json`; the launch name never changes):
 
 - `tuiui ps --json`                  list hosted apps (id, name, cmd, cwd, state, ...)
 - `tuiui capture <app> [--lines N]`  print the last N lines of an app's screen

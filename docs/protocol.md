@@ -442,8 +442,12 @@ except `tuiui view`, which renders full-screen in the current one.
   command on goes to the app untouched, so `tuiui launch echo --json` passes
   `--json` to `echo`. `--cwd` starts the app in DIR (a relative path is
   resolved against the CLI's current directory; exit 2 if it is not an
-  existing directory). `--name` sets the window and dock name, which
-  `tuiui ps --json` then reports as `name` (default: the command basename).
+  existing directory). `--name` sets the launch name (default: the command
+  basename): the dock name, the window's first label, and the app's permanent
+  address, which `tuiui ps --json` reports as `launch_name`. With an explicit
+  `--name`, exit 1 and launch nothing when a running app already has that
+  launch name (two launches racing can both pass this check); exit 2 for an
+  empty name or a number.
   `--max` opens the window maximized (filling the work area) whatever
   `launch_maximized` says, and sizes the PTY to that rect; it travels as
   `Launch.maximized` (`#[serde(default)]`, false when absent).
@@ -514,13 +518,16 @@ except `tuiui view`, which renders full-screen in the current one.
 
 **App targets.** Every command above that takes `<app>` (`text`, `capture`,
 `restart`, `send`, `kill-app`, `view`, `wait`) accepts an app id or an app name, like a
-tmux target, because ids change when the app server restarts. The name is the
-`name` field of `tuiui ps --json`. Rules, in order: a target that parses as a
+tmux target, because ids change when the app server restarts. A name is the
+`launch_name` or the current `name` in `tuiui ps --json`; the launch name never
+changes, so scripts should use it. Rules, in order: a target that parses as a
 number is an id, even if some app is named "5" (so numeric ids behave as they
 always did, and an unknown one keeps that command's `no app N` error); else an
-exact name match wins; else a unique case-insensitive prefix of a name wins.
-Several apps with the same exact name, or several prefix matches, are
-ambiguous. No match exits 1 with `tuiui: no app named <x> (see tuiui ps)`; an
+exact launch name wins, so an app cannot take another app's address by setting
+its title; else an exact current name wins; else a unique case-insensitive
+prefix of either name wins. If several apps share the launch name, running ones
+come before exited ones, then the one whose current name is also the target
+wins. Anything else that matches several apps is ambiguous. No match exits 1 with `tuiui: no app named <x> (see tuiui ps)`; an
 ambiguous target exits 2 with `tuiui: <x> matches apps <id1>, <id2>; use an
 id`. In `send` and `restart` only the app position is resolved; the text and
 the command after `--` are never touched. Example: `tuiui send taosmd-dev
@@ -542,8 +549,9 @@ apphost carry on argv as `--instance <dir>`, and the value `tuiui --instance
 <dir> <command>` takes to reach exactly this instance). Besides the existing keys
 (`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`, `rows`, `group`,
 `label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`)
-each row has `name`, the window label scripts should target (the label, else
-the dock group, else the command basename; never empty), and `cwd`, the
+each row has `launch_name`, the app's permanent address (the same value as
+`group`), `name`, what the window is called now (the label, else the dock
+group, else the command basename; never empty), and `cwd`, the
 directory the app was spawned in (`null` when the apphost predates protocol
 v5). Each row also reports the app's agent state: `state` is `working`,
 `idle`, `blocked` or `exited` for a Claude Code session (from

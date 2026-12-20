@@ -109,7 +109,8 @@ tuiui start              # start the daemon headless (idempotent, no terminal ne
 tuiui start --size 180x50  # same, with a chosen headless desktop size (fresh start only)
 tuiui launch htop        # open an app in the running desktop, no client attached
 tuiui launch --max <cmd> # open it maximized, so its PTY fills the desktop
-tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and window name;
+tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and permanent name;
+                         # `tuiui send myseat ...` works even after its title changes;
                          # prints the new app id (--json for scripts)
 tuiui ps                 # list hosted apps (--json for scripts)
 tuiui wait <app> --for idle|blocked|working|exited|change [--after MS] [--timeout SECS] [--json]

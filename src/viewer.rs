@@ -263,7 +263,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                 eprintln!("{}", crate::pslist::BUSY_HINT);
                 return Ok(1);
             };
-            match crate::target::resolve_app(&opts.app, &crate::pslist::app_names(&apps)) {
+            match crate::target::resolve_app(&opts.app, &crate::pslist::app_targets(&apps)) {
                 Ok(id) => id,
                 Err(e) => {
                     eprintln!("{e}");
