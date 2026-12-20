@@ -470,12 +470,17 @@ fn a_seat_that_exits_cleanly_is_not_relaunched() {
 
 /// The same crash, then a client attaches right away: exactly one relaunch,
 /// and the restart count stays one. The attach must not make the daemon count
-/// or restart the exit a second time.
+/// or restart the exit a second time. The seat crashes on its FIRST run only;
+/// after the relaunch it stays up, so "exactly one" is a real bound (a seat
+/// that crashed forever would legitimately restart again on the backoff).
 #[test]
 fn a_crash_with_an_attach_at_once_relaunches_exactly_once() {
     let r = Root::new("sw4");
-    let script = exit_script("once.marker", 3);
-    r.ok("a", &["seat", "add", "crashy", "--cwd", &r.path("w1"), "--", "sh", "-c", &script]);
+    // Crash only when the marker is absent (first run); once relaunched the
+    // marker exists and the seat stays up for the rest of the test.
+    let script = "n=$(wc -l < once.marker 2>/dev/null || echo 0); echo run >> once.marker; \
+                  if [ \"$n\" -eq 0 ]; then sleep 1; exit 3; fi; sleep 300";
+    r.ok("a", &["seat", "add", "crashy", "--cwd", &r.path("w1"), "--", "sh", "-c", script]);
     r.ok("a", &["start"]);
     // Attach immediately: the detached restart and the attached path race.
     // The drain thread owns the socket for the rest of the process life (the
