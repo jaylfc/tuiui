@@ -239,6 +239,18 @@ mod tests {
         .is_some()
     }
 
+    /// Close a listener and wait until connecting is refused. Another test that
+    /// is starting a process right now holds a copy of the descriptor until
+    /// that process execs, so the socket can outlive the drop for a moment.
+    fn close_for_real(l: UnixListener, path: &Path) {
+        drop(l);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(path).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "{path:?} still has a listener");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn rebinds_when_the_directory_is_removed() {
         let s = Scratch::new("gone");
@@ -295,7 +307,7 @@ mod tests {
         l.state().foreign = theirs.map(|id| (id, Some(child.id() as libc::pid_t)));
         assert!(l.check());
         assert_eq!(ident(&s.sock()), theirs, "someone still listens there");
-        drop(other);
+        close_for_real(other, &s.sock());
         l.state().foreign = theirs.map(|id| (id, Some(child.id() as libc::pid_t)));
         assert!(l.check());
         assert!(reachable(&l));
@@ -306,7 +318,7 @@ mod tests {
         let s = Scratch::new("stale");
         let l = RebindListener::bind(&s.sock(), "test").unwrap();
         std::fs::rename(s.sock(), s.0.join("d/old")).unwrap();
-        drop(UnixListener::bind(s.sock()).unwrap());
+        close_for_real(UnixListener::bind(s.sock()).unwrap(), &s.sock());
         assert!(l.check());
         assert!(reachable(&l));
     }
