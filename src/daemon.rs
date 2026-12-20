@@ -71,10 +71,19 @@ pub fn run() -> std::io::Result<()> {
     crate::theme::set(&cfg.theme);
     // Provisional until the first client reports its size. `tuiui start --size`
     // hands its override down in TUIUI_HEADLESS_SIZE; otherwise the config key.
-    let (w, h) = std::env::var("TUIUI_HEADLESS_SIZE")
-        .ok()
-        .and_then(|v| crate::config::parse_size(&v))
-        .unwrap_or_else(|| cfg.headless_size());
+    let (w, h) = match std::env::var("TUIUI_HEADLESS_SIZE") {
+        Ok(v) => match crate::config::parse_size(&v) {
+            Some(s) => s,
+            None => {
+                let fallback = cfg.headless_size();
+                crate::dbg_log(&format!(
+                    "daemon: TUIUI_HEADLESS_SIZE={v:?} is not COLSxROWS; using {fallback:?} instead"
+                ));
+                fallback
+            }
+        },
+        Err(_) => cfg.headless_size(),
+    };
     crate::dbg_log(&format!("daemon: provisional desktop {w}x{h}"));
     let apphost = ensure_apphost()?;
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));

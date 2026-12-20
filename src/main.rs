@@ -271,9 +271,9 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
                 tuiui::dbg_log(&format!("launch: app {id} not yet named {name:?} after 3s"));
             }
             if la.json {
-                println!("{}", serde_json::json!({"app": app.app, "pid": app.pid, "name": name}));
+                put_line(&serde_json::json!({"app": app.app, "pid": app.pid, "name": name}).to_string())?;
             } else {
-                println!("launched app {}", app.app);
+                put_line(&format!("launched app {}", app.app))?;
             }
             return Ok(());
         }
@@ -289,7 +289,7 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
 /// theme/msg` — and by the desktop assistant to drive the UI).
 fn ctl(msg: &tuiui::session::ClientMsg) -> std::io::Result<()> {
     if send_control(msg)? {
-        println!("tuiui: sent");
+        put_line("tuiui: sent")?;
     } else {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
@@ -769,17 +769,13 @@ fn reload() -> std::io::Result<()> {
             std::process::exit(1);
         }
     }
-    println!("tuiui: reloaded");
+    put_line("tuiui: reloaded")?;
     Ok(())
 }
 
 /// Tell a running daemon to shut down, and stop the apphost.
 fn kill() -> std::io::Result<()> {
-    if send_control(&tuiui::session::ClientMsg::Shutdown)? {
-        println!("tuiui: shutdown requested");
-    } else {
-        println!("tuiui: no daemon running");
-    }
+    let reached = send_control(&tuiui::session::ClientMsg::Shutdown)?;
     // Also stop the apphost directly. When a daemon is attached it shuts the
     // apphost down in-band; this covers the case where the apphost is running
     // with no daemon (e.g. the per-user service apphost on its own).
@@ -790,7 +786,8 @@ fn kill() -> std::io::Result<()> {
             let _ = send_and_drain(&mut s, &buf);
         }
     }
-    Ok(())
+    // Last, because `put_line` exits here when nobody reads the output.
+    put_line(if reached { "tuiui: shutdown requested" } else { "tuiui: no daemon running" })
 }
 
 /// Format a `secs` duration as a short human-readable age ("12s", "3m", "1h12m",

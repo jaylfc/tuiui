@@ -48,6 +48,11 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.cmd(&["kill"]).output();
         std::thread::sleep(Duration::from_millis(300));
+        // If `kill` is what broke, stop this test's own servers anyway: match
+        // the whole command line with its private instance dir.
+        let dir = self.root.join("xdg").join(format!("tuiui-{}", self.user));
+        let servers = format!(".*/tuiui --(daemon|apphost) --instance {}", dir.display());
+        let _ = Command::new("pkill").args(["-x", "-f", "--", &servers]).status();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -309,6 +314,46 @@ fn capture_piped_to_closed_reader_exits_quietly() {
     let app = first_app(&env);
     let id = app["id"].to_string();
     exits_quietly_on_closed_pipe(&env, &["capture", &id]);
+}
+
+/// `tuiui kill | head -c0` exits quietly and still stops the app server, also
+/// when no daemon is left to pass the shutdown on.
+#[test]
+fn kill_piped_to_closed_reader_still_stops_the_app_server() {
+    let env = Env::new("kp");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "start failed: {out:?}");
+    let dir = env.root.join("xdg").join(format!("tuiui-{}", env.user));
+    let daemon = format!(".*/tuiui --daemon --instance {}", dir.display());
+    assert!(Command::new("pkill").args(["-x", "-f", "--", &daemon]).status().unwrap().success(), "stop the daemon");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::os::unix::net::UnixStream::connect(dir.join("daemon-ctl.sock")).is_ok() {
+        assert!(Instant::now() < deadline, "the daemon did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(env.run(&["ps"]).0.status.success(), "the app server must outlive its daemon");
+    exits_quietly_on_closed_pipe(&env, &["kill"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while env.run(&["ps"]).0.status.success() {
+        assert!(Instant::now() < deadline, "the app server survived `tuiui kill`");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// An unparseable TUIUI_HEADLESS_SIZE must be logged (naming the bad value and
+/// the fallback size) rather than silently ignored.
+#[test]
+fn invalid_headless_size_is_logged() {
+    let env = Env::new("headsiz");
+    let mut c = env.cmd(&["start"]);
+    c.env("TUIUI_HEADLESS_SIZE", "not-a-size");
+    let out = c.output().expect("run tuiui start");
+    assert!(out.status.success(), "start failed: {out:?}");
+    let log = std::fs::read_to_string(env.root.join("home").join("tuiui-debug.log")).unwrap_or_default();
+    assert!(
+        log.contains("TUIUI_HEADLESS_SIZE") && log.contains("not-a-size") && log.contains("instead"),
+        "debug log did not mention the bad size: {log}"
+    );
 }
 
 fn start_concurrent(bin: &str, xdg: &Path, home: &Path, user: &str) -> std::process::Output {
