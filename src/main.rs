@@ -190,8 +190,8 @@ fn run() -> std::io::Result<()> {
         },
         Some("reload") => reload(),
         Some("service") => match rest.first().map(String::as_str) {
-            Some("install") => tuiui::service::install(),
-            Some("uninstall") => tuiui::service::uninstall(),
+            Some("install") => tuiui::service::install(end_daemon),
+            Some("uninstall") => tuiui::service::uninstall(end_daemon),
             Some("status") | None => tuiui::service::status(),
             Some(other) => {
                 eprintln!("tuiui service: unknown '{other}' (try: install, uninstall, status)");
@@ -844,6 +844,23 @@ fn reload() -> std::io::Result<()> {
     }
     put_line("tuiui: reloaded")?;
     Ok(())
+}
+
+/// Stop a running daemon and wait until it is gone, for `tuiui service`, which
+/// has stopped the app server under it.
+fn end_daemon() {
+    if attach_status().is_none() {
+        return;
+    }
+    let _ = send_control(&tuiui::session::ClientMsg::Shutdown);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while attach_status().is_some() {
+        if Instant::now() >= deadline {
+            eprintln!("tuiui: the old daemon did not exit within 5s; run `tuiui kill`, then `tuiui start`");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Tell a running daemon to shut down, and stop the apphost.
