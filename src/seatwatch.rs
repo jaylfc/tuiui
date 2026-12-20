@@ -107,6 +107,129 @@ impl SeatWatch {
     }
 }
 
+/// The daemon-side watch state for one seat: the pure rules plus what the
+/// daemon still owes it. Kept in [`SeatWatchState`] so a reload keeps the count
+/// and a restart that is already scheduled is not lost.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatWatchEntry {
+    /// The pure restart rules (exits, last start, chain, gave-up flag).
+    #[serde(flatten)]
+    pub watch: SeatWatch,
+    /// A restart is scheduled for this epoch second. `None` = nothing pending.
+    pub restart_at: Option<u64>,
+    /// The app id whose exit has already been handled, so a relaunch (or an
+    /// attach right after it) never counts or restarts the same exit twice.
+    /// `None` until an exit is seen.
+    pub handled_app: Option<u64>,
+    /// Whether the seat's app is known to be running (set when the seat watch
+    /// first sees it, so a dead-but-unhandled exit is distinguishable from a
+    /// seat that was never started).
+    pub running: bool,
+}
+
+impl SeatWatchEntry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// The whole watch file: per-seat state for every instance. Kept in the
+/// instance's socket directory (mode `0600`), so a reload keeps the count and
+/// two instances never share a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatWatchState {
+    #[serde(default, rename = "seat", skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<SeatWatchEntryFor>,
+}
+
+/// One entry, tagged with the seat it belongs to. The seat name is the key; the
+/// instance is implied by the file's location (one file per socket directory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatWatchEntryFor {
+    pub name: String,
+    #[serde(flatten)]
+    pub entry: SeatWatchEntry,
+}
+
+impl SeatWatchState {
+    /// Parse the watch file. A missing or empty file holds no state; a corrupt
+    /// one is treated as empty (the daemon starts the count over rather than
+    /// failing to restart seats).
+    pub fn parse(text: &str) -> SeatWatchState {
+        toml::from_str(text).unwrap_or_default()
+    }
+
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    /// The entry for `name`, or a fresh one.
+    pub fn entry_mut(&mut self, name: &str) -> &mut SeatWatchEntry {
+        if !self.entries.iter().any(|e| e.name == name) {
+            self.entries.push(SeatWatchEntryFor { name: name.to_string(), entry: SeatWatchEntry::new() });
+        }
+        // Safe: the entry was just ensured above.
+        &mut self.entries.iter_mut().find(|e| e.name == name).unwrap().entry
+    }
+
+    /// The entry for `name`, if any.
+    pub fn entry(&self, name: &str) -> Option<&SeatWatchEntry> {
+        self.entries.iter().find(|e| e.name == name).map(|e| &e.entry)
+    }
+}
+
+impl SeatWatchEntry {
+    /// Whether a restart is due at `now` (and not yet fired).
+    pub fn restart_due(&self, now: u64) -> bool {
+        self.restart_at.is_some_and(|t| now >= t)
+    }
+
+    /// Clear a scheduled restart (it fired, or the seat was started by hand).
+    pub fn clear_restart(&mut self) {
+        self.restart_at = None;
+    }
+}
+
+/// The watch file path inside the instance's socket directory.
+pub fn state_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("seatwatch.toml")
+}
+
+/// Load the watch state from `dir`. A missing file is empty; an unreadable or
+/// corrupt one is empty too (never an error: the daemon restarts seats with a
+/// fresh count rather than refusing to restart them).
+pub fn load(dir: &std::path::Path) -> SeatWatchState {
+    match std::fs::read_to_string(state_path(dir)) {
+        Ok(text) => SeatWatchState::parse(&text),
+        Err(_) => SeatWatchState::default(),
+    }
+}
+
+/// Write the watch state to `dir`, mode `0600`, in one step (a temp file
+/// renamed over the target), so a reader never sees a half-written file. The
+/// directory is created if needed. Errors are returned but the daemon treats a
+/// failed write as non-fatal (the count simply is not persisted this round).
+pub fn save(dir: &std::path::Path, state: &SeatWatchState) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = state.to_toml().map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(dir)?;
+    let target = state_path(dir);
+    let tmp = target.with_file_name(format!(".seatwatch.toml.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let done = (|| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +314,44 @@ mod tests {
         w.note_start(100); // `seat start <name>`
         assert!(!w.failed(), "a manual start clears failed");
         assert_eq!(w.exit_count(), 5, "the exit count is kept");
+    }
+
+    #[test]
+    fn the_watch_state_round_trips_through_the_file() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = SeatWatchState::default();
+        {
+            let e = st.entry_mut("sleeper");
+            e.watch.note_start(1000);
+            e.watch.note_exit(1010); // schedules a restart
+            e.restart_at = Some(1015);
+            e.handled_app = Some(7);
+            e.running = true;
+        }
+        save(&dir, &st).unwrap();
+        // The file is readable by this user only.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(state_path(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let back = load(&dir);
+        assert_eq!(back, st, "the state survives the file");
+        let e = back.entry("sleeper").unwrap();
+        assert_eq!(e.restart_at, Some(1015), "the pending restart survives");
+        assert_eq!(e.handled_app, Some(7), "the handled app survives");
+        assert!(e.running);
+        assert_eq!(e.watch.exit_count(), 1, "the exit count survives");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_empty_not_an_error() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(state_path(&dir), "not toml at all {{{").unwrap();
+        let st = load(&dir);
+        assert!(st.entries.is_empty(), "a corrupt file starts the count over");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
