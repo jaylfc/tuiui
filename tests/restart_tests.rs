@@ -15,18 +15,23 @@ impl Env {
         let user = format!("rs{}{}", std::process::id(), tag);
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("restart-{user}"));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("xdg")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(root.join("inst")).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root.join("xdg"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for d in ["home", "tmp", "inst"] {
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Env { root, user }
     }
 
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_tuiui"))
+            .arg("--instance")
+            .arg(self.root.join("inst"))
             .args(args)
-            .env("XDG_RUNTIME_DIR", self.root.join("xdg"))
             .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
             .env("USER", &self.user)
             .env_remove("TUIUI_DEBUG")
             .stdin(Stdio::null())
@@ -138,7 +143,7 @@ fn restart_usage_error_exits_2() {
 fn fake_apphost(env: &Env, first: Option<&'static str>, hold: Duration) -> std::thread::JoinHandle<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    let dir = env.root.join("xdg").join(format!("tuiui-{}", env.user));
+    let dir = env.root.join("inst");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.join("apphost.sock")).unwrap();
