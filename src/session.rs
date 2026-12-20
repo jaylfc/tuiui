@@ -1412,10 +1412,6 @@ impl SessionCore {
     /// Whether a frontend-only reload was requested (apps stay alive).
     pub fn reload_requested(&self) -> bool { self.reload }
 
-    /// Number of apps the host currently owns (regardless of whether the
-    /// frontend has a window for each). The daemon uses this to decide whether
-    /// this is a fresh start (auto-launch configured apps) or a reload/recovery
-    /// against an apphost that already has apps (restore, don't re-launch).
     #[doc(hidden)]
     pub fn close_log_for_test(&self) -> &[String] {
         &self.close_log
@@ -1432,6 +1428,10 @@ impl SessionCore {
         self.wm.z_ordered().iter().filter(|w| w.minimized).count()
     }
 
+    /// Number of apps the host currently owns (regardless of whether the
+    /// frontend has a window for each). The daemon uses this to decide whether
+    /// this is a fresh start (auto-launch configured apps) or a reload/recovery
+    /// against an apphost that already has apps (restore, don't re-launch).
     pub fn host_app_count(&self) -> usize {
         self.apphost.list().len()
     }

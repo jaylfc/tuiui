@@ -289,6 +289,48 @@ fn capture_piped_to_closed_reader_exits_quietly() {
     assert!(out.status.code() == Some(0) || out.status.code() == Some(141), "{:?}", out.status);
 }
 
+/// `tuiui kill | head -c0` must exit quietly: println! panics on EPIPE,
+/// the put_line path must not.
+#[test]
+fn kill_piped_to_closed_reader_exits_quietly() {
+    let env = Env::new("killpipe");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "start failed: {out:?}");
+    let mut head = Command::new("head")
+        .arg("-c0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn head");
+    let out = env
+        .cmd(&["kill"])
+        .stdout(head.stdin.take().unwrap())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run tuiui kill");
+    let _ = head.wait();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+}
+
+/// An unparseable TUIUI_HEADLESS_SIZE must be logged (naming the bad value and
+/// the fallback size) rather than silently ignored.
+#[test]
+fn invalid_headless_size_is_logged() {
+    let env = Env::new("headsiz");
+    let _ = std::fs::remove_dir_all(env.root.join("home").join("tuiui-debug.log"));
+    let mut c = env.cmd(&["start"]);
+    c.env("TUIUI_HEADLESS_SIZE", "not-a-size");
+    let out = c.output().expect("run tuiui start");
+    assert!(out.status.success(), "start failed: {out:?}");
+    let log = std::fs::read_to_string(env.root.join("home").join("tuiui-debug.log")).unwrap_or_default();
+    assert!(
+        log.contains("TUIUI_HEADLESS_SIZE") && log.contains("not-a-size") && log.contains("instead"),
+        "debug log did not mention the bad size: {log}"
+    );
+}
+
 fn start_concurrent(bin: &str, xdg: &Path, home: &Path, user: &str) -> std::process::Output {
     let mut c = Command::new(bin);
     c.arg("start")

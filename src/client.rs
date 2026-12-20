@@ -605,15 +605,40 @@ pub(crate) fn encode_key(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
         KeyCode::Left => b"\x1b[D".to_vec(),
         KeyCode::Home => b"\x1b[H".to_vec(),
         KeyCode::End => b"\x1b[F".to_vec(),
-        // Shift+PageUp/PageDown always page tuiui's scrollback (scrollkeys.rs).
-        KeyCode::PageUp if mods.contains(KeyModifiers::SHIFT) => b"\x1b[5;2~".to_vec(),
-        KeyCode::PageDown if mods.contains(KeyModifiers::SHIFT) => b"\x1b[6;2~".to_vec(),
-        KeyCode::PageUp => b"\x1b[5~".to_vec(),
-        KeyCode::PageDown => b"\x1b[6~".to_vec(),
+        // Shift alone stays the xterm form tuiui's own scrollback keys claim
+        // (scrollkeys.rs); Ctrl or Alt (alone or with Shift) must reach the
+        // app, so emit the xterm modifier form. scrollkeys.rs only recognises
+        // the plain and the ;2 encodings.
+        KeyCode::PageUp if mods == KeyModifiers::SHIFT => b"\x1b[5;2~".to_vec(),
+        KeyCode::PageDown if mods == KeyModifiers::SHIFT => b"\x1b[6;2~".to_vec(),
+        KeyCode::PageUp => encode_page(5, mods),
+        KeyCode::PageDown => encode_page(6, mods),
         KeyCode::Delete => b"\x1b[3~".to_vec(),
         KeyCode::BackTab => b"\x1b[Z".to_vec(),
         _ => vec![],
     }
+}
+
+/// Encode a page key in xterm's modifier form: `ESC [ <n> ; <m> ~` where
+/// `m` = 1 + Shift + 2*Alt + 4*Ctrl. Plain and Shift-only stay the forms
+/// scrollkeys.rs understands (`ESC [ <n> ~` and `ESC [ <n> ;2~`); any Ctrl or
+/// Alt combination is sent in the modifier form so the app sees it.
+fn encode_page(n: u8, mods: KeyModifiers) -> Vec<u8> {
+    let mut m = 1u8;
+    if mods.contains(KeyModifiers::SHIFT) {
+        m += 1;
+    }
+    if mods.contains(KeyModifiers::ALT) {
+        m += 2;
+    }
+    if mods.contains(KeyModifiers::CONTROL) {
+        m += 4;
+    }
+    let plain = !(mods.contains(KeyModifiers::SHIFT) || mods.contains(KeyModifiers::ALT) || mods.contains(KeyModifiers::CONTROL));
+    if plain {
+        return format!("\x1b[{n}~").into_bytes();
+    }
+    format!("\x1b[{n};{m}~").into_bytes()
 }
 
 #[cfg(test)]
@@ -715,6 +740,25 @@ mod tests {
         }
         assert_eq!(classify(&encode_key(KeyCode::Up, none)), None);
         assert_eq!(encode_key(KeyCode::Delete, none), b"\x1b[3~");
+        assert_eq!(encode_key(KeyCode::PageUp, none), b"\x1b[5~");
+        assert_eq!(encode_key(KeyCode::PageDown, none), b"\x1b[6~");
+        let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(encode_key(KeyCode::PageUp, ctrl), b"\x1b[5;5~");
+        assert_eq!(encode_key(KeyCode::PageDown, alt), b"\x1b[6;3~");
+        assert_eq!(encode_key(KeyCode::PageUp, ctrl_shift), b"\x1b[5;6~");
+        assert_eq!(encode_key(KeyCode::PageUp, alt), b"\x1b[5;3~");
+        assert_eq!(encode_key(KeyCode::PageDown, ctrl_shift), b"\x1b[6;6~");
+        for (code, mods) in [
+            (KeyCode::PageUp, ctrl),
+            (KeyCode::PageDown, alt),
+            (KeyCode::PageUp, ctrl_shift),
+            (KeyCode::PageDown, ctrl_shift),
+            (KeyCode::PageUp, alt),
+        ] {
+            assert_eq!(classify(&encode_key(code, mods)), None, "{code:?} {mods:?}");
+        }
     }
 }
 
