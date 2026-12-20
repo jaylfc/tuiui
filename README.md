@@ -123,6 +123,24 @@ tuiui attach             # attach (or `tuiui open` to take over from another cli
 tuiui kill               # stop the daemon and its apps
 ```
 
+#### Saved seats
+
+A seat is a saved `tuiui launch` that `tuiui start` brings back, for example after a reboot:
+
+```bash
+tuiui seat add work --cwd ~/proj --max -- claude --continue
+tuiui seat add logs -- tail -F /var/log/syslog   # no --cwd: the current directory
+tuiui start              # starts the daemon, then every enabled seat that is not running
+tuiui seat list          # --json for scripts
+tuiui seat stop work     # end the app and keep it stopped, also after the next `tuiui start`
+tuiui seat start work    # open it now and enable it again
+tuiui seat remove work   # forget the seat; its app keeps running
+```
+
+`seat stop --all` stops every seat and `seat start --all` starts every enabled one. Seats open `seat_stagger_secs` apart (`config.toml`, default 20). `tuiui start` exits 1 if a seat could not be started; the others still are.
+
+Seats are kept in `~/.config/tuiui/seats.toml`, readable only by you. Each belongs to the instance it was added in (see `--instance` below), also when that is the default one: in a script where `XDG_RUNTIME_DIR` differs, name the directory with `--instance`. It is a plain file, so a command with an argument that looks like a credential (`--api-key`, `--token`, `API_KEY=...`) is refused: let the program use its own login or read a file.
+
 ### Scripting
 
 Every tuiui instance lives in its own socket directory (`$XDG_RUNTIME_DIR/tuiui-<user>`), and the daemon and apphost it spawns carry that dir on their argv:
@@ -285,14 +303,14 @@ the apphost comes back empty, with no apps.
 LaunchAgent on macOS, a systemd `--user` unit on Linux / WSL2; without
 systemd it falls back to a `~/.profile` block). On Linux / WSL2, run
 `loginctl enable-linger $USER` so it starts at boot rather than at login.
-It launches only the apphost itself: your agent seats are not restored
-automatically.
+It launches only the apphost itself. Run `tuiui start` after the reboot to open
+your [saved seats](#saved-seats) again; nothing runs it at boot for you yet.
 
 Agent CLIs resume their own sessions: `tuiui ps --json` reports each Claude
-app's session id in its `claude` field, so a seat script can relaunch where it
-left off (with the apphost already running, e.g. via the service above):
+app's session id in its `claude` field, so a saved seat can carry on where it
+left off:
 
-    tuiui launch --name <seat> --max -- claude --resume <id> ...
+    tuiui seat add <seat> --cwd <dir> --max -- claude --resume <id> ...
 
 ### Current development setup
 
@@ -342,6 +360,7 @@ auto_tile = false
 page_keys_scroll = true   # PageUp/PageDown page an inline app's history (Settings → Windows)
 launch_maximized = false  # true = new windows open maximized (Settings → Windows)
 headless_size = "160x45"  # desktop size before any client attaches (COLSxROWS; cols 40-1000, rows 10-500)
+seat_stagger_secs = 20    # pause between saved seats when `tuiui start` opens them
 
 # Working-directory picker (for coding agents flagged requires_cwd)
 default_project_dir = "~/Development"   # picker opens here (default: ~)

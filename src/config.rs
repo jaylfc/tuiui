@@ -141,6 +141,10 @@ pub struct Config {
     /// keeps its name either way.
     #[serde(default)]
     pub follow_app_titles: bool,
+    /// Seconds between two saved seats when `tuiui start` or `tuiui seat start
+    /// --all` brings them up, so several heavy programs do not start at once.
+    #[serde(default = "default_seat_stagger_secs")]
+    pub seat_stagger_secs: u64,
 }
 
 impl Config {
@@ -188,6 +192,7 @@ impl Default for Config {
             update_branch: default_update_branch(),
             dock_badges: default_dock_badges(),
             follow_app_titles: false,
+            seat_stagger_secs: default_seat_stagger_secs(),
         }
     }
 }
@@ -233,6 +238,7 @@ fn default_update_branch() -> String { "main".into() }
 /// Branches the Updates-section switcher cycles through.
 pub const UPDATE_BRANCHES: &[&str] = &["main", "dev"];
 
+fn default_seat_stagger_secs() -> u64 { 20 }
 fn default_grid_rows() -> u8 { 2 }
 fn default_grid_cols() -> u8 { 2 }
 
@@ -265,14 +271,19 @@ impl Config {
         })
     }
 
+    /// Where the config file is, whether or not it exists: `None` only without
+    /// a home directory.
+    pub fn path() -> Option<std::path::PathBuf> {
+        config_file_path(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir())
+    }
+
     /// Parse a `Config` from a TOML string.
     pub fn from_toml_str(s: &str) -> Result<Config, toml::de::Error> { toml::from_str(s) }
 
     /// Load from `$XDG_CONFIG_HOME/tuiui/config.toml` (or `~/.config/tuiui/config.toml`),
     /// falling back to defaults on any error.
     pub fn load() -> Config {
-        let path = config_file_path(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir());
-        if let Some(p) = path {
+        if let Some(p) = Config::path() {
             if let Ok(text) = std::fs::read_to_string(&p) {
                 if let Ok(cfg) = Config::from_toml_str(&text) { return cfg; }
             }
@@ -286,7 +297,7 @@ impl Config {
     /// Note: this serialises the live config, so any hand-written comments in the
     /// file are not preserved.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_file_path(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir())
+        let path = Config::path()
             .ok_or_else(|| std::io::Error::other("no config directory"))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
