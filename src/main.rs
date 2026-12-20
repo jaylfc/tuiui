@@ -775,11 +775,7 @@ fn reload() -> std::io::Result<()> {
 
 /// Tell a running daemon to shut down, and stop the apphost.
 fn kill() -> std::io::Result<()> {
-    if send_control(&tuiui::session::ClientMsg::Shutdown)? {
-        put_line("tuiui: shutdown requested")?;
-    } else {
-        put_line("tuiui: no daemon running")?;
-    }
+    let reached = send_control(&tuiui::session::ClientMsg::Shutdown)?;
     // Also stop the apphost directly. When a daemon is attached it shuts the
     // apphost down in-band; this covers the case where the apphost is running
     // with no daemon (e.g. the per-user service apphost on its own).
@@ -790,7 +786,8 @@ fn kill() -> std::io::Result<()> {
             let _ = send_and_drain(&mut s, &buf);
         }
     }
-    Ok(())
+    // Last, because `put_line` exits here when nobody reads the output.
+    put_line(if reached { "tuiui: shutdown requested" } else { "tuiui: no daemon running" })
 }
 
 /// Format a `secs` duration as a short human-readable age ("12s", "3m", "1h12m",

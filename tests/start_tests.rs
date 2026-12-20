@@ -311,29 +311,28 @@ fn capture_piped_to_closed_reader_exits_quietly() {
     exits_quietly_on_closed_pipe(&env, &["capture", &id]);
 }
 
-/// `tuiui kill | head -c0` must exit quietly: println! panics on EPIPE,
-/// the put_line path must not.
+/// `tuiui kill | head -c0` exits quietly and still stops the app server, also
+/// when no daemon is left to pass the shutdown on.
 #[test]
-fn kill_piped_to_closed_reader_exits_quietly() {
-    let env = Env::new("killpipe");
+fn kill_piped_to_closed_reader_still_stops_the_app_server() {
+    let env = Env::new("kp");
     let (out, _) = env.run(&["start"]);
     assert!(out.status.success(), "start failed: {out:?}");
-    let mut head = Command::new("head")
-        .arg("-c0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("spawn head");
-    let out = env
-        .cmd(&["kill"])
-        .stdout(head.stdin.take().unwrap())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run tuiui kill");
-    let _ = head.wait();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("panicked"), "{err}");
-    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+    let dir = env.root.join("xdg").join(format!("tuiui-{}", env.user));
+    let daemon = format!(".*/tuiui --daemon --instance {}", dir.display());
+    assert!(Command::new("pkill").args(["-x", "-f", "--", &daemon]).status().unwrap().success(), "stop the daemon");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::os::unix::net::UnixStream::connect(dir.join("daemon-ctl.sock")).is_ok() {
+        assert!(Instant::now() < deadline, "the daemon did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(env.run(&["ps"]).0.status.success(), "the app server must outlive its daemon");
+    exits_quietly_on_closed_pipe(&env, &["kill"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while env.run(&["ps"]).0.status.success() {
+        assert!(Instant::now() < deadline, "the app server survived `tuiui kill`");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// An unparseable TUIUI_HEADLESS_SIZE must be logged (naming the bad value and
@@ -341,7 +340,6 @@ fn kill_piped_to_closed_reader_exits_quietly() {
 #[test]
 fn invalid_headless_size_is_logged() {
     let env = Env::new("headsiz");
-    let _ = std::fs::remove_dir_all(env.root.join("home").join("tuiui-debug.log"));
     let mut c = env.cmd(&["start"]);
     c.env("TUIUI_HEADLESS_SIZE", "not-a-size");
     let out = c.output().expect("run tuiui start");
