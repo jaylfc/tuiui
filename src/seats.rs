@@ -381,6 +381,8 @@ mod tests {
         }
         let e = Seats::parse(&format!("{seat}args = [\"hunter2\" \"x\"]\n")).unwrap_err();
         assert!(e.starts_with("line 5: ") && !e.contains("hunter2"), "{e}");
+        let e = Seats::parse(&format!("{seat}args = \"hunter2\"\n")).unwrap_err();
+        assert!(e.starts_with("line 5: ") && e.contains("expected") && !e.contains("hunter2"), "{e}");
     }
 
     #[test]
@@ -393,5 +395,15 @@ mod tests {
         seat.instance = None;
         assert!(scope("/run/t", true).owns(&seat));
         assert!(!scope("/run/a", false).owns(&seat));
+    }
+
+    /// The default directory follows `XDG_RUNTIME_DIR`, so a login shell and a
+    /// boot script can have different ones. A seat must not run in both.
+    #[test]
+    fn a_default_seat_stays_in_the_directory_it_was_added_in() {
+        let seat = parse_add(&v(&["one", "true"]), Path::new("/"), &scope("/run/t", true)).unwrap();
+        assert!(scope("/run/t", true).owns(&seat));
+        assert!(scope("/run/t", false).owns(&seat));
+        assert!(!scope("/tmp/t", true).owns(&seat));
     }
 }
