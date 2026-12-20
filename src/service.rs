@@ -307,6 +307,33 @@ fn systemctl(args: &[&str]) -> io::Result<()> {
     }
 }
 
+/// What `install` asks of `systemctl --user`, in order.
+const SYSTEMD_INSTALL: [&[&str]; 4] = [
+    &["daemon-reload"],
+    &["enable", "--now", SYSTEMD_UNIT],
+    &["enable", SYSTEMD_SEATS_UNIT],
+    // Not waited for: the seats open with pauses between them.
+    &["start", "--no-block", SYSTEMD_SEATS_UNIT],
+];
+
+/// Run `launchctl <args>`; whether it succeeded.
+fn launchctl(args: &[&str]) -> io::Result<bool> {
+    Ok(Command::new("launchctl").stdin(Stdio::null()).args(args).status()?.success())
+}
+
+/// Load one LaunchAgent through `run` (`launchctl`).
+fn load_agent(domain: &str, path: &str, run: &mut dyn FnMut(&[&str]) -> io::Result<bool>) -> io::Result<()> {
+    if !run(&["bootstrap", domain, path])? {
+        // Older macOS fallback.
+        let _ = run(&["load", "-w", path]);
+    }
+    Ok(())
+}
+
+/// Stub for the red run.
+#[cfg(test)]
+fn end_stale_daemon(_tries: u32, _answers: impl FnMut() -> bool, _end: impl FnOnce()) {}
+
 /// Install + start the per-user service for this platform.
 pub fn install() -> io::Result<()> {
     let exe = current_exe()?;
@@ -324,12 +351,8 @@ pub fn install() -> io::Result<()> {
                 write_file(&path, &text)?;
                 let ps = path.to_string_lossy();
                 // Replace any existing instance.
-                let _ = Command::new("launchctl").stdin(Stdio::null()).args(["bootout", &domain, &ps]).status();
-                let st = Command::new("launchctl").stdin(Stdio::null()).args(["bootstrap", &domain, &ps]).status()?;
-                if !st.success() {
-                    // Older macOS fallback.
-                    let _ = Command::new("launchctl").stdin(Stdio::null()).args(["load", "-w", &ps]).status();
-                }
+                let _ = launchctl(&["bootout", &domain, &ps]);
+                load_agent(&domain, &ps, &mut launchctl)?;
             }
             println!("tuiui: service installed (launchd: {LAUNCHD_LABEL}, {LAUNCHD_SEATS_LABEL}).");
         }
@@ -339,11 +362,9 @@ pub fn install() -> io::Result<()> {
             {
                 write_file(&systemd_unit_path(unit).ok_or_else(|| io::Error::other("no config dir"))?, &text)?;
             }
-            systemctl(&["daemon-reload"])?;
-            systemctl(&["enable", "--now", SYSTEMD_UNIT])?;
-            systemctl(&["enable", SYSTEMD_SEATS_UNIT])?;
-            // Not waited for: the seats open with pauses between them.
-            systemctl(&["start", "--no-block", SYSTEMD_SEATS_UNIT])?;
+            for args in SYSTEMD_INSTALL {
+                systemctl(args)?;
+            }
             // Left by an install from a shell that could not reach systemd.
             remove_profile_block()?;
             println!("tuiui: service installed (systemd --user: {SYSTEMD_UNIT}, {SYSTEMD_SEATS_UNIT}).");
@@ -642,6 +663,61 @@ mod tests {
         assert!(u.contains("\nExecStart=\"/opt/my apps/tuiui\" start\n"), "{u}");
     }
 
+    /// systemd replaces `$` in the arguments only: a doubled one in the program
+    /// path is looked up as two.
+    #[test]
+    fn a_dollar_in_the_program_path_stays_single() {
+        for u in [systemd_unit("/x/tools$/tuiui", &env()), systemd_seats_unit("/x/tools$/tuiui", &env())] {
+            assert!(u.contains("\nExecStart=/x/tools$/tuiui "), "{u}");
+        }
+    }
+
+    /// The seats unit stays active after its job is done, so `start` would not
+    /// open the seats again after a `tuiui kill`.
+    #[test]
+    fn installing_again_runs_the_seats_job_again() {
+        assert!(SYSTEMD_INSTALL.contains(&["restart", "--no-block", SYSTEMD_SEATS_UNIT].as_slice()));
+        // The app server must not be restarted: its apps keep running.
+        assert!(SYSTEMD_INSTALL.contains(&["enable", "--now", SYSTEMD_UNIT].as_slice()));
+        assert!(!SYSTEMD_INSTALL.iter().any(|c| c.contains(&"restart") && c.contains(&SYSTEMD_UNIT)));
+    }
+
+    /// Load an agent with a fake `launchctl`; returns the result and the calls.
+    fn load(bootstrap: bool, load: bool) -> (io::Result<()>, Vec<String>) {
+        let mut calls = Vec::new();
+        let res = load_agent("gui/1", "/x/a.plist", &mut |args| {
+            calls.push(args.join(" "));
+            Ok(if args[0] == "bootstrap" { bootstrap } else { load })
+        });
+        (res, calls)
+    }
+
+    #[test]
+    fn an_agent_that_does_not_load_is_an_error() {
+        let (res, calls) = load(true, false);
+        assert!(res.is_ok());
+        assert_eq!(calls, ["bootstrap gui/1 /x/a.plist"]);
+        let (res, calls) = load(false, true);
+        assert!(res.is_ok());
+        assert_eq!(calls, ["bootstrap gui/1 /x/a.plist", "load -w /x/a.plist"]);
+        let e = load(false, false).0.unwrap_err().to_string();
+        assert!(e.contains("launchctl bootstrap gui/1 /x/a.plist") && e.contains("launchctl load -w /x/a.plist"), "{e}");
+    }
+
+    #[test]
+    fn the_daemon_ends_only_with_its_app_server() {
+        let ended = |answers: &[bool]| {
+            let mut answers = answers.iter().copied();
+            let mut ended = false;
+            end_stale_daemon(3, || answers.next().unwrap_or(true), || ended = true);
+            ended
+        };
+        assert!(ended(&[false]), "a daemon without an app server can open nothing");
+        assert!(ended(&[true, true, false]), "the app server may take a moment to go");
+        // Not the service's app server: its apps are live and need the daemon.
+        assert!(!ended(&[true, true, true]));
+    }
+
     fn facts(seats: Installed, linger: Option<bool>) -> Facts {
         Facts {
             exe: "/usr/local/bin/tuiui".into(),
@@ -692,7 +768,9 @@ mod tests {
     fn systemd_that_does_not_answer_here_is_not_called_missing() {
         let line = |seats| boot_line(Backend::Profile, &Facts { systemd_host: true, apphost: seats, ..facts(seats, None) });
         let l = line(Installed::Yes);
-        assert!(l.starts_with("starts at boot: no, at login"), "{l}");
+        // Units from an earlier install may still start it at boot.
+        assert!(l.starts_with("starts at boot: unknown,"), "{l}");
+        assert!(l.contains("~/.profile runs `tuiui start` when you log in"), "{l}");
         assert!(l.contains("`systemctl --user` does not answer in this shell"), "{l}");
         assert!(l.contains("log in as someone"), "{l}");
         assert!(!l.contains("no user systemd"), "{l}");
