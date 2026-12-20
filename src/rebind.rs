@@ -36,8 +36,10 @@ pub struct RebindListener {
 struct State {
     listener: Arc<UnixListener>,
     ident: Option<Ident>,
-    /// Another live process's socket at our path, already logged.
-    foreign: Option<Ident>,
+    /// Another live process's socket at our path, already logged, and that
+    /// process. While it runs we do not connect again: a daemon busy with an
+    /// attached client would queue every probe.
+    foreign: Option<(Ident, Option<libc::pid_t>)>,
     /// Last re-bind failure, so a lasting one is logged once, not every check.
     last_error: Option<String>,
     closed: bool,
@@ -45,6 +47,12 @@ struct State {
 
 fn ident(path: &Path) -> Option<Ident> {
     std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 sends nothing, it only checks that the process exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
@@ -105,19 +113,22 @@ impl RebindListener {
         if now.is_some() && now == st.ident {
             return true;
         }
-        if now.is_some() {
-            if now == st.foreign {
+        if let Some(theirs) = now {
+            let known = st.foreign.filter(|(id, _)| *id == theirs);
+            if known.and_then(|(_, pid)| pid).is_some_and(alive) {
                 return true;
             }
             // Only a refused connection proves nobody listens there.
-            let stale = matches!(UnixStream::connect(&self.path), Err(e) if e.kind() == ErrorKind::ConnectionRefused);
-            if !stale {
-                crate::dbg_log(&format!(
-                    "{}: another process owns {}; leaving it alone",
-                    self.name,
-                    self.path.display()
-                ));
-                st.foreign = now;
+            let probe = UnixStream::connect(&self.path);
+            if !matches!(&probe, Err(e) if e.kind() == ErrorKind::ConnectionRefused) {
+                if known.is_none() {
+                    crate::dbg_log(&format!(
+                        "{}: another process owns {}; leaving it alone",
+                        self.name,
+                        self.path.display()
+                    ));
+                }
+                st.foreign = Some((theirs, probe.ok().and_then(|s| crate::peercred::peer_pid(&s))));
                 return true;
             }
         }
@@ -264,8 +275,30 @@ mod tests {
         let theirs = ident(&s.sock());
         assert!(l.check());
         assert_eq!(ident(&s.sock()), theirs);
+        let me = std::process::id() as libc::pid_t;
+        assert_eq!(l.state().foreign, theirs.map(|id| (id, Some(me))), "the owner's pid is remembered");
         l.close();
         assert_eq!(ident(&s.sock()), theirs, "close must not remove their socket");
+    }
+
+    #[test]
+    fn takes_the_path_back_once_the_other_process_is_gone() {
+        let s = Scratch::new("reclaim");
+        let l = RebindListener::bind(&s.sock(), "test").unwrap();
+        std::fs::rename(s.sock(), s.0.join("d/old")).unwrap();
+        let other = UnixListener::bind(s.sock()).unwrap();
+        assert!(l.check());
+        // Stand in for the owner with a process that has already ended.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let theirs = ident(&s.sock());
+        l.state().foreign = theirs.map(|id| (id, Some(child.id() as libc::pid_t)));
+        assert!(l.check());
+        assert_eq!(ident(&s.sock()), theirs, "someone still listens there");
+        drop(other);
+        l.state().foreign = theirs.map(|id| (id, Some(child.id() as libc::pid_t)));
+        assert!(l.check());
+        assert!(reachable(&l));
     }
 
     #[test]

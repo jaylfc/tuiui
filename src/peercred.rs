@@ -72,3 +72,28 @@ pub fn check_or_log(s: &UnixStream, name: &str) -> bool {
     }
     ok
 }
+
+/// The pid behind the other end of `s`; for a connecting client, the process
+/// that listens. `None` when the kernel cannot say.
+pub fn peer_pid(s: &UnixStream) -> Option<libc::pid_t> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (level, name, mut val) = (libc::SOL_SOCKET, libc::SO_PEERCRED, libc::ucred { pid: 0, uid: 0, gid: 0 });
+    #[cfg(target_vendor = "apple")]
+    let (level, name, mut val) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0 as libc::pid_t);
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+        // SAFETY: `val` and `len` are valid for writes and `len` holds the
+        // exact size of `val`; the fd stays open because `s` is borrowed.
+        let rc = unsafe { libc::getsockopt(s.as_raw_fd(), level, name, (&raw mut val).cast(), &mut len) };
+        #[cfg(not(target_vendor = "apple"))]
+        let val = val.pid;
+        (rc == 0 && val > 0).then_some(val)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = s.as_raw_fd();
+        None
+    }
+}

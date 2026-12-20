@@ -95,6 +95,10 @@ impl Drop for Env {
         chmod(&self.xdg(), 0o700);
         let _ = self.run(&["kill"]);
         std::thread::sleep(Duration::from_millis(300));
+        // If a test failed because the sockets are gone, `kill` reached nobody.
+        // Match the whole command line with this test's own instance dir.
+        let servers = format!(".*/tuiui --(daemon|apphost) --instance {}", self.socket_dir().display());
+        let _ = Command::new("pkill").args(["-x", "-f", "--", &servers]).status();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
