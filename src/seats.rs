@@ -3,6 +3,7 @@
 //! file, its locks and the checks on what may be saved; the commands are in
 //! `cli_seat.rs`.
 
+use crate::autoanswer::AnswerSpec;
 use crate::launchargs::{self, LaunchArgs};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -11,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const ADD_USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] -- <command> [args...]";
+pub const ADD_USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] -- <command> [args...]";
 
 /// One saved `tuiui launch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,12 @@ pub struct Seat {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// `--answer` rules as they were typed (`TEXT=KEYS`), given at every start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
+    /// `--answer-timeout` in seconds; absent means the default of `tuiui launch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_timeout: Option<u64>,
     /// Whether `tuiui start` brings it up; `seat stop` clears it.
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -106,6 +113,10 @@ impl Seats {
             }
             if !Path::new(&s.cwd).is_absolute() {
                 return Err(format!("seat {}: cwd must be an absolute path", s.name));
+            }
+            s.answer_specs()?;
+            if s.answer_timeout.is_some_and(|t| !(1..=600).contains(&t)) {
+                return Err(format!("seat {}: answer_timeout must be between 1 and 600 seconds", s.name));
             }
             let same = |o: &&Seat| o.name == s.name && o.instance.as_ref().map(Path::new) == s.instance.as_ref().map(Path::new);
             if all.seats[..i].iter().any(|o| same(&o)) {
@@ -226,8 +237,24 @@ pub fn parse_add(args: &[String], cur_dir: &Path, scope: &Scope) -> Result<Seat,
     let named: Vec<String> = ["--name", name].into_iter().map(String::from).chain(rest.iter().cloned()).collect();
     let la = launchargs::parse_launch_args(&named, cur_dir).map_err(|e| e.replace(launchargs::USAGE, ADD_USAGE))?;
     let flags = &rest[..rest.len() - la.args.len() - 1];
-    if la.place.is_some() || la.json || flags.iter().any(|f| f == "--name") {
-        return Err(format!("a seat takes only --cwd and --max\n{ADD_USAGE}"));
+    // Only flags a seat stores are let through, so a new `tuiui launch` flag is
+    // refused here instead of being dropped without a word.
+    let (mut answers, mut answer_timeout) = (Vec::new(), None);
+    let mut words = flags.iter();
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--max" => {}
+            "--cwd" => {
+                words.next();
+            }
+            "--answer" => answers.extend(words.next().cloned()),
+            "--answer-timeout" => {
+                words.next();
+                answer_timeout = Some(la.answer_timeout);
+            }
+            "--" => break,
+            _ => return Err(format!("a seat takes only --cwd, --max, --answer and --answer-timeout\n{ADD_USAGE}")),
+        }
     }
     if let Some(what) = credential(std::iter::once(&la.command).chain(&la.args)) {
         return Err(format!(
@@ -248,25 +275,42 @@ pub fn parse_add(args: &[String], cur_dir: &Path, scope: &Scope) -> Result<Seat,
         max: la.maximized,
         command: la.command,
         args: la.args,
+        answers,
+        answer_timeout,
         enabled: true,
         instance: Some(utf8(scope.dir.clone())?),
     })
 }
 
 impl Seat {
+    /// Seconds an answer rule of this seat waits for its text.
+    pub fn answer_secs(&self) -> u64 {
+        crate::autoanswer::timeout_secs(self.answer_timeout.unwrap_or(0))
+    }
+
+    /// The rules in `answers`. The error does not quote the rule: the file may
+    /// hold something private.
+    fn answer_specs(&self) -> Result<Vec<AnswerSpec>, String> {
+        let parse = |(i, raw): (usize, &String)| {
+            launchargs::parse_answer(raw)
+                .map_err(|_| format!("seat {}: answer {} must be TEXT=KEYS, with key names like Enter or Down", self.name, i + 1))
+        };
+        self.answers.iter().enumerate().map(parse).collect()
+    }
+
     /// The launch this seat stands for.
-    pub fn launch_args(&self) -> LaunchArgs {
-        LaunchArgs {
+    pub fn launch_args(&self) -> Result<LaunchArgs, String> {
+        Ok(LaunchArgs {
             place: None,
             cwd: Some(PathBuf::from(&self.cwd)),
             name: Some(self.name.clone()),
             json: false,
             maximized: self.max,
-            answers: Vec::new(),
-            answer_timeout: 60,
+            answers: self.answer_specs()?,
+            answer_timeout: self.answer_secs(),
             command: self.command.clone(),
             args: self.args.clone(),
-        }
+        })
     }
 }
 
@@ -373,6 +417,9 @@ mod tests {
             &["one", "--name", "two", "tool"],
             &["one", "--name", "one", "tool"],
             &["--max", "one", "tool"],
+            &["one", "--answer", "Yes", "tool"],
+            &["one", "--answer", "Yes=Wobble", "tool"],
+            &["one", "--answer-timeout", "0", "tool"],
             &["one", "--", ""],
         ] {
             assert!(add(bad).is_err(), "{bad:?}");
@@ -380,6 +427,33 @@ mod tests {
         // The usage line is the seat's, not the launch command's.
         assert_eq!(add(&["one"]).unwrap_err(), ADD_USAGE);
         assert_eq!(add(&[]).unwrap_err(), ADD_USAGE);
+    }
+
+    #[test]
+    fn answers_are_kept_as_typed() {
+        let s = scope("/run/t", true);
+        let add = |a: &[&str]| parse_add(&v(a), Path::new("/"), &s).unwrap();
+        // A value that looks like a flag, text that looks like a credential, and
+        // the program's own flag of the same name.
+        let seat = add(&[
+            "one", "--answer", "--max=Enter", "--cwd", "/", "--answer", "Press any key=Down Enter", "--answer-timeout", "5",
+            "tool", "--answer", "x",
+        ]);
+        assert_eq!(seat.answers, v(&["--max=Enter", "Press any key=Down Enter"]));
+        assert_eq!((seat.max, seat.answer_timeout), (false, Some(5)));
+        assert_eq!(seat.args, v(&["--answer", "x"]));
+        let la = seat.launch_args().unwrap();
+        assert_eq!((la.answers[1].text.as_str(), la.answers[1].keys.as_slice()), ("Press any key", &b"\x1b[B\r"[..]));
+        assert_eq!(la.answer_timeout, 5);
+
+        // Through the file and back.
+        let all = Seats { seats: vec![seat] };
+        assert_eq!(Seats::parse(&toml::to_string_pretty(&all).unwrap()).unwrap(), all);
+
+        // A seat without rules writes neither field.
+        let plain = add(&["one", "tool"]);
+        assert_eq!(plain.launch_args().unwrap().answer_timeout, 60);
+        assert!(!toml::to_string_pretty(&Seats { seats: vec![plain] }).unwrap().contains("answer"));
     }
 
     #[test]
@@ -392,6 +466,13 @@ mod tests {
         assert!(Seats::parse(&format!("{twice}instance = \"/run/x\"\n")).is_ok());
         for (from, to) in [("\"one\"", "\"7\""), ("\"/\"", "\"w\""), ("\"true\"", "\" \"")] {
             assert!(Seats::parse(&seat.replace(from, to)).is_err(), "{to}");
+        }
+        for rule in ["hunter2", "=hunter2", "Yes=hunter2"] {
+            let e = Seats::parse(&format!("{seat}answers = [\"Yes=Enter\", \"{rule}\"]\n")).unwrap_err();
+            assert!(e.contains("seat one: answer 2") && !e.contains("hunter2"), "{e}");
+        }
+        for secs in [0, 601] {
+            assert!(Seats::parse(&format!("{seat}answer_timeout = {secs}\n")).unwrap_err().contains("seat one: answer_timeout"));
         }
         let e = Seats::parse(&format!("{seat}args = [\"hunter2\" \"x\"]\n")).unwrap_err();
         assert!(e.starts_with("line 5: ") && !e.contains("hunter2"), "{e}");

@@ -135,6 +135,7 @@ A seat is a saved `tuiui launch` that `tuiui start` brings back, for example aft
 ```bash
 tuiui seat add work --cwd ~/proj --max -- claude --continue
 tuiui seat add logs -- tail -F /var/log/syslog   # no --cwd: the current directory
+tuiui seat add bot --answer '❯ 1. Yes=Enter' -- claude   # answer this prompt at every start
 tuiui start              # starts the daemon, then every enabled seat that is not running
 tuiui seat list          # --json for scripts
 tuiui seat stop work     # end the app and keep it stopped, also after the next `tuiui start`
@@ -143,6 +144,8 @@ tuiui seat remove work   # forget the seat; its app keeps running
 ```
 
 `seat stop --all` stops every seat and `seat start --all` starts every enabled one. Seats open `seat_stagger_secs` apart (`config.toml`, default 20). `tuiui start` exits 1 if a seat could not be started; the others still are.
+
+`--answer` and `--answer-timeout` work as for `tuiui launch` and apply at every start of the seat, so save a rule only for a prompt you want answered with nobody watching. To change a rule, remove the seat and add it again.
 
 Seats are kept in `~/.config/tuiui/seats.toml`, readable only by you. Each belongs to the instance it was added in (see `--instance` below), also when that is the default one: in a script where `XDG_RUNTIME_DIR` differs, name the directory with `--instance`. It is a plain file, so a command with an argument that looks like a credential (`--api-key`, `--token`, `API_KEY=...`) is refused: let the program use its own login or read a file.
 

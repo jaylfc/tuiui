@@ -446,14 +446,15 @@ except `tuiui view`, which renders full-screen in the current one.
   the stdout line and with progress on stderr. Exit 1 if one could not be
   started; the daemon and the other seats are up. An unreadable `seats.toml` is
   exit 1 before anything is started.
-- `tuiui seat add <name> [--cwd DIR] [--max] -- <cmd> [args...]`,
+- `tuiui seat add <name> [--cwd DIR] [--max] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] -- <cmd> [args...]`,
   `seat list [--json]`, `seat remove <name>`, `seat start <name>|--all`,
   `seat stop <name>|--all`: saved seats, kept in `seats.toml` beside
   `config.toml`. The daemon knows nothing about them: the CLI launches a seat
   with the same `ClientMsg::Launch` as `tuiui launch` and ends it with
   `HostReq::Kill`. `list --json` prints an array of `{"name","cwd","max",
-  "command","args","enabled","running"}`; no app server is not an error there,
-  nothing is running then. Exit 2 for a usage error or an argument that looks
+  "command","args","answers","answer_timeout","enabled","running"}`; no app
+  server is not an error there, nothing is running then. `answers` holds the
+  `--answer` rules as typed (`TEXT=KEYS`), sent with every launch of the seat. Exit 2 for a usage error or an argument that looks
   like a credential, 1 for anything else that fails.
 - `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--max] [--json] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] <cmd> [args...]`:
   open an app window in the running desktop. Flags are accepted in any order
