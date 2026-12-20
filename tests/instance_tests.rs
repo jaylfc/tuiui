@@ -245,7 +245,8 @@ fn bad_instance_arguments_are_refused() {
     ] {
         let o = r.run(&args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
-        assert!(String::from_utf8_lossy(&o.stderr).contains("--instance"), "{args:?}: {o:?}");
+        // The usage line, not just any exit 2: an unknown command exits 2 too.
+        assert!(String::from_utf8_lossy(&o.stderr).contains("usage: tuiui --instance DIR"), "{args:?}: {o:?}");
     }
     // An existing directory that is not private is refused, never chmodded:
     // `--instance ~` must not change the mode of a home directory.
@@ -254,5 +255,6 @@ fn bad_instance_arguments_are_refused() {
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
     let o = r.run(&["--instance", &shared.to_string_lossy(), "start"]);
     assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not private"), "{o:?}");
     assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o755);
 }
