@@ -4506,8 +4506,16 @@ fn sanitize_branch(branch: &str) -> String {
 /// prebuilt release binary (a fast download via `install.sh`, jumping straight
 /// to the latest release), falling back to a source build; on any other branch
 /// (the dev channel) it builds that branch from git. On success it reloads and
-/// EXITS so the updater window auto-closes; only a failure drops to a shell.
+/// EXITS so the updater window auto-closes; a failed install or reload drops to
+/// a shell.
 fn update_command(branch: &str) -> String {
+    let other = (!crate::protocol::is_default_instance()).then(crate::protocol::socket_dir);
+    update_script(branch, other.as_deref())
+}
+
+/// The updater's shell script; `instance` is the directory to reload when it
+/// is not the default one.
+fn update_script(branch: &str, instance: Option<&std::path::Path>) -> String {
     let branch = sanitize_branch(branch);
     let branch = branch.as_str();
     let repo = crate::REPO_URL;
@@ -4529,19 +4537,35 @@ fn update_command(branch: &str) -> String {
     // failing". install.sh lands the binary in `exe_dir` (TUIUI_BIN_DIR), and
     // the cargo `--root` fallback targets the same dir, so `{exe_dir}/tuiui` is
     // the new binary in both paths.
-    let reload = crate::systems::sh_quote(&format!("{exe_dir}/tuiui"));
+    let mut reload = crate::systems::sh_quote(&format!("{exe_dir}/tuiui"));
+    // Reload THIS instance: a bare `reload` would reach the default one.
+    if let Some(dir) = instance {
+        reload.push_str(&format!(" --instance {}", crate::systems::sh_quote(&dir.to_string_lossy())));
+    }
     // Append each step to ~/tuiui-debug.log (same file as dbg_log) so a failed
     // update is visible in the log the user pastes — the install runs in a
     // window whose output is otherwise lost.
     let log = "\"$HOME/tuiui-debug.log\"";
+    // Each message is quoted whole: a path in it must never reach the shell.
+    let say = |m: String| format!("echo {} >> {log}", crate::systems::sh_quote(&m));
+    let installing = say(format!("update: install -> {exe_dir}"));
+    let installed = say(format!("update: install.sh ok; reloading via {reload}"));
+    let fell_back = say(format!("update: cargo fallback ok; reloading via {reload}"));
+    let built = say(format!("update: cargo ok; reloading via {reload}"));
+    // The install worked but this desktop still runs the old build: say so and
+    // keep the window, so the reload's own error stays readable.
+    let not_reloaded = format!(
+        "{}; echo 'Installed, but the reload failed: this desktop still runs the old version.'; exec \"$SHELL\"",
+        say("update: installed, but the reload FAILED".into()),
+    );
     if branch == "main" {
         format!(
             "clear; echo 'Updating tuiui (latest release)…'; echo; \
-echo \"update: install -> {dir}\" >> {log}; \
+{installing}; \
 if TUIUI_BIN_DIR={dir} sh -c 'curl -fsSL {raw}/main/install.sh | sh'; then \
-echo \"update: install.sh ok; reloading via {reload}\" >> {log}; echo; echo 'Reloading…'; {reload} reload; exit 0; \
+{installed}; echo; echo 'Reloading…'; {reload} reload && exit 0; {not_reloaded}; \
 elif cargo install --git {repo}{root_flag} --force; then \
-echo \"update: cargo fallback ok; reloading via {reload}\" >> {log}; echo; echo 'Reloading…'; {reload} reload; exit 0; \
+{fell_back}; echo; echo 'Reloading…'; {reload} reload && exit 0; {not_reloaded}; \
 else echo \"update: FAILED (install.sh and cargo both failed)\" >> {log}; echo 'Update failed — tuiui not reloaded.'; exec \"$SHELL\"; fi",
         )
     } else {
@@ -4549,7 +4573,7 @@ else echo \"update: FAILED (install.sh and cargo both failed)\" >> {log}; echo '
             "clear; echo 'Updating tuiui (branch {branch})…'; echo; \
 echo \"update: cargo install (branch {branch})\" >> {log}; \
 if cargo install --git {repo} --branch {branch}{root_flag} --force; then \
-echo \"update: cargo ok; reloading via {reload}\" >> {log}; echo; echo 'Reloading…'; {reload} reload; exit 0; \
+{built}; echo; echo 'Reloading…'; {reload} reload && exit 0; {not_reloaded}; \
 else echo \"update: FAILED (cargo branch {branch})\" >> {log}; echo 'Update failed — tuiui not reloaded.'; exec \"$SHELL\"; fi",
         )
     }
@@ -4813,6 +4837,33 @@ mod tests {
         assert!(cmd.contains("tuiui-debug.log"), "logs each step to the debug log");
         assert!(cmd.contains("exit 0"), "exits so the updater window auto-closes");
         assert!(!cmd.contains("--branch"), "main needs no branch flag");
+    }
+
+    #[test]
+    fn update_script_survives_any_instance_path() {
+        let dir = std::path::Path::new("/tmp/a\"b $(boom) 'c");
+        for branch in ["main", "dev"] {
+            let script = update_script(branch, Some(dir));
+            let quoted = crate::systems::sh_quote(&dir.to_string_lossy());
+            assert!(script.contains(&format!("/tuiui' --instance {quoted} reload")), "{script}");
+            // Inside double quotes the shell would run the $(...).
+            assert!(!script.contains("echo \"update: install.sh ok") && !script.contains("echo \"update: cargo ok"), "{script}");
+            // Parse only (-n): nothing in the script runs.
+            let o = std::process::Command::new("sh").args(["-n", "-c", &script]).output().unwrap();
+            assert!(o.status.success(), "{branch}: {o:?}\n{script}");
+        }
+    }
+
+    /// A reload that fails (say the installed build is too old to know
+    /// `--instance`) must not look like a finished update.
+    #[test]
+    fn update_script_reports_a_failed_reload() {
+        for branch in ["main", "dev"] {
+            let script = update_script(branch, None);
+            assert!(!script.contains("reload; exit 0"), "{script}");
+            assert_eq!(script.matches("reload && exit 0; ").count(), if branch == "main" { 2 } else { 1 }, "{script}");
+            assert!(script.contains("update: installed, but the reload FAILED"), "{script}");
+        }
     }
 
     #[test]

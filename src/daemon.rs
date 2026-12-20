@@ -191,7 +191,9 @@ fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
         // detached on-demand apphost we spawn here would not. Only spawn our own
         // when no service is installed, or as a fallback if the service didn't
         // bring its socket up in time.
-        let used_service = crate::service::ensure_started();
+        // The service only serves the default instance, so any other instance
+        // must never start it.
+        let used_service = crate::protocol::is_default_instance() && crate::service::ensure_started();
         if !used_service {
             spawn_detached_apphost()?;
         }

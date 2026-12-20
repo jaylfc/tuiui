@@ -146,9 +146,82 @@ pub struct Flags {
     pub activity_confirming: bool,
 }
 
+/// The instance this process was told to use (`--instance DIR`), set once at
+/// startup. Unset means the default instance.
+static INSTANCE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Make this process talk to the instance in `dir` and no other. Called once,
+/// from argument parsing, before any socket work; later calls do nothing.
+pub fn use_instance(dir: PathBuf) {
+    let _ = INSTANCE.set(dir);
+}
+
+/// Whether this process uses the default instance. The per-user service only
+/// ever serves that one.
+pub fn is_default_instance() -> bool {
+    INSTANCE.get().is_none_or(|d| *d == default_socket_dir())
+}
+
+/// Check an `--instance` value: an absolute path, short enough for the longest
+/// socket name inside it to fit a Unix socket address.
+pub fn parse_instance(raw: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    let raw = raw.filter(|r| !r.is_empty()).ok_or("--instance needs a directory")?;
+    let dir = PathBuf::from(raw);
+    let raw = dir.display();
+    if !dir.is_absolute() {
+        return Err(format!("--instance {raw}: must be an absolute path"));
+    }
+    // SAFETY: sockaddr_un is plain data; all-zero is a valid value.
+    let max = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len();
+    if dir.join("daemon-ctl.sock").as_os_str().len() >= max {
+        return Err(format!("--instance {raw}: path is too long for a socket"));
+    }
+    Ok(dir)
+}
+
+/// The directory an `--instance` argument names, ready for `use_instance`. The
+/// default directory is tuiui's own, so the servers may still repair its mode
+/// and it keeps whatever bytes the environment gave it; any other directory has
+/// to pass `check_instance_dir`.
+pub fn instance_arg(raw: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    let dir = parse_instance(raw)?;
+    if dir != default_socket_dir() {
+        check_instance_dir(&dir)?;
+    }
+    Ok(dir)
+}
+
+/// Refuse an existing directory that is not already private to this user. The
+/// servers tighten their own socket dir to 0700, and a mistyped `--instance ~`
+/// must not do that to a home directory. A missing directory is fine. The name
+/// must be UTF-8, because the updater has to write it into a shell script.
+pub fn check_instance_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if dir.to_str().is_none() {
+        return Err(format!("--instance {}: not valid UTF-8", dir.display()));
+    }
+    let Ok(m) = std::fs::symlink_metadata(dir) else { return Ok(()) };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let t = m.file_type();
+    let why = match private_dir_verdict(t.is_symlink(), t.is_dir(), m.uid(), me, m.mode()) {
+        Ok(false) => return Ok(()),
+        Ok(true) => "exists and is not private (mode 0700); name a new directory".to_string(),
+        Err(why) => why,
+    };
+    Err(format!("--instance {}: {why}", dir.display()))
+}
+
+/// Directory that holds this instance's sockets: exactly the `--instance`
+/// directory when one was given (no user suffix, no fallback), else the
+/// per-user default.
+pub fn socket_dir() -> PathBuf {
+    INSTANCE.get().cloned().unwrap_or_else(default_socket_dir)
+}
+
 /// Per-user directory that holds the daemon socket. Created mode `0700` by the
 /// daemon so other local users cannot reach the socket inside it.
-pub fn socket_dir() -> PathBuf {
+fn default_socket_dir() -> PathBuf {
     // SAFETY: getuid has no preconditions and cannot fail.
     let me = unsafe { libc::getuid() };
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
@@ -268,15 +341,14 @@ pub fn apphost_socket_path() -> PathBuf {
 /// Build the spawn arguments for a `tuiui --daemon` / `tuiui --apphost`
 /// server, tagged with `instance` (this instance's socket dir) as
 /// `--instance <dir>` so the spawned process is distinguishable in `ps` from
-/// every other tuiui instance. The tag is ignored by the parser (the
-/// `--daemon`/`--apphost` entry points do not read argv); old binaries never
-/// see it because the same binary spawns both sides. The caller prepends the
+/// every other tuiui instance, and so the server uses the same directory as
+/// the process that spawned it. The caller prepends the
 /// executable path with `Command::new(exe).args(server_argv(...))`.
-pub fn server_argv(subcommand: &str, instance: &Path) -> Vec<String> {
+pub fn server_argv(subcommand: &str, instance: &Path) -> Vec<std::ffi::OsString> {
     vec![
-        subcommand.to_string(),
-        "--instance".to_string(),
-        instance.to_string_lossy().to_string(),
+        subcommand.into(),
+        "--instance".into(),
+        instance.into(),
     ]
 }
 

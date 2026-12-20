@@ -96,11 +96,44 @@ fn bound(s: &UnixStream) {
     let _ = s.set_write_timeout(Some(IO_TIMEOUT));
 }
 
+/// A bad `--instance` is a usage error: one line, exit 2.
+fn instance_error(e: String) -> ! {
+    eprintln!("tuiui: {e}\nusage: tuiui --instance DIR [command]");
+    std::process::exit(2);
+}
+
+/// Take `--instance DIR` out of `args` and select that instance. It stands
+/// before any command, or right after `--daemon` / `--apphost`, which is how
+/// those are spawned. Returns whether it was there; a bad one is refused, never
+/// replaced by the default.
+fn take_instance(args: &mut Vec<std::ffi::OsString>) -> bool {
+    let server = args.first().is_some_and(|a| a == "--daemon" || a == "--apphost");
+    let at = usize::from(server);
+    if args.get(at).is_none_or(|a| a != "--instance") {
+        return false;
+    }
+    let dir = tuiui::protocol::instance_arg(args.get(at + 1).map(|d| d.as_os_str()))
+        .unwrap_or_else(|e| instance_error(e));
+    tuiui::protocol::use_instance(dir);
+    args.drain(at..at + 2);
+    true
+}
+
 fn run() -> std::io::Result<()> {
-    let mut args = std::env::args().skip(1);
+    // Raw arguments: `std::env::args()` panics on one that is not UTF-8.
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let explicit = take_instance(&mut args);
+    let mut args = args.into_iter().map(|a| {
+        a.into_string().unwrap_or_else(|a| {
+            eprintln!("tuiui: argument {a:?} is not valid UTF-8");
+            std::process::exit(2);
+        })
+    });
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
     match cmd.as_deref() {
+        Some("--daemon") => server_exit(tuiui::daemon::run()),
+        Some("--apphost") => server_exit(tuiui::apphost::server::run()),
         Some("--version") | Some("-V") | Some("version") => {
             // `--version`, `-V` and `version` take only `--json`; anything
             // else is a usage error, exit 2, before any socket or terminal work.
@@ -110,8 +143,8 @@ fn run() -> std::io::Result<()> {
             }
             version(rest.iter().any(|a| a == "--json"))
         }
-        Some("--daemon") => server_exit(tuiui::daemon::run()),
-        Some("--apphost") => server_exit(tuiui::apphost::server::run()),
+        // The installed service always runs the default instance.
+        Some("service") if explicit => instance_error("service does not take --instance".into()),
         Some("start") => start(&rest),
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
@@ -164,15 +197,15 @@ fn run() -> std::io::Result<()> {
         Some("places") => places(&rest),
         Some("launch") => launch(&rest),
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
-        Some("theme") => match std::env::args().nth(2) {
-            Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name)),
+        Some("theme") => match rest.first() {
+            Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
             None => {
                 eprintln!("usage: tuiui theme <{}>", tuiui::theme::PRESETS.join("|"));
                 std::process::exit(2);
             }
         },
-        Some("msg") => match std::env::args().nth(2) {
-            Some(json) => match serde_json::from_str::<tuiui::session::ClientMsg>(&json) {
+        Some("msg") => match rest.first() {
+            Some(json) => match serde_json::from_str::<tuiui::session::ClientMsg>(json) {
                 Ok(msg) => ctl(&msg),
                 Err(e) => {
                     eprintln!("tuiui msg: not a valid ClientMsg: {e}");
@@ -186,7 +219,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, tile, theme, msg, service, --instance DIR <command>, --daemon)"
             );
             std::process::exit(2);
         }
