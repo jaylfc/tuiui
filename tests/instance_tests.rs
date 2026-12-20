@@ -3,7 +3,7 @@
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Child, Stdio};
 use std::time::{Duration, Instant};
 use tuiui::apphost::proto::{send, HostEvt, HostReq};
 use tuiui::protocol::server_argv;
@@ -33,6 +33,22 @@ fn test_user() -> String {
     format!("it{}", std::process::id())
 }
 
+/// Holds the apphost child and socket file this test spawned. Drop kills the
+/// child and removes the socket by exact path, so a failed assert cannot leak
+/// either.
+struct AppHostChild {
+    child: Child,
+    sock: PathBuf,
+}
+
+impl Drop for AppHostChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
 #[test]
 fn server_argv_carries_the_instance_dir() {
     let dir = scratch("argv");
@@ -56,10 +72,13 @@ fn apphost_starts_with_instance_tag() {
     let xdg = scratch("apphost");
     let instance = xdg.join(format!("tuiui-{user}"));
     let sock = instance.join("apphost.sock");
-    let mut child = tuiui(&xdg, &user)
-        .args(["--apphost", "--instance", &instance.to_string_lossy()])
-        .spawn()
-        .expect("spawn apphost");
+    let _app = AppHostChild {
+        child: tuiui(&xdg, &user)
+            .args(["--apphost", "--instance", &instance.to_string_lossy()])
+            .spawn()
+            .expect("spawn apphost"),
+        sock: sock.clone(),
+    };
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut connected = false;
     while Instant::now() < deadline {
@@ -89,7 +108,4 @@ fn apphost_starts_with_instance_tag() {
     });
     assert!(roster, "apphost did not send a Roster{}",
         first_err.map(|e| format!(" (first recv error: {e})")).unwrap_or_default());
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(&sock);
 }
