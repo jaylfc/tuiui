@@ -48,6 +48,11 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.cmd(&["kill"]).output();
         std::thread::sleep(Duration::from_millis(300));
+        // If `kill` is what broke, stop this test's own servers anyway: match
+        // the whole command line with its private instance dir.
+        let dir = self.root.join("xdg").join(format!("tuiui-{}", self.user));
+        let servers = format!(".*/tuiui --(daemon|apphost) --instance {}", dir.display());
+        let _ = Command::new("pkill").args(["-x", "-f", "--", &servers]).status();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
