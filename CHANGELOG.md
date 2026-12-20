@@ -11,6 +11,12 @@ Upgrade notes for this release:
 - Several fixes below live in the **app server** (apphost, apphost protocol v8) and only take effect once it is restarted: run `tuiui kill`, then `tuiui` (or `tuiui start` for a headless seat). **This closes every running app**, so save your work first. `MIN_COMPAT` is unchanged, so nothing forces this restart: an older app server keeps working with the new UI, it just lacks those fixes. Entries that need it say so.
 - The desktop key-encoder fix lives in the **client** you attached with: after `tuiui reload`, detach (`Ctrl+Space` then `q`) and run `tuiui` again so the new binary is the one reading your keys.
 - Roll back by reinstalling the previous release over the binary you run (`command -v tuiui`): download the 0.2.19 binary from its GitHub Release into that directory, or `cargo install --git https://github.com/jaylfc/tuiui --tag v0.2.19 --root ~/.local --force` for the default `~/.local/bin` (cargo appends `/bin` to `--root`; without it the build lands in `~/.cargo/bin`), then `tuiui reload`.
+- Five steps in these notes are **stopgaps**: you have to do them by hand in this release, and each has a fix planned that does it for you (not in this release):
+  - restarting the app server after the update (`tuiui kill`, then `tuiui`);
+  - detaching and running `tuiui` again to get the new client;
+  - running `tuiui service install` once more, if you installed the service with an older version;
+  - running `loginctl enable-linger <user>` for a start at boot on systemd;
+  - running `chmod 700 DIR` if tuiui refuses your own socket directory because it has no read permission.
 
 ### Breaking
 - **Enter / `y` in the close-window dialog no longer kills the app; it detaches.** Before, the titlebar ✕ dialog's keyboard confirm closed the window and killed the app. Now the keyboard default is Detach: the window is minimized and the app keeps running. If you relied on ✕ then Enter to end an app, click **Kill** instead, or use the Activity Monitor (`Ctrl+Space` then `A`, select the app, `Enter`, confirm with `Enter`) or `tuiui kill-app <app>`. Why: a reflexive Enter used to destroy a running agent session with no way back.
