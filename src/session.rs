@@ -27,7 +27,17 @@ use crate::activity::Activity;
 use crate::store::{self, Store};
 use crate::window::WindowId;
 use crate::wm::{WindowManager, render_window};
+use crate::seatwatch::{self, SeatWatchState};
 use std::collections::HashMap;
+
+/// The current epoch second, for the seat restart watch (tsk-cednkh). The pure
+/// rules take time as an argument; this is the daemon's clock.
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// Opaque per-app window state the frontend stashes in the apphost so a fresh
 /// frontend (after `reload` or a crash) can rebuild the window in place.
@@ -625,6 +635,11 @@ pub struct SessionCore {
     /// Set when the user picked a system to switch to: shipped to the client in
     /// the next frame (alongside `quit`), which exits and ssh-es over.
     switch_to: Option<crate::systems::SwitchSpec>,
+    /// The seat restart watch (tsk-cednkh): which enabled seat apps exited,
+    /// what restart is pending, and the per-seat count. Stepped by the daemon
+    /// tick and by `serve_client` (one decision, one state). Persisted in the
+    /// instance's socket directory so a reload keeps the count.
+    seat_watch: SeatWatchState,
 }
 
 impl SessionCore {
@@ -704,6 +719,7 @@ impl SessionCore {
             last_meta: HashMap::new(),
             systems,
             switch_to: None,
+            seat_watch: SeatWatchState::default(),
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -4455,6 +4471,231 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
         if install_finished {
             self.refresh_installed_apps();
+        }
+    }
+
+    /// Step the seat restart watch (tsk-cednkh). Called by the daemon's detached
+    /// tick AND by `serve_client`, so both paths share one decision and one state.
+    ///
+    /// For every ENABLED seat of this instance that has an app window:
+    /// - the app is alive and this is a new app id -> note the start (clears a
+    ///   give-up; covers `seat start` and `tuiui start`), remember the app id.
+    /// - the app is dead and its exit has not been handled -> drain the exit code
+    ///   ONCE. `Some(non-zero)` is a crash: schedule a restart (or give up).
+    ///   `Some(0)` is a deliberate clean exit: no restart, no count. `None` (a
+    ///   deliberate stop, or an app server that sends no code) is never restarted.
+    /// - a restart whose time has come -> relaunch through the `seat start` path.
+    ///
+    /// Never closes the dead window and never calls `reap_dead`: while detached
+    /// the exited app stays listed (rule 3), and the relaunch must work while it
+    /// is still there (rule 4). Each exit is handled exactly once via the
+    /// `handled_app` id plus the draining `take_exit_code` (rule 4).
+    pub fn step_seat_watch(&mut self) {
+        let now = epoch_now();
+        // Read the seats fresh: `seat add`/`stop`/`remove` can land any time, and
+        // the daemon must not restart a seat a person just disabled.
+        let seats = self.load_seats();
+        let scope = crate::seats::Scope::current();
+        let enabled: Vec<crate::seats::Seat> =
+            seats.seats.into_iter().filter(|s| scope.owns(s) && s.enabled).collect();
+        if enabled.is_empty() {
+            // Nothing to watch, but a pending restart may still be due.
+            self.fire_due_restarts(&enabled, now);
+            return;
+        }
+        for seat in &enabled {
+            // The app window(s) this seat stands for, by launch name.
+            let windows: Vec<WindowId> = self
+                .contents
+                .iter()
+                .filter(|(w, _)| matches!(self.contents.get(w), Some(WinContent::App(_))) && self.app_keys.get(*w).map(String::as_str) == Some(seat.name.as_str()))
+                .map(|(w, _)| *w)
+                .collect();
+            for win in windows {
+                let aid = match self.contents.get(&win) {
+                    Some(WinContent::App(aid)) => *aid,
+                    _ => continue,
+                };
+                let entry = self.seat_watch.entry_mut(&seat.name);
+                let alive = self.apphost.is_alive(aid);
+                if alive {
+                    // A new app id for this seat: it was started (by hand or by a
+                    // restart). Note it so a later give-up is cleared, and so the
+                    // dead app's exit is not confused with this one.
+                    if entry.running && entry.handled_app != Some(aid.0) {
+                        // A different app replaced the old one without an exit we
+                        // saw (e.g. `seat start` while one ran): just track it.
+                    }
+                    entry.watch.note_start(now);
+                    entry.running = true;
+                    entry.handled_app = None;
+                    continue;
+                }
+                // Dead. Handle this exit once.
+                if entry.handled_app == Some(aid.0) {
+                    continue;
+                }
+                entry.handled_app = Some(aid.0);
+                entry.running = false;
+                let code = self.apphost.take_exit_code(aid);
+                match code {
+                    Some(0) => {
+                        // Deliberate clean exit: not a crash, no restart, no count.
+                        crate::dbg_log(&format!("seatwatch: seat {} exited cleanly (code 0); not restarted", seat.name));
+                    }
+                    Some(c) => {
+                        // A crash: schedule a restart or give up.
+                        let decision = entry.watch.note_exit(now);
+                        match decision {
+                            crate::seatwatch::Decision::Restart(delay) => {
+                                entry.restart_at = Some(now.saturating_add(delay));
+                                crate::dbg_log(&format!(
+                                    "seatwatch: seat {} exited by itself (code {c}); restart in {delay}s",
+                                    seat.name
+                                ));
+                            }
+                            crate::seatwatch::Decision::GiveUp => {
+                                entry.restart_at = None;
+                                crate::dbg_log(&format!(
+                                    "seatwatch: seat {} exited by itself (code {c}) too often; giving up",
+                                    seat.name
+                                ));
+                            }
+                        }
+                    }
+                    None => {
+                        // A deliberate stop, or an app server that sends no code:
+                        // never a crash to restart (rule 6).
+                        crate::dbg_log(&format!("seatwatch: seat {} exited with no code (stopped or unknown); not restarted", seat.name));
+                    }
+                }
+            }
+        }
+        // Fire any restart whose time has come (and clear the dead window's
+        // bookkeeping so the relaunch is the only new window).
+        self.fire_due_restarts(&enabled, now);
+        self.persist_seat_watch();
+    }
+
+    /// Whether the detached loop needs to wake for the seat watch: an enabled
+    /// seat has an app window whose exit is not handled yet, or a restart is
+    /// waiting for its time. (Rule 1, robust reading: a death between ticks must
+    /// still wake the loop, so an unhandled window counts, alive or dead.)
+    pub fn seat_watch_needs_tick(&self) -> bool {
+        let seats = match crate::seats::Store::open() {
+            Ok(store) => store.load().unwrap_or_default(),
+            Err(_) => crate::seats::Seats::default(),
+        };
+        let scope = crate::seats::Scope::current();
+        // Any pending restart that is due or waiting?
+        if seats.seats.iter().any(|s| {
+            scope.owns(s)
+                && s.enabled
+                && self.seat_watch.entry(&s.name).is_some_and(|e| e.restart_at.is_some())
+        }) {
+            return true;
+        }
+        // Any enabled seat with an app window whose exit is not handled?
+        for (w, content) in &self.contents {
+            if !matches!(content, WinContent::App(_)) {
+                continue;
+            }
+            let Some(name) = self.app_keys.get(w) else { continue };
+            if !seats.seats.iter().any(|s| scope.owns(s) && s.enabled && s.name == *name) {
+                continue;
+            }
+            let aid = match content {
+                WinContent::App(aid) => *aid,
+                _ => continue,
+            };
+            let handled = self
+                .seat_watch
+                .entry(name)
+                .is_some_and(|e| e.handled_app == Some(aid.0) && !e.running);
+            if !handled {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fire every due restart: relaunch the seat through the `seat start` path
+    /// (`ClientMsg::Launch`), clear the pending restart and the handled id, and
+    /// note the start. The dead window is left open (rule 3/4); the relaunch adds
+    /// a new window and the next step sees the new app id as a start.
+    fn fire_due_restarts(&mut self, enabled: &[crate::seats::Seat], now: u64) {
+        // Which enabled seats have a restart due? Collect the names first so no
+        // borrow of `self.seat_watch` is held across the `self` calls below.
+        let due: Vec<String> = enabled
+            .iter()
+            .filter(|s| self.seat_watch.entry(&s.name).is_some_and(|e| e.restart_due(now)))
+            .map(|s| s.name.clone())
+            .collect();
+        for name in due {
+            // Close the dead window(s) for this seat first, so the relaunch is
+            // the only window and the exited app is not left listed forever.
+            let dead: Vec<WindowId> = self
+                .contents
+                .iter()
+                .filter(|(w, content)| {
+                    matches!(content, WinContent::App(_))
+                        && self.app_keys.get(w).map(String::as_str) == Some(name.as_str())
+                        && match content {
+                            WinContent::App(aid) => !self.apphost.is_alive(*aid),
+                            _ => false,
+                        }
+                })
+                .map(|(w, _)| *w)
+                .collect();
+            for w in dead {
+                self.close(w, CloseCause::AppExited);
+            }
+            // Clear the pending restart and the handled id BEFORE relaunching, so
+            // the relaunch's own window is not mistaken for another exit.
+            {
+                let entry = self.seat_watch.entry_mut(&name);
+                entry.clear_restart();
+                entry.handled_app = None;
+            }
+            let Some(seat) = enabled.iter().find(|s| s.name == name) else { continue };
+            match seat.launch_args() {
+                Ok(la) => {
+                    let msg = ClientMsg::Launch {
+                        name: seat.name.clone(),
+                        command: la.command.clone(),
+                        args: la.args.clone(),
+                        cwd: la.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        maximized: la.maximized,
+                        answers: la.answers.clone(),
+                        answer_timeout: la.answer_timeout,
+                    };
+                    crate::dbg_log(&format!("seatwatch: relaunching seat {}", seat.name));
+                    self.apply(msg);
+                    let entry = self.seat_watch.entry_mut(&name);
+                    entry.watch.note_start(now);
+                    entry.running = true;
+                }
+                Err(e) => {
+                    crate::dbg_log(&format!("seatwatch: seat {name} could not be relaunched: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Load the seats file (a missing or broken file holds no seats).
+    fn load_seats(&self) -> crate::seats::Seats {
+        match crate::seats::Store::open() {
+            Ok(store) => store.load().unwrap_or_default(),
+            Err(_) => crate::seats::Seats::default(),
+        }
+    }
+
+    /// Write the watch state to the instance's socket directory (0600), so a
+    /// reload keeps the count. A failed write is non-fatal.
+    fn persist_seat_watch(&mut self) {
+        let dir = crate::protocol::socket_dir();
+        if let Err(e) = seatwatch::save(&dir, &self.seat_watch) {
+            crate::dbg_log(&format!("seatwatch: could not save the watch state: {e}"));
         }
     }
 
