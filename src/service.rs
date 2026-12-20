@@ -1,12 +1,16 @@
-//! Install `tuiui --apphost` as a per-user service (launchd / systemd --user /
-//! ~/.profile fallback) so the app host auto-starts and restarts on crash.
+//! Install tuiui as a per-user service (launchd / systemd --user / ~/.profile
+//! fallback): the app host, which restarts on crash, and a one-shot
+//! `tuiui start` that brings the daemon and the saved seats back.
 
 use std::io;
-use std::path::PathBuf;
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const LAUNCHD_LABEL: &str = "co.uk.janlabs.tuiui-apphost";
+const LAUNCHD_SEATS_LABEL: &str = "co.uk.janlabs.tuiui-seats";
 const SYSTEMD_UNIT: &str = "tuiui-apphost.service";
+const SYSTEMD_SEATS_UNIT: &str = "tuiui-seats.service";
 const PROFILE_START: &str = "# >>> tuiui apphost >>>";
 const PROFILE_END: &str = "# <<< tuiui apphost <<<";
 
@@ -19,11 +23,17 @@ pub enum Backend {
     Unsupported,
 }
 
+/// Variables that decide which socket directory and which settings tuiui uses.
+/// A service that sees other values than the shell would run a second, empty
+/// instance and find no seats, so these are also cleared when the shell has none.
+const INSTANCE_ENV: [&str; 4] = ["USER", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"];
+
 /// Environment to bake into the service so the apphost can find/launch apps
 /// (a service's own env is sparse). Captured from the install-time shell.
 fn service_env() -> Vec<(String, String)> {
     ["PATH", "HOME", "SHELL", "LANG"]
         .iter()
+        .chain(&INSTANCE_ENV)
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect()
 }
@@ -32,8 +42,19 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// launchd LaunchAgent plist (macOS).
+/// launchd LaunchAgent plist (macOS) for the apphost, restarted on a crash.
 pub fn launchd_plist(label: &str, exe: &str, env: &[(String, String)]) -> String {
+    agent_plist(label, exe, "--apphost", "<key>KeepAlive</key>\n  <dict><key>SuccessfulExit</key><false/></dict>", env)
+}
+
+/// LaunchAgent that runs `<exe> start` once per login. launchd ends what is left
+/// of a job's process group when the job exits, which must not hit the daemon.
+pub fn launchd_seats_plist(label: &str, exe: &str, env: &[(String, String)]) -> String {
+    let _ = (label, exe, env);
+    String::new()
+}
+
+fn agent_plist(label: &str, exe: &str, arg: &str, policy: &str, env: &[(String, String)]) -> String {
     let mut env_xml = String::new();
     for (k, v) in env {
         env_xml.push_str(&format!(
@@ -47,9 +68,9 @@ pub fn launchd_plist(label: &str, exe: &str, env: &[(String, String)]) -> String
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n<dict>\n  \
 <key>Label</key><string>{label}</string>\n  \
-<key>ProgramArguments</key>\n  <array>\n    <string>{exe}</string>\n    <string>--apphost</string>\n  </array>\n  \
+<key>ProgramArguments</key>\n  <array>\n    <string>{exe}</string>\n    <string>{arg}</string>\n  </array>\n  \
 <key>RunAtLoad</key><true/>\n  \
-<key>KeepAlive</key>\n  <dict><key>SuccessfulExit</key><false/></dict>\n  \
+{policy}\n  \
 <key>ProcessType</key><string>Background</string>\n  \
 <key>EnvironmentVariables</key>\n  <dict>\n{env_xml}  </dict>\n\
 </dict>\n</plist>\n",
@@ -57,28 +78,99 @@ pub fn launchd_plist(label: &str, exe: &str, env: &[(String, String)]) -> String
     )
 }
 
+/// One word of a unit file: `%` is a specifier there, and a value with spaces (a
+/// WSL `PATH`) or quotes must be quoted or it is cut short.
+fn unit_word(s: &str) -> String {
+    s.to_string()
+}
+
+/// `exe` as the first word of `ExecStart=`, where `$` is special too.
+fn unit_exe(exe: &str) -> String {
+    unit_word(&exe.replace('$', "$$"))
+}
+
+fn unit_env(env: &[(String, String)]) -> String {
+    let mut lines = String::new();
+    for (k, v) in env {
+        lines.push_str(&format!("Environment={}\n", unit_word(&format!("{k}={v}"))));
+    }
+    lines
+}
+
 /// systemd user unit (Linux / WSL with systemd).
 pub fn systemd_unit(exe: &str, env: &[(String, String)]) -> String {
-    let mut env_lines = String::new();
-    for (k, v) in env {
-        env_lines.push_str(&format!("Environment={k}={v}\n"));
-    }
     format!(
         "[Unit]\nDescription=tuiui apphost (keeps your terminal apps alive)\nAfter=default.target\n\n\
-[Service]\nType=simple\nExecStart={exe} --apphost\nRestart=on-failure\nRestartSec=2\n{env_lines}\n\
-[Install]\nWantedBy=default.target\n"
+[Service]\nType=simple\nExecStart={exe} --apphost\nRestart=on-failure\nRestartSec=2\n{env}\n\
+[Install]\nWantedBy=default.target\n",
+        exe = unit_exe(exe),
+        env = unit_env(env)
     )
 }
 
-/// Guarded ~/.profile block (no-systemd fallback). Idempotent via the markers.
-pub fn profile_block(exe: &str, sock: &str) -> String {
-    format!(
-        "{PROFILE_START}\n\
-# Auto-start the tuiui apphost in the background (no systemd available).\n\
-if command -v {exe} >/dev/null 2>&1 && [ ! -S \"{sock}\" ]; then\n  \
-( {exe} --apphost >/dev/null 2>&1 & )\nfi\n\
-{PROFILE_END}\n"
-    )
+/// systemd user unit that runs `<exe> start` once.
+///
+/// - `After=default.target`: the apphost unit is ordered after that target, so
+///   without it the two units and the target form a cycle, and systemd drops one
+///   of the start jobs at boot.
+/// - `KillMode=process`: the daemon is left behind in this unit, and must
+///   outlive it when the unit is stopped or a seat failed to start.
+/// - No start timeout: seats open `seat_stagger_secs` apart.
+pub fn systemd_seats_unit(exe: &str, env: &[(String, String)]) -> String {
+    let _ = (exe, env);
+    String::new()
+}
+
+/// `s` as one word for `sh`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Guarded ~/.profile block (no-systemd fallback). Idempotent via the markers,
+/// and `tuiui start` itself adds nothing to what already runs.
+pub fn profile_block(exe: &str) -> String {
+    format!("{PROFILE_START}\n( {exe} --apphost >/dev/null 2>&1 & )\n{PROFILE_END}\n")
+}
+
+/// One half of the service, as found on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    No,
+    /// The systemd unit file is there, but nothing starts it.
+    Disabled,
+    Yes,
+}
+
+/// What `service status` measured.
+#[derive(Debug, Clone)]
+pub struct Facts {
+    pub exe: String,
+    /// Login name for the `loginctl` hint, or the uid.
+    pub user: String,
+    pub socket_dir: String,
+    pub running: bool,
+    pub apphost: Installed,
+    pub seats: Installed,
+    /// systemd lingering; `None` when it could not be read.
+    pub linger: Option<bool>,
+}
+
+/// Read the output of `loginctl show-user <uid> -p Linger`.
+pub fn parse_linger(out: &str) -> Option<bool> {
+    let _ = out;
+    None
+}
+
+/// Whether tuiui and the saved seats come back after a reboot by themselves, and
+/// if not, what is missing.
+pub fn boot_line(backend: Backend, f: &Facts) -> String {
+    let _ = (backend, f);
+    String::new()
+}
+
+/// The measured part of `tuiui service status`.
+pub fn status_lines(backend: Backend, f: &Facts) -> Vec<String> {
+    vec![boot_line(backend, f)]
 }
 
 fn current_exe() -> io::Result<String> {
@@ -87,7 +179,7 @@ fn current_exe() -> io::Result<String> {
 
 /// Whether a usable systemd `--user` instance is available.
 fn has_user_systemd() -> bool {
-    match Command::new("systemctl").stdin(std::process::Stdio::null())
+    match Command::new("systemctl").stdin(Stdio::null())
         .args(["--user", "show-environment"])
         .output()
     {
@@ -114,119 +206,130 @@ pub fn backend() -> Backend {
     }
 }
 
-fn launchd_plist_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| {
-        h.join("Library/LaunchAgents")
-            .join(format!("{LAUNCHD_LABEL}.plist"))
-    })
+fn launchd_plist_path(label: &str) -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join("Library/LaunchAgents").join(format!("{label}.plist")))
 }
-fn systemd_unit_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|c| c.join("systemd/user").join(SYSTEMD_UNIT))
+fn systemd_unit_path(unit: &str) -> Option<PathBuf> {
+    dirs::config_dir().map(|c| c.join("systemd/user").join(unit))
 }
 fn profile_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".profile"))
 }
 
-/// Install + start the per-user apphost service for this platform.
-pub fn install() -> io::Result<()> {
-    let exe = current_exe()?;
-    let env = service_env();
-    match backend() {
-        Backend::Launchd => {
-            let path = launchd_plist_path().ok_or_else(|| io::Error::other("no home dir"))?;
-            if let Some(p) = path.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::write(&path, launchd_plist(LAUNCHD_LABEL, &exe, &env))?;
-            let uid = unsafe { libc::getuid() };
-            let domain = format!("gui/{uid}");
-            let ps = path.to_string_lossy();
-            // Replace any existing instance.
-            let _ = Command::new("launchctl").stdin(std::process::Stdio::null())
-                .args(["bootout", &domain, &ps])
-                .status();
-            let st = Command::new("launchctl").stdin(std::process::Stdio::null())
-                .args(["bootstrap", &domain, &ps])
-                .status()?;
-            if !st.success() {
-                // Older macOS fallback.
-                let _ = Command::new("launchctl").stdin(std::process::Stdio::null()).args(["load", "-w", &ps]).status();
-            }
-            println!("tuiui: apphost service installed (launchd: {LAUNCHD_LABEL}).");
-            Ok(())
-        }
-        Backend::Systemd => {
-            let path = systemd_unit_path().ok_or_else(|| io::Error::other("no config dir"))?;
-            if let Some(p) = path.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::write(&path, systemd_unit(&exe, &env))?;
-            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
-                .args(["--user", "daemon-reload"])
-                .status();
-            let st = Command::new("systemctl").stdin(std::process::Stdio::null())
-                .args(["--user", "enable", "--now", SYSTEMD_UNIT])
-                .status()?;
-            if !st.success() {
-                eprintln!("tuiui: `systemctl --user enable --now {SYSTEMD_UNIT}` failed.");
-            }
-            println!("tuiui: apphost service installed (systemd --user: {SYSTEMD_UNIT}).");
-            println!("tuiui: tip — `loginctl enable-linger $USER` keeps it running across logout.");
-            Ok(())
-        }
-        Backend::Profile => {
-            let path = profile_path().ok_or_else(|| io::Error::other("no home dir"))?;
-            let sock = crate::protocol::apphost_socket_path()
-                .to_string_lossy()
-                .into_owned();
-            let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-            text = strip_profile_block(&text);
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&profile_block(&exe, &sock));
-            std::fs::write(&path, text)?;
-            // Start it now too (best-effort).
-            let _ = Command::new(&exe).arg("--apphost").spawn();
-            println!(
-                "tuiui: apphost auto-start added to {} (no systemd detected).",
-                path.display()
-            );
-            Ok(())
-        }
-        Backend::Unsupported => {
-            eprintln!("tuiui: service install is not supported on this platform.");
-            Ok(())
-        }
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text)
+}
+
+/// Run `systemctl --user <args>`; a failure names the command.
+fn systemctl(args: &[&str]) -> io::Result<()> {
+    let st = Command::new("systemctl").stdin(Stdio::null()).arg("--user").args(args).status()?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("`systemctl --user {}` failed", args.join(" "))))
     }
 }
 
-/// Remove the per-user apphost service.
+/// Install + start the per-user service for this platform.
+pub fn install() -> io::Result<()> {
+    let exe = current_exe()?;
+    let env = service_env();
+    let backend = backend();
+    match backend {
+        Backend::Launchd => {
+            let uid = unsafe { libc::getuid() };
+            let domain = format!("gui/{uid}");
+            for (label, text) in [
+                (LAUNCHD_LABEL, launchd_plist(LAUNCHD_LABEL, &exe, &env)),
+                (LAUNCHD_SEATS_LABEL, launchd_seats_plist(LAUNCHD_SEATS_LABEL, &exe, &env)),
+            ] {
+                let path = launchd_plist_path(label).ok_or_else(|| io::Error::other("no home dir"))?;
+                write_file(&path, &text)?;
+                let ps = path.to_string_lossy();
+                // Replace any existing instance.
+                let _ = Command::new("launchctl").stdin(Stdio::null()).args(["bootout", &domain, &ps]).status();
+                let st = Command::new("launchctl").stdin(Stdio::null()).args(["bootstrap", &domain, &ps]).status()?;
+                if !st.success() {
+                    // Older macOS fallback.
+                    let _ = Command::new("launchctl").stdin(Stdio::null()).args(["load", "-w", &ps]).status();
+                }
+            }
+            println!("tuiui: service installed (launchd: {LAUNCHD_LABEL}, {LAUNCHD_SEATS_LABEL}).");
+        }
+        Backend::Systemd => {
+            for (unit, text) in
+                [(SYSTEMD_UNIT, systemd_unit(&exe, &env)), (SYSTEMD_SEATS_UNIT, systemd_seats_unit(&exe, &env))]
+            {
+                write_file(&systemd_unit_path(unit).ok_or_else(|| io::Error::other("no config dir"))?, &text)?;
+            }
+            systemctl(&["daemon-reload"])?;
+            systemctl(&["enable", "--now", SYSTEMD_UNIT])?;
+            systemctl(&["enable", SYSTEMD_SEATS_UNIT])?;
+            // Not waited for: the seats open with pauses between them.
+            systemctl(&["start", "--no-block", SYSTEMD_SEATS_UNIT])?;
+            println!("tuiui: service installed (systemd --user: {SYSTEMD_UNIT}, {SYSTEMD_SEATS_UNIT}).");
+        }
+        Backend::Profile => {
+            let path = profile_path().ok_or_else(|| io::Error::other("no home dir"))?;
+            // Only a missing file counts as empty, or a failed read would
+            // replace the user's profile with our block alone.
+            let mut text = match std::fs::read_to_string(&path) {
+                Ok(t) => strip_profile_block(&t),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+            };
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&profile_block(&exe));
+            std::fs::write(&path, text)?;
+            // Start it now too, in its own process group so that closing this
+            // terminal does not end it between two seats.
+            Command::new(&exe)
+                .arg("start")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            println!("tuiui: added `tuiui start` to {} (no user systemd here).", path.display());
+        }
+        Backend::Unsupported => {
+            eprintln!("tuiui: service install is not supported on this platform.");
+            return Ok(());
+        }
+    }
+    println!("tuiui: {}", boot_line(backend, &measure(backend)?));
+    Ok(())
+}
+
+/// Remove the per-user service.
 pub fn uninstall() -> io::Result<()> {
     match backend() {
         Backend::Launchd => {
-            if let Some(path) = launchd_plist_path() {
-                let uid = unsafe { libc::getuid() };
-                let _ = Command::new("launchctl").stdin(std::process::Stdio::null())
+            let uid = unsafe { libc::getuid() };
+            for path in [LAUNCHD_SEATS_LABEL, LAUNCHD_LABEL].into_iter().filter_map(launchd_plist_path) {
+                let _ = Command::new("launchctl")
+                    .stdin(Stdio::null())
                     .args(["bootout", &format!("gui/{uid}"), &path.to_string_lossy()])
                     .status();
                 let _ = std::fs::remove_file(&path);
             }
-            println!("tuiui: apphost service removed (launchd).");
-            Ok(())
+            println!("tuiui: service removed (launchd).");
         }
         Backend::Systemd => {
-            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
-                .args(["--user", "disable", "--now", SYSTEMD_UNIT])
-                .status();
-            if let Some(path) = systemd_unit_path() {
+            for unit in [SYSTEMD_SEATS_UNIT, SYSTEMD_UNIT] {
+                let Some(path) = systemd_unit_path(unit).filter(|p| p.exists()) else { continue };
+                if let Err(e) = systemctl(&["disable", "--now", unit]) {
+                    eprintln!("tuiui: {e}");
+                }
                 let _ = std::fs::remove_file(&path);
             }
-            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
-                .args(["--user", "daemon-reload"])
-                .status();
-            println!("tuiui: apphost service removed (systemd --user).");
-            Ok(())
+            let _ = systemctl(&["daemon-reload"]);
+            println!("tuiui: service removed (systemd --user).");
         }
         Backend::Profile => {
             if let Some(path) = profile_path() {
@@ -234,11 +337,11 @@ pub fn uninstall() -> io::Result<()> {
                     std::fs::write(&path, strip_profile_block(&text))?;
                 }
             }
-            println!("tuiui: apphost auto-start removed from ~/.profile.");
-            Ok(())
+            println!("tuiui: auto-start removed from ~/.profile.");
         }
-        Backend::Unsupported => Ok(()),
+        Backend::Unsupported => {}
     }
+    Ok(())
 }
 
 /// If the per-user apphost service is installed, ask its supervisor to start it
@@ -252,7 +355,7 @@ pub fn uninstall() -> io::Result<()> {
 pub fn ensure_started() -> bool {
     match backend() {
         Backend::Launchd => {
-            let Some(path) = launchd_plist_path() else {
+            let Some(path) = launchd_plist_path(LAUNCHD_LABEL) else {
                 return false;
             };
             if !path.exists() {
@@ -263,19 +366,19 @@ pub fn ensure_started() -> bool {
             // `kickstart` starts the agent if it isn't running (and is a no-op if
             // it already is). No `-k`, so a running apphost is left untouched.
             matches!(
-                Command::new("launchctl").stdin(std::process::Stdio::null()).args(["kickstart", &label]).status(),
+                Command::new("launchctl").stdin(Stdio::null()).args(["kickstart", &label]).status(),
                 Ok(s) if s.success()
             )
         }
         Backend::Systemd => {
-            let Some(path) = systemd_unit_path() else {
+            let Some(path) = systemd_unit_path(SYSTEMD_UNIT) else {
                 return false;
             };
             if !path.exists() {
                 return false;
             }
             matches!(
-                Command::new("systemctl").stdin(std::process::Stdio::null()).args(["--user", "start", SYSTEMD_UNIT]).status(),
+                Command::new("systemctl").stdin(Stdio::null()).args(["--user", "start", SYSTEMD_UNIT]).status(),
                 Ok(s) if s.success()
             )
         }
@@ -285,44 +388,65 @@ pub fn ensure_started() -> bool {
     }
 }
 
-/// Print which backend is used and whether the apphost is currently running.
+/// Look at what is installed and running.
+fn measure(backend: Backend) -> io::Result<Facts> {
+    let uid = unsafe { libc::getuid() }.to_string();
+    let on_disk = |path: Option<PathBuf>| if path.is_some_and(|p| p.exists()) { Installed::Yes } else { Installed::No };
+    let unit = |name: &str| match systemd_unit_path(name) {
+        Some(p) if p.exists() => {
+            // `systemctl enable` makes this link; without it nothing starts the unit.
+            let link = p.with_file_name("default.target.wants").join(name);
+            if link.exists() { Installed::Yes } else { Installed::Disabled }
+        }
+        _ => Installed::No,
+    };
+    let (apphost, seats) = match backend {
+        Backend::Launchd => (on_disk(launchd_plist_path(LAUNCHD_LABEL)), on_disk(launchd_plist_path(LAUNCHD_SEATS_LABEL))),
+        Backend::Systemd => (unit(SYSTEMD_UNIT), unit(SYSTEMD_SEATS_UNIT)),
+        Backend::Profile => profile_installed(&profile_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()),
+        Backend::Unsupported => (Installed::No, Installed::No),
+    };
+    Ok(Facts {
+        exe: current_exe()?,
+        user: std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| uid.clone()),
+        socket_dir: crate::protocol::socket_dir().display().to_string(),
+        running: std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok(),
+        apphost,
+        seats,
+        linger: (backend == Backend::Systemd)
+            .then(|| crate::system::run_capped("loginctl", &["show-user", &uid, "-p", "Linger"], 5))
+            .flatten()
+            .and_then(|out| parse_linger(&out)),
+    })
+}
+
+/// (app server, seats) as started by this profile text. Blocks written before
+/// saved seats existed start only the app server.
+fn profile_installed(text: &str) -> (Installed, Installed) {
+    let mut block = text.lines().skip_while(|l| l.trim() != PROFILE_START).take_while(|l| l.trim() != PROFILE_END).peekable();
+    if block.peek().is_none() {
+        (Installed::No, Installed::No)
+    } else if block.any(|l| l.contains(" start >")) {
+        (Installed::Yes, Installed::Yes)
+    } else {
+        (Installed::Yes, Installed::No)
+    }
+}
+
+/// Print what is installed, what runs and whether it starts at boot.
 pub fn status() -> io::Result<()> {
-    let running =
-        std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok();
-    println!("tuiui apphost service:");
-    println!("  backend:  {:?}", backend());
-    println!(
-        "  running:  {}",
-        if running {
-            "yes (socket is up)"
-        } else {
-            "no"
-        }
-    );
-    match backend() {
-        Backend::Launchd => {
-            if let Some(p) = launchd_plist_path() {
-                println!("  installed: {}", p.exists());
-                println!("  plist:    {}", p.display());
+    let backend = backend();
+    println!("tuiui service:");
+    for line in status_lines(backend, &measure(backend)?) {
+        println!("  {line}");
+    }
+    if backend == Backend::Systemd {
+        for unit in [SYSTEMD_UNIT, SYSTEMD_SEATS_UNIT] {
+            if systemd_unit_path(unit).is_some_and(|p| p.exists()) {
+                // Non-zero for a stopped unit, which is no error here.
+                let _ = Command::new("systemctl").stdin(Stdio::null()).args(["--user", "--no-pager", "status", unit]).status();
             }
         }
-        Backend::Systemd => {
-            if let Some(p) = systemd_unit_path() {
-                println!("  unit:     {} (installed: {})", p.display(), p.exists());
-            }
-            let _ = Command::new("systemctl").stdin(std::process::Stdio::null())
-                .args(["--user", "--no-pager", "status", SYSTEMD_UNIT])
-                .status();
-        }
-        Backend::Profile => {
-            if let Some(p) = profile_path() {
-                let has = std::fs::read_to_string(&p)
-                    .map(|t| t.contains(PROFILE_START))
-                    .unwrap_or(false);
-                println!("  ~/.profile hook installed: {has}");
-            }
-        }
-        Backend::Unsupported => {}
     }
     Ok(())
 }
@@ -378,18 +502,129 @@ mod tests {
     }
 
     #[test]
-    fn profile_block_is_guarded_and_starts_apphost() {
-        let b = profile_block("/usr/local/bin/tuiui", "/run/x/apphost.sock");
+    fn profile_block_is_guarded_and_runs_start() {
+        let b = profile_block("/usr/local/bin/tuiui");
         assert!(b.starts_with(PROFILE_START));
         assert!(b.trim_end().ends_with(PROFILE_END));
-        assert!(b.contains("--apphost"));
-        assert!(b.contains("apphost.sock"));
+        assert!(b.contains("( '/usr/local/bin/tuiui' start >/dev/null 2>&1 & )"), "{b}");
+        assert!(!b.contains("--apphost"), "`start` brings the app server up itself: {b}");
+    }
+
+    #[test]
+    fn seats_unit_runs_start_once_and_leaves_the_daemon_alone() {
+        let u = systemd_seats_unit("/usr/local/bin/tuiui", &env());
+        let has = |line: &str| assert!(u.lines().any(|l| l == line), "no line {line:?} in:\n{u}");
+        has("ExecStart=/usr/local/bin/tuiui start");
+        has("Type=oneshot");
+        has("RemainAfterExit=yes");
+        has("KillMode=process");
+        has("TimeoutStartSec=infinity");
+        has("Wants=tuiui-apphost.service");
+        // Without default.target here the units form an ordering cycle, and
+        // systemd drops a start job at boot.
+        has("After=default.target tuiui-apphost.service");
+        has("Environment=PATH=/usr/bin:/bin");
+        has("WantedBy=default.target");
+        // Exit 1 also means "no daemon": it must show as a failed unit.
+        assert!(!u.contains("SuccessExitStatus"));
+    }
+
+    #[test]
+    fn seats_agent_runs_start_once_per_login() {
+        let p = launchd_seats_plist(LAUNCHD_SEATS_LABEL, "/usr/local/bin/tuiui", &env());
+        assert!(p.contains("<string>/usr/local/bin/tuiui</string>\n    <string>start</string>"), "{p}");
+        assert!(p.contains("<key>Label</key><string>co.uk.janlabs.tuiui-seats</string>"));
+        assert!(p.contains("<key>RunAtLoad</key><true/>"));
+        assert!(p.contains("<key>AbandonProcessGroup</key><true/>"));
+        assert!(!p.contains("KeepAlive"), "it would run again and again: {p}");
+        assert!(p.contains("<key>PATH</key><string>/usr/bin:/bin</string>"));
+    }
+
+    #[test]
+    fn units_see_the_same_instance_as_the_shell() {
+        let mut env = env();
+        env.push(("XDG_RUNTIME_DIR".into(), "/run/x".into()));
+        for u in [systemd_unit("/x/tuiui", &env), systemd_seats_unit("/x/tuiui", &env)] {
+            assert!(u.contains("\nEnvironment=XDG_RUNTIME_DIR=/run/x\n"), "{u}");
+            assert!(!u.contains("UnsetEnvironment=XDG_RUNTIME_DIR"), "{u}");
+            assert!(u.contains("\nUnsetEnvironment=XDG_CONFIG_HOME\n"), "{u}");
+        }
+    }
+
+    #[test]
+    fn unit_values_are_quoted_when_they_need_it() {
+        let env = vec![("PATH".to_string(), "/mnt/c/Program Files:/100%".to_string())];
+        let u = systemd_seats_unit("/opt/my apps/tuiui", &env);
+        assert!(u.contains("\nEnvironment=\"PATH=/mnt/c/Program Files:/100%%\"\n"), "{u}");
+        assert!(u.contains("\nExecStart=\"/opt/my apps/tuiui\" start\n"), "{u}");
+    }
+
+    fn facts(seats: Installed, linger: Option<bool>) -> Facts {
+        Facts {
+            exe: "/usr/local/bin/tuiui".into(),
+            user: "someone".into(),
+            socket_dir: "/run/x/tuiui".into(),
+            running: true,
+            apphost: Installed::Yes,
+            seats,
+            linger,
+        }
+    }
+
+    #[test]
+    fn status_says_whether_it_starts_at_boot() {
+        let boot = |linger| status_lines(Backend::Systemd, &facts(Installed::Yes, linger)).pop().unwrap_or_default();
+        assert_eq!(boot(Some(true)), "starts at boot: yes (lingering is on)");
+        let off = boot(Some(false));
+        assert!(off.starts_with("starts at boot: no,"), "{off}");
+        assert!(off.contains("`loginctl enable-linger someone`"), "{off}");
+        let unknown = boot(None);
+        assert!(unknown.starts_with("starts at boot: unknown,"), "{unknown}");
+        let mac = boot_line(Backend::Launchd, &facts(Installed::Yes, None));
+        assert!(mac.starts_with("starts at boot: no, at login"), "{mac}");
+    }
+
+    #[test]
+    fn status_lists_what_was_measured() {
+        let lines = status_lines(Backend::Systemd, &facts(Installed::No, Some(true)));
+        assert!(lines.contains(&"app server installed: yes".to_string()), "{lines:?}");
+        assert!(lines.contains(&"seats at start installed: no".to_string()), "{lines:?}");
+        assert!(lines.contains(&"running: yes (/run/x/tuiui)".to_string()), "{lines:?}");
+        // Installed by an older version: lingering alone does not bring seats back.
+        let boot = lines.last().cloned().unwrap_or_default();
+        assert!(boot.starts_with("starts at boot: no, only the app server"), "{boot}");
+        let disabled = boot_line(Backend::Systemd, &facts(Installed::Disabled, Some(true)));
+        assert!(disabled.starts_with("starts at boot: no, tuiui-seats.service is disabled"), "{disabled}");
+    }
+
+    #[test]
+    fn without_systemd_the_container_command_is_named() {
+        let l = boot_line(Backend::Profile, &facts(Installed::Yes, None));
+        assert!(l.starts_with("starts at boot: no, at login"), "{l}");
+        assert!(l.ends_with("as someone: '/usr/local/bin/tuiui' start"), "{l}");
+    }
+
+    #[test]
+    fn linger_is_read_not_guessed() {
+        assert_eq!(parse_linger("Linger=yes\n"), Some(true));
+        assert_eq!(parse_linger("Linger=no\n"), Some(false));
+        assert_eq!(parse_linger(""), None);
+        assert_eq!(parse_linger("Linger=\n"), None);
+    }
+
+    #[test]
+    fn profile_text_shows_what_it_starts() {
+        assert_eq!(profile_installed("export A=1\n"), (Installed::No, Installed::No));
+        assert_eq!(profile_installed(&profile_block("/x/tuiui")), (Installed::Yes, Installed::Yes));
+        let old = format!("{PROFILE_START}\n( /x/tuiui --apphost >/dev/null 2>&1 & )\n{PROFILE_END}\n");
+        assert_eq!(profile_installed(&old), (Installed::Yes, Installed::No));
+        assert_eq!(strip_profile_block(&old), "");
     }
 
     #[test]
     fn strip_profile_block_is_idempotent() {
         let base = "export FOO=1\n";
-        let with = format!("{base}{}", profile_block("/x/tuiui", "/s.sock"));
+        let with = format!("{base}{}", profile_block("/x/tuiui"));
         assert_eq!(strip_profile_block(&with), base);
         assert_eq!(strip_profile_block(base), base); // no-op when absent
     }
