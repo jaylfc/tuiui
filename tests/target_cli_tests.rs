@@ -165,3 +165,152 @@ fn numeric_unknown_id_keeps_its_error() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("no app 99999"), "{}", stderr(&out));
 }
+
+/// A private root whose one instance directory is named on every command, so
+/// nothing here can look anywhere shared. Window titles follow app titles.
+struct Inst {
+    root: PathBuf,
+}
+
+impl Inst {
+    fn new(tag: &str) -> Inst {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{tag}{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["tmp", "xdg", "home/.config/tuiui"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::set_permissions(root.join("xdg"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(root.join("home/.config/tuiui/config.toml"), "follow_app_titles = true\n").unwrap();
+        let i = Inst { root };
+        let out = i.run(&["start"]);
+        assert!(out.status.success(), "start failed: {out:?}");
+        i
+    }
+
+    /// Run `tuiui --instance <root>/i <args>`.
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_tuiui"))
+            .arg("--instance")
+            .arg(self.root.join("i"))
+            .args(args)
+            .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("XDG_RUNTIME_DIR", self.root.join("xdg"))
+            .env("XDG_CONFIG_HOME", self.root.join("home/.config"))
+            .env("USER", "tg")
+            .env_remove("TUIUI_DEBUG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run tuiui")
+    }
+
+    /// Attach a client and drain its frames: window names only follow app
+    /// titles while one is attached. It stays attached until the daemon goes.
+    fn attach(&self) {
+        use std::io::Write;
+        let mut s = std::os::unix::net::UnixStream::connect(self.root.join("i/daemon.sock")).expect("attach");
+        s.write_all(b"{\"Resize\":{\"w\":120,\"h\":40}}\n").expect("send the size");
+        std::thread::spawn(move || std::io::copy(&mut s, &mut std::io::sink()));
+    }
+
+    /// `launch --json <args>`; returns the app id.
+    fn launch(&self, args: &[&str]) -> u64 {
+        let out = self.run(&[&["launch", "--json"], args].concat());
+        assert!(out.status.success(), "launch failed: {out:?}");
+        let v: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("launch json");
+        v["app"].as_u64().expect("app id")
+    }
+
+    /// Wait until `ps --json` shows app `id` under the name `name`.
+    fn wait_name(&self, id: u64, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let ps = stdout(&self.run(&["ps", "--json"]));
+            let v: serde_json::Value = serde_json::from_str(&ps).unwrap_or_default();
+            let hit = v["apps"].as_array().is_some_and(|a| a.iter().any(|a| a["id"] == id && a["name"] == name));
+            if hit {
+                return;
+            }
+            assert!(Instant::now() < deadline, "app {id} never showed the name {name}: {ps}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Type `text` into `target`, then read it back through `target`.
+    fn round_trip(&self, target: &str, text: &str) {
+        let out = self.run(&["send", target, "--enter", text]);
+        assert!(out.status.success(), "send {target} failed: {}", stderr(&out));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let out = self.run(&["capture", target]);
+            assert!(out.status.success(), "capture {target} failed: {}", stderr(&out));
+            if stdout(&out).contains(text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{text} never reached {target}: {}", stdout(&out));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Inst {
+    fn drop(&mut self) {
+        let _ = self.run(&["kill"]);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A shell script that sets the window title to `title`, then echoes input.
+fn titled(title: &str) -> String {
+    format!("stty -echo; printf '\\033]2;{title}\\007'; exec cat -v")
+}
+
+#[test]
+fn launch_name_survives_a_title_change_and_a_reload() {
+    let i = Inst::new("tn");
+    i.attach();
+    let id = i.launch(&["--name", "seat-a", "sh", "-c", &titled("Other title")]);
+    i.wait_name(id, "Other title");
+    i.round_trip("seat-a", "first");
+    let out = i.run(&["reload"]);
+    assert!(out.status.success(), "reload failed: {out:?}");
+    i.attach();
+    i.wait_name(id, "Other title");
+    i.round_trip("seat-a", "second");
+    // The current name still works too.
+    i.round_trip("Other title", "third");
+}
+
+#[test]
+fn a_title_never_captures_another_apps_launch_name() {
+    let i = Inst::new("th");
+    i.attach();
+    let a = i.launch(&["--name", "seat-a", "sh", "-c", &titled("Elsewhere")]);
+    let b = i.launch(&["--name", "seat-b", "sh", "-c", &titled("seat-a")]);
+    i.wait_name(a, "Elsewhere");
+    i.wait_name(b, "seat-a");
+    let out = i.run(&["kill-app", "seat-a"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains(&format!("app {a}")), "the title captured the address: {}", stdout(&out));
+    i.round_trip("seat-b", "still here");
+}
+
+#[test]
+fn a_taken_launch_name_is_refused() {
+    let i = Inst::new("td");
+    let id = i.launch(&["--name", "seat-a", "cat"]);
+    let out = i.run(&["launch", "--name", "seat-a", "cat"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stderr(&out).contains(&format!("app {id}")), "{}", stderr(&out));
+    // Without --name the same command may run as often as you like.
+    let x = i.launch(&["cat"]);
+    let y = i.launch(&["cat"]);
+    assert_ne!(x, y);
+    // Names that could never be used as a target are usage errors.
+    for bad in ["", " ", "42"] {
+        let out = i.run(&["launch", "--name", bad, "cat"]);
+        assert_eq!(out.status.code(), Some(2), "--name {bad:?}: {out:?}");
+    }
+}
