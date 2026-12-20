@@ -138,13 +138,18 @@ pub fn run() -> std::io::Result<()> {
     //
     // While `--answer` rules are pending the loop also wakes on each accept
     // tick (no client needed) and steps them, so an unattended launch gets
-    // answered; with no rules pending nothing changes.
+    // answered; with no rules pending nothing changes. The same holds for the
+    // seat restart watch (tsk-cednkh): while an enabled seat has an app whose
+    // exit is not handled, or a restart is waiting for its time, the loop wakes
+    // and steps the watch, so a seat comes back after a crash even with no
+    // client attached.
     let mut reloading = false;
     loop {
-        let stream = match listener.accept_tick(|| true, || core.has_pending_answers()) {
+        let stream = match listener.accept_tick(|| true, || core.has_pending_answers() || core.seat_watch_needs_tick()) {
             crate::rebind::AcceptOutcome::Client(s) => s,
             crate::rebind::AcceptOutcome::Tick => {
                 core.pump_auto_answers();
+                core.step_seat_watch();
                 core.sync_app_meta();
                 if core.shutdown_requested() {
                     break;
@@ -328,6 +333,10 @@ fn serve_client(
             return;
         }
 
+        // The seat restart watch runs before `reap_dead`, so a seat's exit is
+        // handled once and the relaunch happens even if the dead window is
+        // reaped this same tick (tsk-cednkh, rule 2).
+        core.step_seat_watch();
         core.reap_dead();
         core.pump_app_events();
         core.sync_app_titles();
