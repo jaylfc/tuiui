@@ -17,18 +17,23 @@ impl Env {
         let user = format!("wt{}{}", std::process::id(), tag);
         let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("wait-{user}"));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("xdg")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(root.join("inst")).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root.join("xdg"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for d in ["home", "tmp", "inst"] {
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Env { root, user }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tuiui"));
-        c.args(args)
-            .env("XDG_RUNTIME_DIR", self.root.join("xdg"))
+        c.arg("--instance")
+            .arg(self.root.join("inst"))
+            .args(args)
             .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
             .env("USER", &self.user)
             .env_remove("TUIUI_DEBUG")
             .stdin(Stdio::null());

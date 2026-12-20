@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use tuiui::protocol::{runtime_base, socket_dir_name};
-
 struct Env {
     root: PathBuf,
     user: String,
@@ -18,19 +16,24 @@ impl Env {
         let user = format!("st{}{}", std::process::id(), tag);
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("start-{user}"));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("xdg")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(root.join("inst")).unwrap();
         // The runtime dir must be mode 0700 and ours for tuiui to use it.
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root.join("xdg"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for d in ["home", "tmp", "inst"] {
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         Env { root, user }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tuiui"));
-        c.args(args)
-            .env("XDG_RUNTIME_DIR", self.root.join("xdg"))
+        c.arg("--instance")
+            .arg(self.root.join("inst"))
+            .args(args)
             .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
             .env("USER", &self.user)
             .env_remove("TUIUI_DEBUG")
             .stdin(Stdio::null());
@@ -50,7 +53,7 @@ impl Drop for Env {
         std::thread::sleep(Duration::from_millis(300));
         // If `kill` is what broke, stop this test's own servers anyway: match
         // the whole command line with its private instance dir.
-        let dir = self.root.join("xdg").join(format!("tuiui-{}", self.user));
+        let dir = self.root.join("inst");
         let servers = format!(".*/tuiui --(daemon|apphost) --instance {}", dir.display());
         let _ = Command::new("pkill").args(["-x", "-f", "--", &servers]).status();
         let _ = std::fs::remove_dir_all(&self.root);
@@ -269,13 +272,13 @@ fn ps_json_piped_to_closed_reader_exits_quietly() {
 #[test]
 fn concurrent_starts_spawn_one_daemon() {
     let env = Env::new("conc");
-    let xdg = env.root.join("xdg");
+    let inst = env.root.join("inst");
     let home = env.root.join("home");
     let user = env.user.clone();
     let bin = env!("CARGO_BIN_EXE_tuiui").to_string();
-    let (bin_t, xdg_t, home_t, user_t) = (bin.clone(), xdg.clone(), home.clone(), user.clone());
-    let handle = std::thread::spawn(move || start_concurrent(&bin_t, &xdg_t, &home_t, &user_t));
-    let second = start_concurrent(&bin, &xdg, &home, &user);
+    let (bin_t, inst_t, home_t, user_t) = (bin.clone(), inst.clone(), home.clone(), user.clone());
+    let handle = std::thread::spawn(move || start_concurrent(&bin_t, &inst_t, &home_t, &user_t));
+    let second = start_concurrent(&bin, &inst, &home, &user);
     let first = handle.join().expect("start thread");
     let mut lines = vec![];
     for out in [&first, &second] {
@@ -291,12 +294,9 @@ fn concurrent_starts_spawn_one_daemon() {
     assert_eq!(started, 1, "exactly one start may claim to have started: {lines:?}");
     let (out, _) = env.run(&["ps", "--json"]);
     assert!(out.status.success(), "ps against the single daemon failed: {out:?}");
-    // Derive the socket dir with the daemon's own functions from this test's
-    // values; no process env is changed, since tests run in parallel threads.
-    let uid = unsafe { libc::getuid() };
-    let sock_dir = runtime_base(Some(&xdg), uid, &std::env::temp_dir())
-        .join(socket_dir_name(Some(&user), uid, false));
-    let daemon_socks: Vec<_> = std::fs::read_dir(&sock_dir)
+    // The daemon runs in this test's instance dir and nowhere else; count its
+    // sockets there. No process env is changed, since tests run in parallel.
+    let daemon_socks: Vec<_> = std::fs::read_dir(&inst)
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_name() == "daemon.sock")
         .collect();
@@ -323,7 +323,7 @@ fn kill_piped_to_closed_reader_still_stops_the_app_server() {
     let env = Env::new("kp");
     let (out, _) = env.run(&["start"]);
     assert!(out.status.success(), "start failed: {out:?}");
-    let dir = env.root.join("xdg").join(format!("tuiui-{}", env.user));
+    let dir = env.root.join("inst");
     let daemon = format!(".*/tuiui --daemon --instance {}", dir.display());
     assert!(Command::new("pkill").args(["-x", "-f", "--", &daemon]).status().unwrap().success(), "stop the daemon");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -356,10 +356,11 @@ fn invalid_headless_size_is_logged() {
     );
 }
 
-fn start_concurrent(bin: &str, xdg: &Path, home: &Path, user: &str) -> std::process::Output {
+fn start_concurrent(bin: &str, inst: &Path, home: &Path, user: &str) -> std::process::Output {
     let mut c = Command::new(bin);
-    c.arg("start")
-        .env("XDG_RUNTIME_DIR", xdg)
+    c.arg("--instance")
+        .arg(inst)
+        .arg("start")
         .env("HOME", home)
         .env("USER", user)
         .env_remove("TUIUI_DEBUG")
