@@ -45,6 +45,11 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.cmd(&["kill"]).output();
         std::thread::sleep(Duration::from_millis(300));
+        // If `kill` is what broke, stop this test's own servers anyway: match
+        // the whole command line with its private instance dir.
+        let dir = self.root.join("xdg").join(format!("tuiui-{}", self.user));
+        let servers = format!(".*/tuiui --(daemon|apphost) --instance {}", dir.display());
+        let _ = Command::new("pkill").args(["-x", "-f", "--", &servers]).status();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -186,6 +191,20 @@ fn multiline_to_a_2004_app_is_bracketed() {
     assert!(out.status.success(), "send failed: {out:?}");
     let c = env.wait_capture(id, |c| c.contains("^[[201~"));
     assert!(c.contains("^[[200~"), "expected paste markers: {c}");
+}
+
+#[test]
+fn send_enter_is_a_separate_write() {
+    let env = Env::new("j");
+    let id = env.app(
+        "stty raw -echo; echo ready; dd bs=4096 count=1 2>/dev/null | od -An -tx1; echo end; sleep 30",
+    );
+    env.wait_capture(id, |c| c.contains("ready"));
+    let (out, _) = env.run(&["send", &id.to_string(), "--enter", "hello"]);
+    assert!(out.status.success(), "send failed: {out:?}");
+    let c = env.wait_capture(id, |c| c.contains("end"));
+    assert!(c.contains("68 65 6c 6c 6f"), "text hex: {c}");
+    assert!(!c.contains("0d"), "Enter in first read: {c}");
 }
 
 /// Bad key names and oversized input are usage errors (exit 2), refused before
