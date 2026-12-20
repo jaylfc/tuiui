@@ -13,7 +13,9 @@
 //! - `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>` type into an
 //!   app's PTY (see `tuiui::sendargs`, `tuiui::sendkeys`).
 //! - `tuiui view <app>`  show one hosted app full-screen (see `tuiui::viewer`).
-//! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent).
+//! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent)
+//!   and every saved seat that is not running.
+//! - `tuiui seat …`     add|list|remove|start|stop saved seats (see `tuiui::seats`).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
 //! - `tuiui reload`     restart the frontend only; apps keep running.
@@ -25,6 +27,8 @@
 //!
 //! The daemon owns the windows and child processes and persists across client
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
+
+mod cli_seat;
 
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -196,6 +200,7 @@ fn run() -> std::io::Result<()> {
         },
         Some("places") => places(&rest),
         Some("launch") => launch(&rest),
+        Some("seat") => cli_seat::run(&rest),
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
         Some("theme") => match rest.first() {
             Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
@@ -219,7 +224,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, tile, theme, msg, service, --instance DIR <command>, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, tile, theme, msg, service, --instance DIR <command>, --daemon)"
             );
             std::process::exit(2);
         }
@@ -578,7 +583,8 @@ fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<Spawned> {
 /// (`attach_status`), never by connecting to the main socket, which the daemon
 /// would treat as a client attach. The spawn is serialised with `SpawnLock`, so
 /// a `tuiui start` racing another spawner (both seeing no daemon) cannot spawn
-/// two daemons; the loser reports "already running".
+/// two daemons; the loser reports "already running". Once the daemon is up it
+/// starts the saved seats, also when it was already running.
 fn start(rest: &[String]) -> std::io::Result<()> {
     let mut json = false;
     let mut size: Option<String> = None;
@@ -602,40 +608,53 @@ fn start(rest: &[String]) -> std::io::Result<()> {
         }
         i += 1;
     }
+    let (store, seats) = cli_seat::load_or_exit();
+    // `print_lines`, not `put_line`: a closed pipe must not end the process
+    // before the seats are up.
     let say = |started: bool, text: &str| -> std::io::Result<()> {
         if json {
-            put_line(&format!("{{\"started\":{started},\"running\":true}}"))
+            print_lines(&[format!("{{\"started\":{started},\"running\":true}}")])
         } else {
-            put_line(text)
+            print_lines(&[text.to_string()])
         }
     };
     let note_size = |size: &Option<String>| {
         if size.is_some() && !json {
-            let _ = put_line("tuiui: --size applies only to a fresh start (run `tuiui kill` first)");
+            let _ = print_lines(&["tuiui: --size applies only to a fresh start (run `tuiui kill` first)".to_string()]);
         }
     };
     if attach_status().is_some() {
         say(false, "tuiui: already running")?;
         note_size(&size);
-        return Ok(());
+        return start_seats(&store, &seats);
     }
     match spawn_daemon_sized(size.as_deref()) {
-        Ok(Spawned::Started) => say(true, "tuiui: started"),
+        Ok(Spawned::Started) => say(true, "tuiui: started")?,
         Ok(Spawned::ApphostSlow) => {
             // The daemon is up; only the apphost wait ran out. Not a failure.
             eprintln!("tuiui: daemon started but the app server is not ready yet; retry in a moment");
-            say(true, "tuiui: started")
+            say(true, "tuiui: started")?;
         }
         Ok(Spawned::AlreadyRunning) => {
             say(false, "tuiui: already running")?;
             note_size(&size);
-            Ok(())
         }
         Err(e) => {
             tuiui::dbg_log(&format!("start: failed: {e}"));
             eprintln!("tuiui: start failed: {e}");
             std::process::exit(1);
         }
+    }
+    start_seats(&store, &seats)
+}
+
+/// The last step of `tuiui start`. The daemon is up whatever happens here; exit
+/// 1 says that a seat is not.
+fn start_seats(store: &tuiui::seats::Store, seats: &tuiui::seats::Seats) -> std::io::Result<()> {
+    match cli_seat::start_enabled(store, seats) {
+        Ok(true) => Ok(()),
+        Ok(false) => std::process::exit(1),
+        Err(e) => Err(std::io::Error::other(format!("the daemon is running, but not every seat was started: {e}"))),
     }
 }
 

@@ -152,6 +152,30 @@ fn start_brings_every_seat_back_exactly_once() {
     }
 }
 
+/// Seats start `seat_stagger_secs` apart, and only real launches cost a pause.
+#[test]
+fn seats_start_a_pause_apart() {
+    let r = Root::new("sj");
+    std::fs::write(r.dir.join("config/tuiui/config.toml"), "seat_stagger_secs = 4\n").unwrap();
+    r.add("a", "one", "w1");
+    r.add("a", "two", "w2");
+    r.ok("a", &["start"]);
+    let timed = || {
+        let t = Instant::now();
+        r.ok("a", &["seat", "start", "--all"]);
+        t.elapsed()
+    };
+    // Both run already: no launch, no pause.
+    assert!(timed() < Duration::from_secs(4));
+    r.ok("a", &["kill-app", "one"]);
+    r.ok("a", &["kill-app", "two"]);
+    while !r.names("a").is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(timed() >= Duration::from_secs(4));
+    assert_eq!(r.names("a"), ["one", "two"]);
+}
+
 /// Two starters at the same moment still start each seat once.
 #[test]
 fn racing_starters_do_not_double_a_seat() {

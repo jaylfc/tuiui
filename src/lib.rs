@@ -60,6 +60,7 @@ pub mod target;
 pub mod capture;
 pub mod launchargs;
 pub mod restartargs;
+pub mod seats;
 pub mod places;
 pub mod usershell;
 
