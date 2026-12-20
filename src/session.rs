@@ -4847,6 +4847,18 @@ mod tests {
         }
     }
 
+    /// A reload that fails (say the installed build is too old to know
+    /// `--instance`) must not look like a finished update.
+    #[test]
+    fn update_script_reports_a_failed_reload() {
+        for branch in ["main", "dev"] {
+            let script = update_script(branch, None);
+            assert!(!script.contains("reload; exit 0"), "{script}");
+            assert_eq!(script.matches("reload && exit 0; ").count(), if branch == "main" { 2 } else { 1 }, "{script}");
+            assert!(script.contains("update: installed, but the reload FAILED"), "{script}");
+        }
+    }
+
     #[test]
     fn cargo_root_targets_the_running_bin_dir() {
         use std::path::Path;
