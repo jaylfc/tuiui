@@ -4529,7 +4529,12 @@ fn update_command(branch: &str) -> String {
     // failing". install.sh lands the binary in `exe_dir` (TUIUI_BIN_DIR), and
     // the cargo `--root` fallback targets the same dir, so `{exe_dir}/tuiui` is
     // the new binary in both paths.
-    let reload = crate::systems::sh_quote(&format!("{exe_dir}/tuiui"));
+    let mut reload = crate::systems::sh_quote(&format!("{exe_dir}/tuiui"));
+    // Reload THIS instance: a bare `reload` would reach the default one.
+    if !crate::protocol::is_default_instance() {
+        let dir = crate::protocol::socket_dir();
+        reload.push_str(&format!(" --instance {}", crate::systems::sh_quote(&dir.to_string_lossy())));
+    }
     // Append each step to ~/tuiui-debug.log (same file as dbg_log) so a failed
     // update is visible in the log the user pastes — the install runs in a
     // window whose output is otherwise lost.

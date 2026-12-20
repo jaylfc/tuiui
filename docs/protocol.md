@@ -538,7 +538,8 @@ busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
 error or a missing terminal.
 `tuiui ps --json` prints `{"proto":N,"instance":DIR,"apps":[...]}`, where
 `instance` is this instance's socket directory (the same path its daemon and
-apphost carry on argv as `--instance <dir>`, so cleanup scripts can match it). Besides the existing keys
+apphost carry on argv as `--instance <dir>`, and the value `tuiui --instance
+<dir> <command>` takes to reach exactly this instance). Besides the existing keys
 (`id`, `pid`, `cmd`, `args`, `alive`, `age_secs`, `cols`, `rows`, `group`,
 `label`, `app_title`, `user_renamed`, `on_desktop`, `minimized`, `claude`)
 each row has `name`, the window label scripts should target (the label, else

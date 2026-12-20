@@ -96,9 +96,34 @@ fn bound(s: &UnixStream) {
     let _ = s.set_write_timeout(Some(IO_TIMEOUT));
 }
 
+/// A bad `--instance` is a usage error: one line, exit 2.
+fn instance_error(e: String) -> ! {
+    eprintln!("tuiui: {e}\nusage: tuiui --instance DIR [command]");
+    std::process::exit(2);
+}
+
+/// The servers are spawned as `--daemon --instance DIR`: use that directory as
+/// given, so both sides always agree on it. Without the tag, the default applies.
+fn server_instance(rest: &[String]) {
+    if let [flag, dir, ..] = rest {
+        if flag == "--instance" {
+            tuiui::protocol::use_instance(dir.into());
+        }
+    }
+}
+
 fn run() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let cmd = args.next();
+    let mut cmd = args.next();
+    // `tuiui --instance DIR <command>`: that instance and no other.
+    let explicit = cmd.as_deref() == Some("--instance");
+    if explicit {
+        let dir = tuiui::protocol::parse_instance(args.next().as_deref())
+            .and_then(|d| tuiui::protocol::check_instance_dir(&d).map(|()| d))
+            .unwrap_or_else(|e| instance_error(e));
+        tuiui::protocol::use_instance(dir);
+        cmd = args.next();
+    }
     let rest: Vec<String> = args.collect();
     match cmd.as_deref() {
         Some("--version") | Some("-V") | Some("version") => {
@@ -110,8 +135,16 @@ fn run() -> std::io::Result<()> {
             }
             version(rest.iter().any(|a| a == "--json"))
         }
-        Some("--daemon") => server_exit(tuiui::daemon::run()),
-        Some("--apphost") => server_exit(tuiui::apphost::server::run()),
+        Some("--daemon") => {
+            server_instance(&rest);
+            server_exit(tuiui::daemon::run())
+        }
+        Some("--apphost") => {
+            server_instance(&rest);
+            server_exit(tuiui::apphost::server::run())
+        }
+        // The installed service always runs the default instance.
+        Some("service") if explicit => instance_error("service does not take --instance".into()),
         Some("start") => start(&rest),
         Some("kill") => kill(),
         Some("kill-app") => kill_app(&rest),
@@ -164,15 +197,15 @@ fn run() -> std::io::Result<()> {
         Some("places") => places(&rest),
         Some("launch") => launch(&rest),
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
-        Some("theme") => match std::env::args().nth(2) {
-            Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name)),
+        Some("theme") => match rest.first() {
+            Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
             None => {
                 eprintln!("usage: tuiui theme <{}>", tuiui::theme::PRESETS.join("|"));
                 std::process::exit(2);
             }
         },
-        Some("msg") => match std::env::args().nth(2) {
-            Some(json) => match serde_json::from_str::<tuiui::session::ClientMsg>(&json) {
+        Some("msg") => match rest.first() {
+            Some(json) => match serde_json::from_str::<tuiui::session::ClientMsg>(json) {
                 Ok(msg) => ctl(&msg),
                 Err(e) => {
                     eprintln!("tuiui msg: not a valid ClientMsg: {e}");
@@ -186,7 +219,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, tile, theme, msg, service, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, tile, theme, msg, service, --instance DIR <command>, --daemon)"
             );
             std::process::exit(2);
         }

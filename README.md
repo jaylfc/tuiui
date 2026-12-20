@@ -131,16 +131,27 @@ tuiui --daemon --instance /run/user/1000/tuiui-<user>
 tuiui --apphost --instance /run/user/1000/tuiui-<user>
 ```
 
-The `--instance` tag is informational only (the parser ignores it), but it makes each instance's processes distinguishable in `ps`, so cleanup can target one seat without touching another. Never `pkill -f "~/.local/bin/tuiui --apphost"` -- every instance's processes look identical in `ps`, so a binary-path pattern can kill a real seat. Instead, run the cleanup against a scratch runtime dir:
+To work with one exact instance, put `--instance DIR` (an absolute path) before any command:
 
 ```
-XDG_RUNTIME_DIR=<scratch> tuiui kill   # stop that instance's daemon and apphost
+tuiui --instance /home/me/scratch/t1 start          # a second, separate tuiui
+tuiui --instance /home/me/scratch/t1 launch --name demo htop
+tuiui --instance /home/me/scratch/t1 ps
+tuiui --instance /home/me/scratch/t1 kill           # stops that one only
+```
+
+With the flag tuiui uses that directory as given and looks nowhere else, so a command can never reach another instance: if nothing runs there it says so. The directory is created private (mode 0700); an existing one that is not private is refused. Settings (`~/.config/tuiui`) are still shared between instances. Programs running inside such a desktop must pass the flag too, or they reach the default instance. `tuiui service` always means the default instance and refuses the flag.
+
+The tag also makes each instance's processes distinguishable in `ps`, so cleanup can target one seat without touching another. Never `pkill -f "~/.local/bin/tuiui --apphost"` -- every instance's processes look identical in `ps`, so a binary-path pattern can kill a real seat. Instead, name the instance:
+
+```
+tuiui --instance <dir> kill   # stop that instance's daemon and apphost
 # catch any straggler: -x matches the WHOLE command line, so a dir that is
 # only a prefix of another instance's (e.g. /run/user/1000) can never match it
-pkill -x -f -- ".*/tuiui --(daemon|apphost) --instance <scratch>/tuiui-$USER"
+pkill -x -f -- ".*/tuiui --(daemon|apphost) --instance <dir>"
 ```
 
-Use the full instance dir (`<scratch>/tuiui-<user>`, as `tuiui ps --json` reports it), never a bare substring match: `pkill -f -- '--instance /run/user/1000'` would also match every real seat under that dir.
+Use the full instance dir (as `tuiui ps --json` reports it), never a bare substring match: `pkill -f -- '--instance /run/user/1000'` would also match every real seat under that dir.
 
 `tuiui ps --json` reports the instance dir at the top level (`"instance"`), so scripts can match it before killing.
 
