@@ -1334,6 +1334,19 @@ impl SessionCore {
         self.last_meta.len()
     }
 
+    /// The `--answer` rules still pending for a window (for tests).
+    #[doc(hidden)]
+    pub fn auto_answers_for_test(&self, id: WindowId) -> usize {
+        self.auto_answers.get(&id).map_or(0, Vec::len)
+    }
+
+    /// The `--answer` rules of a window that ended without matching (for
+    /// tests; the same list `tuiui ps --json` reports as `answers_unmatched`).
+    #[doc(hidden)]
+    pub fn auto_unmatched_for_test(&self, id: WindowId) -> &[String] {
+        self.auto_unmatched.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     /// Inject a placement + image directly into the most-recently-launched app's
     /// graphics state, then refresh the image map so a subsequent `build_frame`
     /// emits it (integration tests).
@@ -1921,7 +1934,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // person types into the app. Off unless asked for; no built-ins.
                 if let Some(win) = win {
                     if !answers.is_empty() {
-                        let secs = answer_timeout.clamp(1, 600);
+                        let secs = crate::autoanswer::timeout_secs(answer_timeout);
                         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
                         let mut rules = Vec::with_capacity(answers.len());
                         for spec in answers {
@@ -3982,6 +3995,11 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.app_keys.remove(&id);
         self.user_renamed.remove(&id);
         self.claude_renames.remove(&id);
+        // Drop this window's `--answer` state. The pump only revisits windows
+        // that still have pending rules, so an unmatched list left behind here
+        // would otherwise never be cleaned up.
+        self.auto_answers.remove(&id);
+        self.auto_unmatched.remove(&id);
         // Close popup if its group no longer exists after this window closes.
         if let Some(ref key) = self.dock_popup.clone() {
             let still_has_group = self.app_keys.values().any(|k| k == key);

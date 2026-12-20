@@ -1327,3 +1327,49 @@ fn home_and_end_jump_while_scrolled_back() {
     assert!(frame_has(&core, "newline 200"));
     core.shutdown();
 }
+
+/// A cancelled `--answer` rule leaves its window's `answers_unmatched` entry,
+/// and closing the window drops it: the pump only revisits windows that still
+/// have pending rules, so the close is the one place a finished window's entry
+/// can be cleaned up.
+#[test]
+fn closing_a_window_drops_its_unmatched_answers() {
+    let mut core = SessionCore::new(100, 30, Config { apps: vec![], desktop_enabled: false, ..Config::default() });
+    core.apply(ClientMsg::Launch {
+        name: "shell".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "sleep 5".into()],
+        cwd: None,
+        maximized: false,
+        answers: vec![tuiui::autoanswer::AnswerSpec {
+            text: "Proceed".to_string(),
+            keys: tuiui::sendkeys::encode_keys("Enter").unwrap(),
+        }],
+        answer_timeout: 60,
+    });
+    let id = core.focused().expect("the launched window is focused");
+    assert_eq!(core.auto_answers_for_test(id), 1, "the rule is pending");
+
+    // The person types into the app: the rule ends cancelled, unmatched.
+    core.apply(ClientMsg::Key(b"x".to_vec()));
+    core.pump_auto_answers();
+    assert_eq!(core.auto_answers_for_test(id), 0, "the rule has ended");
+    assert_eq!(
+        core.auto_unmatched_for_test(id),
+        &["Proceed".to_string()][..],
+        "a cancelled rule is listed as unmatched"
+    );
+
+    // Kill the window: its unmatched entry must go with it.
+    let r = core.focused_window_rect_for_test().unwrap();
+    core.apply(ClientMsg::MouseDown(Point::new(r.x + r.w - 3, r.y)));
+    assert!(core.confirm_close_open());
+    core.apply(ClientMsg::MouseDown(core.confirm_close_button_for_test(1)));
+    assert_eq!(core.window_count(), 0, "Kill closes the window");
+    assert!(
+        core.auto_unmatched_for_test(id).is_empty(),
+        "closing the window drops its unmatched answers, got {:?}",
+        core.auto_unmatched_for_test(id)
+    );
+    core.shutdown();
+}

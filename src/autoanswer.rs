@@ -31,6 +31,18 @@ pub enum Step {
 /// reads at least this far apart.
 pub const MIN_STABLE: Duration = Duration::from_millis(250);
 
+/// The effective `--answer-timeout` in seconds. `0` is the value a sender gets
+/// when it omits the field (the serde default, and what the daemon passes for
+/// apps it did not ask to answer); it means the 60 s default, not 1 s. Any
+/// other value is clamped into the accepted 1..=600 range.
+pub fn timeout_secs(answer_timeout: u64) -> u64 {
+    if answer_timeout == 0 {
+        60
+    } else {
+        answer_timeout.clamp(1, 600)
+    }
+}
+
 /// A pending auto-answer rule for one app window.
 #[derive(Debug)]
 pub struct AnswerRule {
@@ -227,5 +239,16 @@ mod tests {
             );
         }
         assert!(!r.fired());
+    }
+
+    /// `0` (the serde default a sender gets when it omits `--answer-timeout`)
+    /// means the 60 s default, not 1 s; other values clamp into 1..=600.
+    #[test]
+    fn a_zero_timeout_means_the_sixty_second_default() {
+        assert_eq!(timeout_secs(0), 60, "0 is the omitted-field default: 60 s");
+        assert_eq!(timeout_secs(1), 1);
+        assert_eq!(timeout_secs(30), 30);
+        assert_eq!(timeout_secs(600), 600);
+        assert_eq!(timeout_secs(601), 600, "above the range clamps to 600");
     }
 }
