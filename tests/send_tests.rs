@@ -121,7 +121,7 @@ fn send_keys_ctrl_c_kills_cat() {
 fn send_to_unknown_app_exits_1() {
     let env = Env::new("c");
     let (out, _) = env.run(&["start"]);
-    assert!(out.status.success());
+    assert!(out.status.success(), "start failed: {out:?}");
     let (out, _) = env.run(&["send", "99999", "x"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(stderr(&out).contains("no app 99999"), "{}", stderr(&out));
