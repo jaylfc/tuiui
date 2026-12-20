@@ -264,47 +264,58 @@ sudo apt install gpm        # Debian/Ubuntu (use your distro's package elsewhere
 
 tuiui auto-detects the console and connects to gpm's socket — no config needed (`TUIUI_GPM=0` disables it, `TUIUI_GPM=1` forces an attempt). It speaks gpm's socket protocol directly (no `libgpm` linkage), so it stays MIT-clean. Recommended for anyone running tuiui on a Linux shell without a desktop. Note: a bare console still can't display the inline image tiles (those need a Kitty-graphics terminal); windows, the dock, the launcher, and the mouse all work.
 
-### Run the apphost as a service
+### Run tuiui as a service
 
 The **apphost** (the process that owns your running apps) is normally spawned on
-demand and kept alive across frontend reloads/detaches. To have it **auto-start on
-login and restart if it crashes** — so your apps are always waiting for you — install
-it as a per-user service:
+demand and kept alive across frontend reloads/detaches. Install tuiui as a
+per-user service to have the apphost start by itself and restart if it crashes,
+and to have `tuiui start` open your [saved seats](#saved-seats) once each time:
 
 ```bash
-tuiui service install      # set up + start the apphost service for this platform
-tuiui service status       # show the backend, whether it's installed/running
-tuiui service uninstall    # stop + remove it
+tuiui service install      # set up and start the service for this platform
+tuiui service status       # what is installed, what runs, and whether it starts at boot
+tuiui service uninstall    # remove it; on macOS and systemd this closes the desktop and its apps
 ```
 
 Per platform (chosen automatically):
 
-- **macOS** → a launchd **LaunchAgent** (`~/Library/LaunchAgents/co.uk.janlabs.tuiui-apphost.plist`).
-  Because it runs inside your GUI login session, the apphost gets **Keychain access**,
-  which also lets tools like the Claude Code CLI stay logged in when run inside tuiui.
-- **Linux / WSL with systemd** → a `systemctl --user` unit (`tuiui-apphost.service`).
-  Tip: `loginctl enable-linger $USER` keeps it running across logout.
-- **Old WSL / minimal distros (no user systemd)** → a guarded block appended to
-  `~/.profile` that starts the apphost on login (best-effort; no crash supervision).
+- **Linux / WSL with systemd** → two `systemctl --user` units: `tuiui-apphost.service`
+  and `tuiui-seats.service`, which runs `tuiui start` once. They start **at boot** when
+  lingering is on for your user; `service install` and `service status` check that and
+  name the missing step, `loginctl enable-linger <user>`. tuiui never runs it for you.
+  Without lingering they start at your first login and end at your last logout.
+- **macOS** → two launchd **LaunchAgents** in `~/Library/LaunchAgents`
+  (`co.uk.janlabs.tuiui-apphost` and `co.uk.janlabs.tuiui-seats`). They start **when you
+  log in**, not at boot. Because they run inside your GUI login session, the apphost gets
+  **Keychain access**, which also lets tools like the Claude Code CLI stay logged in when
+  run inside tuiui.
+- **No user systemd (many containers, old WSL)** → a guarded block in `~/.profile` that
+  runs `tuiui start` **when you log in**, with no restart after a crash. For a start at
+  boot, have the container's own startup run `tuiui start` as your user; `service status`
+  prints the exact command. On a machine that does run systemd, a shell from `su`, `sudo` or
+  a container exec often cannot reach it and gets this fallback too: log in as that user
+  directly and run `tuiui service install` again, which also removes the block.
+
+If a seat cannot be started, `tuiui-seats.service` shows as failed
+(`systemctl --user status tuiui-seats.service` names the seat); the daemon and the other
+seats keep running.
 
 The installer bakes your current `PATH`/`HOME`/`SHELL`/`LANG` into the service so it
-can find and launch your apps — re-run `tuiui service install` to refresh them. The
-apphost is idempotent: a redundant start (service + the daemon's on-demand spawn)
-exits cleanly instead of fighting over the socket.
+can find and launch your apps, and `USER`/`TMPDIR`/`XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`
+so it uses the same socket directory and the same saved seats as your shell. Run
+`tuiui service install` again to refresh them. The apphost is idempotent: a redundant
+start (service + the daemon's on-demand spawn) exits cleanly instead of fighting over
+the socket.
 
 ### After a reboot
 
 Apps survive client detach, SSH disconnects, frontend reloads and binary
 updates: they run in the separate apphost process, not the UI you attach to.
-They do not survive the apphost stopping or the host rebooting; after a reboot
-the apphost comes back empty, with no apps.
-
-`tuiui service install` runs the apphost as a per-user service (a launchd
-LaunchAgent on macOS, a systemd `--user` unit on Linux / WSL2; without
-systemd it falls back to a `~/.profile` block). On Linux / WSL2, run
-`loginctl enable-linger $USER` so it starts at boot rather than at login.
-It launches only the apphost itself. Run `tuiui start` after the reboot to open
-your [saved seats](#saved-seats) again; nothing runs it at boot for you yet.
+They do not survive the apphost stopping or the host rebooting. After a reboot,
+`tuiui start` opens your [saved seats](#saved-seats) again, and
+[`tuiui service install`](#run-tuiui-as-a-service) makes that happen by itself;
+`tuiui service status` says whether that is at boot or at login. Apps you did
+not save as a seat do not come back.
 
 Agent CLIs resume their own sessions: `tuiui ps --json` reports each Claude
 app's session id in its `claude` field, so a saved seat can carry on where it
@@ -428,7 +439,7 @@ The client<->daemon wire protocol is documented in [`docs/protocol.md`](docs/pro
 - **✅ Simple view mode:** `⊞`/`▦` top-bar toggle between the windowed desktop and a full-screen-single-app view.
 - **✅ Dock grouping + window rename + app badges:** same-app windows group into one pill with a colored letter badge; rename windows (double-click titlebar / `Ctrl+Space r`).
 - **✅ Bare-console mouse (Linux):** native `gpm` support for a mouse on a raw Linux VT (no GUI terminal needed).
-- **✅ Apphost as a service:** `tuiui service install` runs the apphost as a per-user service (launchd / systemd `--user` / `~/.profile` fallback) that auto-starts on login and restarts on crash; the macOS LaunchAgent also restores Keychain access (e.g. Claude Code login) inside tuiui.
+- **✅ Apphost as a service:** `tuiui service install` runs the apphost as a per-user service (launchd / systemd `--user` / `~/.profile` fallback) that starts by itself, restarts on crash (not with the `~/.profile` fallback) and opens your saved seats; the macOS LaunchAgent also restores Keychain access (e.g. Claude Code login) inside tuiui.
 - **✅ Smart installs:** the store detects a missing toolchain (Go/Rust/Node/Python) before an install and offers to set it up first; a Detach / Kill / Cancel dialog guards closing an app window.
 - **✅ Terminal office suite:** word processor (`wordgrinder`), spreadsheets (`sheets`/`sc-im`/`visidata`), presentations (`slides`/`presenterm`), email (`himalaya`/`aerc`), calendar (`khal`/`calcure`), contacts (`khard`/`abook`), and notes (`nb`/`nap`) — all in the store.
 - **✅ Systems switcher:** power menu → Systems — saved machines with live ●/○ dots; Add Remote transfers SSH keys, installs tuiui + gpm + your terminal's terminfo on the remote, syncs the systems list, and connects; per-system themes; drop back to the local desktop when the remote session ends.
