@@ -234,7 +234,6 @@ fn run() -> std::io::Result<()> {
 /// open an app window in the running desktop and report the new app id.
 /// Needs no attached client and never touches the terminal.
 fn launch(rest: &[String]) -> std::io::Result<()> {
-    use tuiui::session::ClientMsg;
     let cur = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     let la = match tuiui::launchargs::parse_launch_args(rest, &cur) {
         Ok(la) => la,
@@ -243,18 +242,40 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
             std::process::exit(2);
         }
     };
+    match launch_app(&la) {
+        Ok(l) if la.json => put_line(&serde_json::json!({"app": l.app, "pid": l.pid, "name": l.name}).to_string()),
+        Ok(l) => put_line(&format!("launched app {}", l.app)),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+const NO_DAEMON: &str = "tuiui: no daemon running (start it with `tuiui`)";
+
+/// The app a launch opened.
+struct Launched {
+    app: u64,
+    pid: Option<u32>,
+    name: String,
+}
+
+/// Open an app window in the running desktop and wait until it can be addressed
+/// by its launch name. Shared by `launch` and the saved seats, so it never exits
+/// the process; the error is the whole line to print.
+fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
+    use tuiui::session::ClientMsg;
     let base = la.command.rsplit('/').next().unwrap_or(&la.command).to_string();
     let (name, command, args) = match &la.place {
         None => (la.name.clone().unwrap_or(base), la.command.clone(), la.args.clone()),
         Some(place) => {
             let cfg = tuiui::config::Config::load();
             let Some(template) = cfg.remote_launch else {
-                eprintln!("tuiui launch --place: `remote_launch` is not set in config.toml");
-                std::process::exit(1);
+                return Err("tuiui launch --place: `remote_launch` is not set in config.toml".into());
             };
             let Some((program, pargs)) = tuiui::places::remote_argv(&template, place, &la.command, &la.args) else {
-                eprintln!("tuiui launch --place: invalid place id or empty `remote_launch`");
-                std::process::exit(1);
+                return Err("tuiui launch --place: invalid place id or empty `remote_launch`".into());
             };
             tuiui::dbg_log(&format!("launch --place {place}: {program} {pargs:?}"));
             (la.name.clone().unwrap_or_else(|| format!("{base} @ {place}")), program, pargs)
@@ -263,32 +284,28 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     // Fail fast, with the usual wording, when no daemon answers.
     match UnixStream::connect(tuiui::protocol::daemon_ctl_path()) {
         Ok(s) => bound(&s),
-        Err(_) => {
-            eprintln!("tuiui: no daemon running (start it with `tuiui`)");
-            std::process::exit(1);
-        }
+        Err(_) => return Err(NO_DAEMON.into()),
     }
     wait_apphost(std::time::Instant::now() + Duration::from_secs(3));
-    let (_, before) = fetch_app_list()?;
+    let (_, before) = query_app_list().map_err(|e| e.to_string())?;
     // A given name is the app's address, so two running apps never share one.
     if la.name.is_some() {
         if let Some(a) = tuiui::pslist::app_targets(&before).iter().find(|a| a.alive && a.launch_name == name) {
-            eprintln!("tuiui launch: app {} already has the launch name {name}; pick another --name", a.id);
-            std::process::exit(1);
+            return Err(format!("tuiui launch: app {} already has the launch name {name}; pick another --name", a.id));
         }
     }
     let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
-    if !send_control(&ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized })? {
-        eprintln!("tuiui: no daemon running (start it with `tuiui`)");
-        std::process::exit(1);
+    let msg = ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized };
+    if !send_control(&msg).map_err(|e| format!("tuiui: {e}"))? {
+        return Err(NO_DAEMON.into());
     }
     // The daemon spawns asynchronously: poll the apphost for the new app.
     let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let (_, now) = fetch_app_list()?;
+        let (_, now) = query_app_list().map_err(|e| e.to_string())?;
         // Prefer a new app running our command; the daemon may wrap a catalog
         // CLI tool in a shell, so a single new app of any command is ours too.
         let fresh: Vec<_> = now.iter().filter(|a| !known.contains(&a.app)).collect();
@@ -308,21 +325,15 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
             let mut have = named(&now);
             while !have && std::time::Instant::now() < meta_deadline {
                 std::thread::sleep(Duration::from_millis(50));
-                have = named(&fetch_app_list()?.1);
+                have = named(&query_app_list().map_err(|e| e.to_string())?.1);
             }
             if !have {
                 tuiui::dbg_log(&format!("launch: app {id} not yet named {name:?} after 3s"));
             }
-            if la.json {
-                put_line(&serde_json::json!({"app": app.app, "pid": app.pid, "name": name}).to_string())?;
-            } else {
-                put_line(&format!("launched app {}", app.app))?;
-            }
-            return Ok(());
+            return Ok(Launched { app: id, pid: app.pid, name });
         }
         if std::time::Instant::now() >= deadline {
-            eprintln!("tuiui launch: no new app appeared within 5s (is the command valid?)");
-            std::process::exit(1);
+            return Err("tuiui launch: no new app appeared within 5s (is the command valid?)".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -855,6 +866,55 @@ fn format_cmdline(cmd: &str, args: &[String]) -> String {
     }
 }
 
+/// Why the apphost gave no app list. `Display` is the whole line to print.
+enum ListError {
+    /// Could not connect; usually no apphost is running (see `no_host`).
+    Connect(std::io::Error),
+    Io(std::io::Error),
+    /// It answered, but not with a list (too old, busy, closed early).
+    Refused(String),
+}
+
+impl ListError {
+    /// Nothing is listening, so no app is running. Any other failure leaves
+    /// that open.
+    fn no_host(&self) -> bool {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        matches!(self, ListError::Connect(e) if matches!(e.kind(), NotFound | ConnectionRefused))
+    }
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ListError::Connect(_) => f.write_str("tuiui: no apphost running (start it with `tuiui`)"),
+            ListError::Io(e) => write!(f, "tuiui: {e}"),
+            ListError::Refused(line) => f.write_str(line),
+        }
+    }
+}
+
+/// A timeout on the apphost socket means it is busy, which has its own hint.
+fn busy_or(e: std::io::Error) -> ListError {
+    if timed_out(&e) {
+        ListError::Refused(tuiui::pslist::BUSY_HINT.into())
+    } else {
+        ListError::Io(e)
+    }
+}
+
+/// [`query_app_list`] for a command that cannot go on without the list: an
+/// error is printed and ends the process with exit 1.
+fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)> {
+    query_app_list().map_err(|e| match e {
+        ListError::Io(e) => e,
+        e => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    })
+}
+
 /// Connect to the apphost, send one `ListApps` request, and return the
 /// resulting row set.
 ///
@@ -863,7 +923,7 @@ fn format_cmdline(cmd: &str, args: &[String]) -> String {
 /// and drains any non-AppList events that arrive between the request and
 /// reply. Bounded to a small event count so a pre-v2 apphost (which silently
 /// ignores `ListApps`) cannot hang the CLI indefinitely.
-fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)> {
+fn query_app_list() -> Result<(u32, Vec<tuiui::apphost::AppListEntry>), ListError> {
     use tuiui::apphost::proto::{send, HostEvt, HostReq};
     // The on-wire variant that introduced ListApps. Kept inline (instead of
     // imported from `PROTO_VERSION`) so the CLI's behavior against a pre-v2
@@ -871,10 +931,7 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
     // changes as the apphost grows new fields).
     const LIST_APPS_MIN_PROTO: u32 = 2;
     let path = tuiui::protocol::apphost_socket_path();
-    let s = UnixStream::connect(&path).unwrap_or_else(|_| {
-        eprintln!("tuiui: no apphost running (start it with `tuiui`)");
-        std::process::exit(1);
-    });
+    let s = UnixStream::connect(&path).map_err(ListError::Connect)?;
     // The apphost sends a Roster on every accepted connection before it
     // processes any commands. Read it first so we can:
     //   1. Bail out cleanly against a pre-v2 apphost (one that doesn't
@@ -884,14 +941,10 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
     // Never hang: a pre-v3 apphost serves one frontend at a time and the
     // daemon stays connected for its whole life, so we'd queue forever.
     bound(&s);
-    let mut r = std::io::BufReader::new(s.try_clone()?);
+    let mut r = std::io::BufReader::new(s.try_clone().map_err(ListError::Io)?);
     let first = match tuiui::apphost::proto::recv::<HostEvt, _>(&mut r) {
         Ok(evt) => evt,
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-            eprintln!("{}", tuiui::pslist::BUSY_HINT);
-            std::process::exit(1);
-        }
-        Err(e) => return Err(e),
+        Err(e) => return Err(busy_or(e)),
     };
     let proto: u32 = match first {
         Some(HostEvt::Roster { proto, .. }) => proto,
@@ -901,33 +954,22 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
             // the request and see what happens.
             0
         }
-        None => {
-            eprintln!("tuiui: apphost closed before sending roster");
-            std::process::exit(1);
-        }
+        None => return Err(ListError::Refused("tuiui: apphost closed before sending roster".into())),
     };
     if proto < LIST_APPS_MIN_PROTO && proto != 0 {
         // A peer that explicitly declared proto=1 doesn't speak ListApps.
         // (proto=0 means the field is missing, i.e. the apphost predates
         // the `proto` field — likely the very first apphost release; we
         // still attempt the request and let the bound save us.)
-        eprintln!(
+        return Err(ListError::Refused(format!(
             "tuiui: apphost speaks protocol v{proto}; 'ps' / 'kill-app' require v{LIST_APPS_MIN_PROTO}+ \
              (update the apphost binary to enable)"
-        );
-        std::process::exit(1);
+        )));
     }
     // v3+: no frame stream on this connection (an older apphost skips the
     // unknown request and we drain its frames below instead).
-    let write_err = |e: std::io::Error| -> std::io::Error {
-        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
-            eprintln!("{}", tuiui::pslist::BUSY_HINT);
-            std::process::exit(1);
-        }
-        e
-    };
-    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] }).map_err(write_err)?;
-    send(&mut r.get_mut(), &HostReq::ListApps).map_err(write_err)?;
+    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] }).map_err(busy_or)?;
+    send(&mut r.get_mut(), &HostReq::ListApps).map_err(busy_or)?;
     // Bound the drain: a v3 apphost returns AppList within 1-2 non-AppList
     // events (Roster already consumed + a Frame or two). 64 is a generous
     // ceiling that still aborts in well under a second on a misbehaving peer.
@@ -935,15 +977,8 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
     for _ in 0..MAX_DRAIN {
         let evt: HostEvt = match tuiui::apphost::proto::recv(&mut r) {
             Ok(Some(e)) => e,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                eprintln!("{}", tuiui::pslist::BUSY_HINT);
-                std::process::exit(1);
-            }
-            Err(e) => return Err(e),
-            Ok(None) => {
-                eprintln!("tuiui: apphost closed before replying");
-                std::process::exit(1);
-            }
+            Err(e) => return Err(busy_or(e)),
+            Ok(None) => return Err(ListError::Refused("tuiui: apphost closed before replying".into())),
         };
         if let HostEvt::AppList { apps } = evt {
             return Ok((proto, apps));
@@ -951,11 +986,10 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
         // Drop any other event (Frame events for live apps, Gone for exited
         // ones) and keep reading until the AppList arrives.
     }
-    eprintln!(
+    Err(ListError::Refused(format!(
         "tuiui: apphost did not reply with an AppList after {MAX_DRAIN} events \
          (pre-v2 apphost? update the apphost binary to enable 'ps' / 'kill-app')"
-    );
-    std::process::exit(1);
+    )))
 }
 
 /// `tuiui places [--json]`: list the places from the configured
