@@ -50,8 +50,7 @@ pub fn launchd_plist(label: &str, exe: &str, env: &[(String, String)]) -> String
 /// LaunchAgent that runs `<exe> start` once per login. launchd ends what is left
 /// of a job's process group when the job exits, which must not hit the daemon.
 pub fn launchd_seats_plist(label: &str, exe: &str, env: &[(String, String)]) -> String {
-    let _ = (label, exe, env);
-    String::new()
+    agent_plist(label, exe, "start", "<key>AbandonProcessGroup</key><true/>", env)
 }
 
 fn agent_plist(label: &str, exe: &str, arg: &str, policy: &str, env: &[(String, String)]) -> String {
@@ -81,7 +80,12 @@ fn agent_plist(label: &str, exe: &str, arg: &str, policy: &str, env: &[(String, 
 /// One word of a unit file: `%` is a specifier there, and a value with spaces (a
 /// WSL `PATH`) or quotes must be quoted or it is cut short.
 fn unit_word(s: &str) -> String {
-    s.to_string()
+    let s = s.replace('%', "%%");
+    if s.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s
+    }
 }
 
 /// `exe` as the first word of `ExecStart=`, where `$` is special too.
@@ -93,6 +97,9 @@ fn unit_env(env: &[(String, String)]) -> String {
     let mut lines = String::new();
     for (k, v) in env {
         lines.push_str(&format!("Environment={}\n", unit_word(&format!("{k}={v}"))));
+    }
+    for k in INSTANCE_ENV.iter().filter(|k| !env.iter().any(|(set, _)| set == *k)) {
+        lines.push_str(&format!("UnsetEnvironment={k}\n"));
     }
     lines
 }
@@ -117,8 +124,13 @@ pub fn systemd_unit(exe: &str, env: &[(String, String)]) -> String {
 ///   outlive it when the unit is stopped or a seat failed to start.
 /// - No start timeout: seats open `seat_stagger_secs` apart.
 pub fn systemd_seats_unit(exe: &str, env: &[(String, String)]) -> String {
-    let _ = (exe, env);
-    String::new()
+    format!(
+        "[Unit]\nDescription=tuiui start (opens your saved seats)\nWants={SYSTEMD_UNIT}\nAfter=default.target {SYSTEMD_UNIT}\n\n\
+[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={exe} start\nKillMode=process\nTimeoutStartSec=infinity\n{env}\n\
+[Install]\nWantedBy=default.target\n",
+        exe = unit_exe(exe),
+        env = unit_env(env)
+    )
 }
 
 /// `s` as one word for `sh`.
@@ -129,7 +141,14 @@ fn sh_quote(s: &str) -> String {
 /// Guarded ~/.profile block (no-systemd fallback). Idempotent via the markers,
 /// and `tuiui start` itself adds nothing to what already runs.
 pub fn profile_block(exe: &str) -> String {
-    format!("{PROFILE_START}\n( {exe} --apphost >/dev/null 2>&1 & )\n{PROFILE_END}\n")
+    let exe = sh_quote(exe);
+    format!(
+        "{PROFILE_START}\n\
+# Start tuiui and your saved seats at login, in the background (no user systemd).\n\
+if [ -x {exe} ]; then\n  \
+( {exe} start >/dev/null 2>&1 & )\nfi\n\
+{PROFILE_END}\n"
+    )
 }
 
 /// One half of the service, as found on disk.
@@ -157,20 +176,59 @@ pub struct Facts {
 
 /// Read the output of `loginctl show-user <uid> -p Linger`.
 pub fn parse_linger(out: &str) -> Option<bool> {
-    let _ = out;
-    None
+    match out.trim() {
+        "Linger=yes" => Some(true),
+        "Linger=no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether tuiui and the saved seats come back after a reboot by themselves, and
 /// if not, what is missing.
 pub fn boot_line(backend: Backend, f: &Facts) -> String {
-    let _ = (backend, f);
-    String::new()
+    let answer = match (backend, f.seats) {
+        (Backend::Unsupported, _) => "no, this platform has no service support".to_string(),
+        (_, Installed::No) if f.apphost == Installed::No => "no, not installed; run `tuiui service install`".to_string(),
+        (_, Installed::No) => {
+            "no, only the app server is installed, not your seats; run `tuiui service install` again".to_string()
+        }
+        (_, Installed::Disabled) => format!("no, {SYSTEMD_SEATS_UNIT} is disabled; run `tuiui service install` again"),
+        (Backend::Systemd, Installed::Yes) => match f.linger {
+            Some(true) => "yes (lingering is on)".to_string(),
+            Some(false) => format!(
+                "no, only at your first login, because lingering is off; still missing: `loginctl enable-linger {}`",
+                f.user
+            ),
+            None => format!(
+                "unknown, loginctl did not say whether lingering is on; `loginctl enable-linger {}` turns it on",
+                f.user
+            ),
+        },
+        (Backend::Launchd, Installed::Yes) => "no, at login (a LaunchAgent runs when you log in)".to_string(),
+        (Backend::Profile, Installed::Yes) => format!(
+            "no, at login: ~/.profile runs `tuiui start` when you log in, and there is no user systemd to do it at boot. \
+For a container, have its own startup run this as {}: {} start",
+            f.user,
+            sh_quote(&f.exe)
+        ),
+    };
+    format!("starts at boot: {answer}")
 }
 
 /// The measured part of `tuiui service status`.
 pub fn status_lines(backend: Backend, f: &Facts) -> Vec<String> {
-    vec![boot_line(backend, f)]
+    let word = |i: Installed| match i {
+        Installed::No => "no",
+        Installed::Disabled => "yes, but disabled",
+        Installed::Yes => "yes",
+    };
+    vec![
+        format!("backend: {backend:?}"),
+        format!("app server installed: {}", word(f.apphost)),
+        format!("seats at start installed: {}", word(f.seats)),
+        format!("running: {} ({})", if f.running { "yes" } else { "no" }, f.socket_dir),
+        boot_line(backend, f),
+    ]
 }
 
 fn current_exe() -> io::Result<String> {

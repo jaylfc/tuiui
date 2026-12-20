@@ -19,7 +19,7 @@
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
 //! - `tuiui kill`       shut the daemon down (closing all windows).
 //! - `tuiui reload`     restart the frontend only; apps keep running.
-//! - `tuiui service …`  install|uninstall|status the per-user apphost service.
+//! - `tuiui service …`  install|uninstall|status the per-user service (apphost and saved seats).
 //! - `tuiui launch …`   open a new app window in the running desktop.
 //! - `tuiui tile`       tile all windows into the configured grid.
 //! - `tuiui theme <t>`  switch the theme.
