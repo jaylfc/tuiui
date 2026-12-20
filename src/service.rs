@@ -78,7 +78,8 @@ fn agent_plist(label: &str, exe: &str, arg: &str, policy: &str, env: &[(String, 
 }
 
 /// One word of a unit file: `%` is a specifier there, and a value with spaces (a
-/// WSL `PATH`) or quotes must be quoted or it is cut short.
+/// WSL `PATH`) or quotes must be quoted or it is cut short. `$` stays as it is:
+/// systemd expands it in the arguments of a command, not in its program path.
 fn unit_word(s: &str) -> String {
     let s = s.replace('%', "%%");
     if s.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
@@ -86,11 +87,6 @@ fn unit_word(s: &str) -> String {
     } else {
         s
     }
-}
-
-/// `exe` as the first word of `ExecStart=`, where `$` is special too.
-fn unit_exe(exe: &str) -> String {
-    unit_word(&exe.replace('$', "$$"))
 }
 
 fn unit_env(env: &[(String, String)]) -> String {
@@ -110,7 +106,7 @@ pub fn systemd_unit(exe: &str, env: &[(String, String)]) -> String {
         "[Unit]\nDescription=tuiui apphost (keeps your terminal apps alive)\nAfter=default.target\n\n\
 [Service]\nType=simple\nExecStart={exe} --apphost\nRestart=on-failure\nRestartSec=2\n{env}\n\
 [Install]\nWantedBy=default.target\n",
-        exe = unit_exe(exe),
+        exe = unit_word(exe),
         env = unit_env(env)
     )
 }
@@ -128,7 +124,7 @@ pub fn systemd_seats_unit(exe: &str, env: &[(String, String)]) -> String {
         "[Unit]\nDescription=tuiui start (opens your saved seats)\nWants={SYSTEMD_UNIT}\nAfter=default.target {SYSTEMD_UNIT}\n\n\
 [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={exe} start\nKillMode=process\nTimeoutStartSec=infinity\n{env}\n\
 [Install]\nWantedBy=default.target\n",
-        exe = unit_exe(exe),
+        exe = unit_word(exe),
         env = unit_env(env)
     )
 }
@@ -210,7 +206,7 @@ pub fn boot_line(backend: Backend, f: &Facts) -> String {
         },
         (Backend::Launchd, Installed::Yes) => "no, at login (a LaunchAgent runs when you log in)".to_string(),
         (Backend::Profile, Installed::Yes) if f.systemd_host => {
-            format!("no, at login: ~/.profile runs `tuiui start` when you log in; {}", systemd_silent(f))
+            format!("unknown, {}. Separately, ~/.profile runs `tuiui start` when you log in", systemd_silent(f))
         }
         (Backend::Profile, Installed::Yes) => format!(
             "no, at login: ~/.profile runs `tuiui start` when you log in, and there is no user systemd to do it at boot. \
@@ -312,8 +308,10 @@ const SYSTEMD_INSTALL: [&[&str]; 4] = [
     &["daemon-reload"],
     &["enable", "--now", SYSTEMD_UNIT],
     &["enable", SYSTEMD_SEATS_UNIT],
-    // Not waited for: the seats open with pauses between them.
-    &["start", "--no-block", SYSTEMD_SEATS_UNIT],
+    // `restart`, because the unit stays active after its job is done. That may cut
+    // short a `tuiui start` that is still opening seats; the new one goes on with
+    // the seats that are missing. Not waited for: there are pauses between seats.
+    &["restart", "--no-block", SYSTEMD_SEATS_UNIT],
 ];
 
 /// Run `launchctl <args>`; whether it succeeded.
@@ -325,17 +323,47 @@ fn launchctl(args: &[&str]) -> io::Result<bool> {
 fn load_agent(domain: &str, path: &str, run: &mut dyn FnMut(&[&str]) -> io::Result<bool>) -> io::Result<()> {
     if !run(&["bootstrap", domain, path])? {
         // Older macOS fallback.
-        let _ = run(&["load", "-w", path]);
+        if !run(&["load", "-w", path])? {
+            return Err(io::Error::other(format!(
+                "`launchctl bootstrap {domain} {path}` and `launchctl load -w {path}` failed"
+            )));
+        }
     }
     Ok(())
 }
 
-/// Stub for the red run.
-#[cfg(test)]
-fn end_stale_daemon(_tries: u32, _answers: impl FnMut() -> bool, _end: impl FnOnce()) {}
+/// The service's app server was just stopped. A daemon does not connect to a new
+/// one, so a daemon left without its app server could open no app or seat again:
+/// `end` it. While an app server still `answers` after `tries` looks, it is not
+/// the service's, and its apps and daemon are left alone.
+fn end_stale_daemon(tries: u32, mut answers: impl FnMut() -> bool, end: impl FnOnce()) {
+    if (0..tries).any(|_| !answers()) {
+        end();
+    }
+}
 
-/// Install + start the per-user service for this platform.
-pub fn install() -> io::Result<()> {
+/// [`end_stale_daemon`] for this instance, giving the app server 3 s to go.
+fn end_daemon_without_apphost(end_daemon: fn()) {
+    let mut first = true;
+    let answers = || {
+        if !std::mem::take(&mut first) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        apphost_answers()
+    };
+    end_stale_daemon(30, answers, || {
+        crate::dbg_log("service: the app server is stopped, ending the daemon that used it");
+        end_daemon();
+    });
+}
+
+fn apphost_answers() -> bool {
+    std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok()
+}
+
+/// Install + start the per-user service for this platform. `end_daemon` stops a
+/// running daemon and waits until it is gone.
+pub fn install(end_daemon: fn()) -> io::Result<()> {
     let exe = current_exe()?;
     let env = service_env();
     let backend = backend();
@@ -343,16 +371,23 @@ pub fn install() -> io::Result<()> {
         Backend::Launchd => {
             let uid = unsafe { libc::getuid() };
             let domain = format!("gui/{uid}");
+            let mut agents = Vec::new();
             for (label, text) in [
                 (LAUNCHD_LABEL, launchd_plist(LAUNCHD_LABEL, &exe, &env)),
                 (LAUNCHD_SEATS_LABEL, launchd_seats_plist(LAUNCHD_SEATS_LABEL, &exe, &env)),
             ] {
                 let path = launchd_plist_path(label).ok_or_else(|| io::Error::other("no home dir"))?;
                 write_file(&path, &text)?;
-                let ps = path.to_string_lossy();
-                // Replace any existing instance.
-                let _ = launchctl(&["bootout", &domain, &ps]);
-                load_agent(&domain, &ps, &mut launchctl)?;
+                agents.push(path.to_string_lossy().into_owned());
+            }
+            // Replace any existing instance: the seats job ends first, so that it
+            // cannot start a daemon in between.
+            for path in agents.iter().rev() {
+                let _ = launchctl(&["bootout", &domain, path]);
+            }
+            end_daemon_without_apphost(end_daemon);
+            for path in &agents {
+                load_agent(&domain, path, &mut launchctl)?;
             }
             println!("tuiui: service installed (launchd: {LAUNCHD_LABEL}, {LAUNCHD_SEATS_LABEL}).");
         }
@@ -403,18 +438,16 @@ pub fn install() -> io::Result<()> {
     Ok(())
 }
 
-/// Remove the per-user service.
-pub fn uninstall() -> io::Result<()> {
+/// Remove the per-user service. `end_daemon` as for [`install`].
+pub fn uninstall(end_daemon: fn()) -> io::Result<()> {
     match backend() {
         Backend::Launchd => {
             let uid = unsafe { libc::getuid() };
             for path in [LAUNCHD_SEATS_LABEL, LAUNCHD_LABEL].into_iter().filter_map(launchd_plist_path) {
-                let _ = Command::new("launchctl")
-                    .stdin(Stdio::null())
-                    .args(["bootout", &format!("gui/{uid}"), &path.to_string_lossy()])
-                    .status();
+                let _ = launchctl(&["bootout", &format!("gui/{uid}"), &path.to_string_lossy()]);
                 let _ = std::fs::remove_file(&path);
             }
+            end_daemon_without_apphost(end_daemon);
             println!("tuiui: service removed (launchd).");
         }
         Backend::Systemd => {
@@ -426,6 +459,7 @@ pub fn uninstall() -> io::Result<()> {
                 let _ = std::fs::remove_file(&path);
             }
             let _ = systemctl(&["daemon-reload"]);
+            end_daemon_without_apphost(end_daemon);
             remove_profile_block()?;
             println!("tuiui: service removed (systemd --user).");
         }
@@ -504,7 +538,7 @@ fn measure(backend: Backend) -> io::Result<Facts> {
         exe: current_exe()?,
         user: std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| uid.clone()),
         socket_dir: crate::protocol::socket_dir().display().to_string(),
-        running: std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok(),
+        running: apphost_answers(),
         apphost,
         seats,
         linger: (backend == Backend::Systemd)
