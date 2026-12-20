@@ -261,24 +261,50 @@ pub fn private_dir_verdict(
     Ok(mode & 0o777 != 0o700)
 }
 
-/// Create (if needed) and verify the private socket directory. Ownership and
-/// symlink checks run before any chmod, because chmod follows symlinks.
+/// Create (if needed) and verify the private socket directory.
+///
+/// The directory is opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and
+/// verified and tightened through the open file descriptor (`fstat`/`fchmod`),
+/// so there is no time-of-check-to-time-of-use window: a symlink or a regular
+/// file at `dir` is refused without ever being followed or chmodded.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    if std::fs::symlink_metadata(dir).is_err() {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let meta = std::fs::symlink_metadata(dir)?;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    let open_dir = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)
+    };
+
+    let f = match open_dir() {
+        Ok(f) => f,
+        Err(e) => match e.raw_os_error() {
+            Some(libc::ENOENT) => {
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => open_dir()?,
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => open_dir()?,
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("socket directory {} is a symlink or not a directory", dir.display()),
+                ));
+            }
+            _ => return Err(e),
+        },
+    };
+
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
+    let meta = f.metadata()?;
     let needs_chmod = private_dir_verdict(
         meta.file_type().is_symlink(),
         meta.file_type().is_dir(),
@@ -293,7 +319,12 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         )
     })?;
     if needs_chmod {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        // SAFETY: `f` is an open directory descriptor; fchmod on it cannot
+        // follow a symlink and there is no path-based time-of-check window.
+        let rc = unsafe { libc::fchmod(f.as_raw_fd(), 0o700 as libc::mode_t) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
 }
