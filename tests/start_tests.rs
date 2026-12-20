@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use tuiui::protocol::socket_dir;
+use tuiui::protocol::{runtime_base, socket_dir_name};
 
 struct Env {
     root: PathBuf,
@@ -116,18 +116,25 @@ fn headless_launch_is_applied_exactly_once() {
         let (out, _) = env.run(&["launch", "sleep", "60"]);
         assert!(out.status.success(), "launch failed: {out:?}");
     }
-    // Poll until all five launches show up, instead of sleeping a fixed time.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (n, doc) = loop {
+    let count = || {
         let (out, _) = env.run(&["ps", "--json"]);
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ps --json");
-        let n = doc["apps"].as_array().map(|a| a.len()).unwrap_or(0);
-        if n == 5 {
-            break (n, doc);
+        (doc["apps"].as_array().map(|a| a.len()).unwrap_or(0), doc)
+    };
+    // Poll until all five launches show up.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (n, doc) = count();
+        if n >= 5 {
+            break;
         }
         assert!(Instant::now() < deadline, "5 headless launches did not give 5 apps, got {n}: {doc}");
         std::thread::sleep(Duration::from_millis(100));
-    };
+    }
+    // A duplicate can only show up late, so "exactly once" needs a fixed settle
+    // window: no readiness signal exists for an app that must not appear.
+    std::thread::sleep(Duration::from_millis(1500));
+    let (n, doc) = count();
     assert_eq!(n, 5, "5 headless launches must give 5 apps, got {n}: {doc}");
 }
 
@@ -221,10 +228,11 @@ fn exits_quietly_on_closed_pipe(env: &Env, args: &[&str]) {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "tuiui {args:?} did not exit within 5s"
-                );
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("tuiui {args:?} did not exit within 5s");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => panic!("waiting for tuiui {args:?} to exit: {e}"),
@@ -278,21 +286,11 @@ fn concurrent_starts_spawn_one_daemon() {
     assert_eq!(started, 1, "exactly one start may claim to have started: {lines:?}");
     let (out, _) = env.run(&["ps", "--json"]);
     assert!(out.status.success(), "ps against the single daemon failed: {out:?}");
-    // Derive the socket dir the same way the daemon does, from this test's own
-    // XDG_RUNTIME_DIR and USER env, instead of hard-coding it.
-    let prev_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-    let prev_user = std::env::var("USER").ok();
-    std::env::set_var("XDG_RUNTIME_DIR", &xdg);
-    std::env::set_var("USER", &user);
-    let sock_dir = socket_dir();
-    match prev_xdg {
-        Some(prev) => std::env::set_var("XDG_RUNTIME_DIR", prev),
-        None => std::env::remove_var("XDG_RUNTIME_DIR"),
-    }
-    match prev_user {
-        Some(prev) => std::env::set_var("USER", prev),
-        None => std::env::remove_var("USER"),
-    }
+    // Derive the socket dir with the daemon's own functions from this test's
+    // values; no process env is changed, since tests run in parallel threads.
+    let uid = unsafe { libc::getuid() };
+    let sock_dir = runtime_base(Some(&xdg), uid, &std::env::temp_dir())
+        .join(socket_dir_name(Some(&user), uid, false));
     let daemon_socks: Vec<_> = std::fs::read_dir(&sock_dir)
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_name() == "daemon.sock")

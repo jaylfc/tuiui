@@ -41,12 +41,14 @@ fn screen_text(app: &AppInstance) -> String {
     lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Polls the screen until it shows `want`; panics with the screen at `deadline`.
 fn wait_for_text(app: &AppInstance, want: &str, deadline: std::time::Instant) -> String {
     loop {
         let t = screen_text(app);
-        if t.contains(want) || std::time::Instant::now() >= deadline {
+        if t.contains(want) {
             return t;
         }
+        assert!(std::time::Instant::now() < deadline, "no {want:?} before the deadline, screen: {t:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
