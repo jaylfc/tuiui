@@ -139,14 +139,15 @@ fn sh_quote(s: &str) -> String {
 }
 
 /// Guarded ~/.profile block (no-systemd fallback). Idempotent via the markers,
-/// and `tuiui start` itself adds nothing to what already runs.
+/// and `tuiui start` itself adds nothing to what already runs. The `trap` is for
+/// a login that drops while the seats are still opening, a pause apart.
 pub fn profile_block(exe: &str) -> String {
     let exe = sh_quote(exe);
     format!(
         "{PROFILE_START}\n\
 # Start tuiui and your saved seats at login, in the background (no user systemd).\n\
 if [ -x {exe} ]; then\n  \
-( {exe} start >/dev/null 2>&1 & )\nfi\n\
+( trap '' HUP; {exe} start >/dev/null 2>&1 </dev/null & )\nfi\n\
 {PROFILE_END}\n"
     )
 }
@@ -172,6 +173,8 @@ pub struct Facts {
     pub seats: Installed,
     /// systemd lingering; `None` when it could not be read.
     pub linger: Option<bool>,
+    /// The machine runs systemd, whether or not `systemctl --user` answers here.
+    pub systemd_host: bool,
 }
 
 /// Read the output of `loginctl show-user <uid> -p Linger`.
@@ -188,6 +191,7 @@ pub fn parse_linger(out: &str) -> Option<bool> {
 pub fn boot_line(backend: Backend, f: &Facts) -> String {
     let answer = match (backend, f.seats) {
         (Backend::Unsupported, _) => "no, this platform has no service support".to_string(),
+        (Backend::Profile, Installed::No) if f.systemd_host => format!("unknown, {}", systemd_silent(f)),
         (_, Installed::No) if f.apphost == Installed::No => "no, not installed; run `tuiui service install`".to_string(),
         (_, Installed::No) => {
             "no, only the app server is installed, not your seats; run `tuiui service install` again".to_string()
@@ -205,6 +209,9 @@ pub fn boot_line(backend: Backend, f: &Facts) -> String {
             ),
         },
         (Backend::Launchd, Installed::Yes) => "no, at login (a LaunchAgent runs when you log in)".to_string(),
+        (Backend::Profile, Installed::Yes) if f.systemd_host => {
+            format!("no, at login: ~/.profile runs `tuiui start` when you log in; {}", systemd_silent(f))
+        }
         (Backend::Profile, Installed::Yes) => format!(
             "no, at login: ~/.profile runs `tuiui start` when you log in, and there is no user systemd to do it at boot. \
 For a container, have its own startup run this as {}: {} start",
@@ -213,6 +220,15 @@ For a container, have its own startup run this as {}: {} start",
         ),
     };
     format!("starts at boot: {answer}")
+}
+
+/// What to do on a systemd machine whose user instance this shell cannot reach.
+fn systemd_silent(f: &Facts) -> String {
+    format!(
+        "this machine runs systemd, but `systemctl --user` does not answer in this shell (often so under su, sudo or a \
+container exec), so its units were not checked; log in as {} directly and run `tuiui service install` there",
+        f.user
+    )
 }
 
 /// The measured part of `tuiui service status`.
@@ -328,6 +344,8 @@ pub fn install() -> io::Result<()> {
             systemctl(&["enable", SYSTEMD_SEATS_UNIT])?;
             // Not waited for: the seats open with pauses between them.
             systemctl(&["start", "--no-block", SYSTEMD_SEATS_UNIT])?;
+            // Left by an install from a shell that could not reach systemd.
+            remove_profile_block()?;
             println!("tuiui: service installed (systemd --user: {SYSTEMD_UNIT}, {SYSTEMD_SEATS_UNIT}).");
         }
         Backend::Profile => {
@@ -353,7 +371,7 @@ pub fn install() -> io::Result<()> {
                 .stderr(Stdio::null())
                 .process_group(0)
                 .spawn()?;
-            println!("tuiui: added `tuiui start` to {} (no user systemd here).", path.display());
+            println!("tuiui: added `tuiui start` to {} (`systemctl --user` does not answer here).", path.display());
         }
         Backend::Unsupported => {
             eprintln!("tuiui: service install is not supported on this platform.");
@@ -387,14 +405,11 @@ pub fn uninstall() -> io::Result<()> {
                 let _ = std::fs::remove_file(&path);
             }
             let _ = systemctl(&["daemon-reload"]);
+            remove_profile_block()?;
             println!("tuiui: service removed (systemd --user).");
         }
         Backend::Profile => {
-            if let Some(path) = profile_path() {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    std::fs::write(&path, strip_profile_block(&text))?;
-                }
-            }
+            remove_profile_block()?;
             println!("tuiui: auto-start removed from ~/.profile.");
         }
         Backend::Unsupported => {}
@@ -475,6 +490,7 @@ fn measure(backend: Backend) -> io::Result<Facts> {
             .then(|| crate::system::run_capped("loginctl", &["show-user", &uid, "-p", "Linger"], 5))
             .flatten()
             .and_then(|out| parse_linger(&out)),
+        systemd_host: Path::new("/run/systemd/system").is_dir(),
     })
 }
 
@@ -507,6 +523,15 @@ pub fn status() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Take our block out of ~/.profile; a profile without one is not written.
+fn remove_profile_block() -> io::Result<()> {
+    let Some(path) = profile_path() else { return Ok(()) };
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.contains(PROFILE_START) => std::fs::write(&path, strip_profile_block(&text)),
+        _ => Ok(()),
+    }
 }
 
 /// Remove the guarded tuiui block from profile text (idempotent).
@@ -564,7 +589,7 @@ mod tests {
         let b = profile_block("/usr/local/bin/tuiui");
         assert!(b.starts_with(PROFILE_START));
         assert!(b.trim_end().ends_with(PROFILE_END));
-        assert!(b.contains("( '/usr/local/bin/tuiui' start >/dev/null 2>&1 & )"), "{b}");
+        assert!(b.contains("( trap '' HUP; '/usr/local/bin/tuiui' start >/dev/null 2>&1 </dev/null & )"), "{b}");
         assert!(!b.contains("--apphost"), "`start` brings the app server up itself: {b}");
     }
 
@@ -626,6 +651,7 @@ mod tests {
             apphost: Installed::Yes,
             seats,
             linger,
+            systemd_host: false,
         }
     }
 
@@ -660,6 +686,19 @@ mod tests {
         let l = boot_line(Backend::Profile, &facts(Installed::Yes, None));
         assert!(l.starts_with("starts at boot: no, at login"), "{l}");
         assert!(l.ends_with("as someone: '/usr/local/bin/tuiui' start"), "{l}");
+    }
+
+    #[test]
+    fn systemd_that_does_not_answer_here_is_not_called_missing() {
+        let line = |seats| boot_line(Backend::Profile, &Facts { systemd_host: true, apphost: seats, ..facts(seats, None) });
+        let l = line(Installed::Yes);
+        assert!(l.starts_with("starts at boot: no, at login"), "{l}");
+        assert!(l.contains("`systemctl --user` does not answer in this shell"), "{l}");
+        assert!(l.contains("log in as someone"), "{l}");
+        assert!(!l.contains("no user systemd"), "{l}");
+        // Units may be installed that this shell cannot ask about.
+        let l = line(Installed::No);
+        assert!(l.starts_with("starts at boot: unknown,"), "{l}");
     }
 
     #[test]

@@ -292,7 +292,9 @@ Per platform (chosen automatically):
 - **No user systemd (many containers, old WSL)** → a guarded block in `~/.profile` that
   runs `tuiui start` **when you log in**, with no restart after a crash. For a start at
   boot, have the container's own startup run `tuiui start` as your user; `service status`
-  prints the exact command.
+  prints the exact command. On a machine that does run systemd, a shell from `su`, `sudo` or
+  a container exec often cannot reach it and gets this fallback too: log in as that user
+  directly and run `tuiui service install` again, which also removes the block.
 
 If a seat cannot be started, `tuiui-seats.service` shows as failed
 (`systemctl --user status tuiui-seats.service` names the seat); the daemon and the other
