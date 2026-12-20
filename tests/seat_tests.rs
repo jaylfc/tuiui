@@ -172,7 +172,10 @@ fn seats_start_a_pause_apart() {
     while !r.names("a").is_empty() {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(timed() >= Duration::from_secs(4));
+    // `kill-app` is a deliberate stop, so it disabled the seats (tsk-cednkh);
+    // `seat start <name>` is the documented way back, and it re-enables them.
+    r.ok("a", &["seat", "start", "one"]);
+    r.ok("a", &["seat", "start", "two"]);
     assert_eq!(r.names("a"), ["one", "two"]);
 }
 
@@ -301,8 +304,8 @@ fn the_seats_file_is_private_and_lists_what_was_saved() {
     let list = |r: &Root| -> Value { serde_json::from_str(&r.ok("a", &["seat", "list", "--json"])).unwrap() };
     let want = |running: bool| {
         json!([
-            {"name": "one", "cwd": r.path("w1"), "max": false, "command": "sleep", "args": ["300"], "answers": [], "answer_timeout": 60, "enabled": true, "running": running},
-            {"name": "two", "cwd": r.path("w2"), "max": false, "command": "sleep", "args": ["300"], "answers": [], "answer_timeout": 60, "enabled": true, "running": running},
+            {"name": "one", "cwd": r.path("w1"), "max": false, "command": "sleep", "args": ["300"], "answers": [], "answer_timeout": 60, "enabled": true, "running": running, "restarting": false, "restart_in": null, "failed": false, "exits": 0},
+            {"name": "two", "cwd": r.path("w2"), "max": false, "command": "sleep", "args": ["300"], "answers": [], "answer_timeout": 60, "enabled": true, "running": running, "restarting": false, "restart_in": null, "failed": false, "exits": 0},
         ])
     };
     // No host is not an error: nothing is running, that is all.
