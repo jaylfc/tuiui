@@ -199,6 +199,27 @@ impl Store {
         self.write(seats).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
+    /// Set the seats with these names to `enabled = false`, under the edit lock,
+    /// saved before the caller kills anything. A deliberate stop must not be
+    /// restarted, so every kill path disables its seat first (tsk-cednkh). A name
+    /// with no saved seat changes nothing. Returns the names that were disabled.
+    pub fn disable(&self, scope: &Scope, names: &[String]) -> Result<Vec<String>, String> {
+        let _lock = self.lock()?;
+        let mut all = self.load()?;
+        let mut changed = false;
+        let mut done = Vec::new();
+        for s in all.seats.iter_mut().filter(|s| scope.owns(s) && names.contains(&s.name)) {
+            if std::mem::replace(&mut s.enabled, false) {
+                changed = true;
+                done.push(s.name.clone());
+            }
+        }
+        if changed {
+            self.save(&all)?;
+        }
+        Ok(done)
+    }
+
     fn write(&self, seats: &Seats) -> std::io::Result<()> {
         let text = toml::to_string_pretty(seats).map_err(std::io::Error::other)?;
         // A symlinked file (a dotfiles folder) stays a symlink.

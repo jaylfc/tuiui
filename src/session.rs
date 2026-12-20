@@ -2235,6 +2235,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::ActivityKill => {
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
+                        self.disable_seat_for_app(app_id);
                         self.apphost.kill(AppId(app_id));
                     }
                 }
@@ -2242,6 +2243,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::ActivityConfirmKill => {
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
+                        self.disable_seat_for_app(app_id);
                         self.apphost.kill(AppId(app_id));
                     }
                 }
@@ -2441,7 +2443,10 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(action) = self.confirm_close.confirm() {
                     match action {
                         CloseAction::Detach(id) => self.detach(id),
-                        CloseAction::Kill(id) => self.close(id, CloseCause::ConfirmKey),
+                        CloseAction::Kill(id) => {
+                            self.disable_seat_for_window(id);
+                            self.close(id, CloseCause::ConfirmKey);
+                        }
                         CloseAction::Cancel => {}
                     }
                 }
@@ -3486,7 +3491,10 @@ or a remote-side error — its authorized_keys was left untouched)",
         if kind == MouseKind::Down && self.confirm_close.is_open() {
             match self.confirm_close.on_click(p, self.w, self.h) {
                 Some(CloseAction::Detach(id)) => self.detach(id),
-                Some(CloseAction::Kill(id)) => self.close(id, CloseCause::ConfirmClick),
+                Some(CloseAction::Kill(id)) => {
+                    self.disable_seat_for_window(id);
+                    self.close(id, CloseCause::ConfirmClick);
+                }
                 Some(CloseAction::Cancel) | None => {}
             }
             return;
@@ -4687,6 +4695,50 @@ or a remote-side error — its authorized_keys was left untouched)",
         match crate::seats::Store::open() {
             Ok(store) => store.load().unwrap_or_default(),
             Err(_) => crate::seats::Seats::default(),
+        }
+    }
+
+    /// Disable the saved seat an app window stands for, so a deliberate kill is
+    /// not restarted (tsk-cednkh). Maps the window's app id to its launch name
+    /// (`app_keys`), then to an ENABLED seat of this instance; a window that is
+    /// not a seat, or a seat already disabled, changes nothing. Called BEFORE the
+    /// kill on every kill path (close dialog, Activity Monitor).
+    fn disable_seat_for_window(&mut self, win: WindowId) {
+        let Some(name) = self.app_keys.get(&win).cloned() else { return };
+        self.disable_seat_for_name(&name);
+    }
+
+    /// Disable the ENABLED seat called `name` of this instance (tsk-cednkh). A
+    /// name that is no seat, or a seat already disabled, changes nothing. Called
+    /// BEFORE a deliberate kill so the daemon does not restart what a person
+    /// stopped.
+    fn disable_seat_for_name(&mut self, name: &str) {
+        let seats = self.load_seats();
+        let scope = crate::seats::Scope::current();
+        let enabled = seats
+            .seats
+            .iter()
+            .any(|s| scope.owns(s) && s.enabled && s.name == name);
+        if !enabled {
+            return;
+        }
+        if let Ok(store) = crate::seats::Store::open() {
+            if let Err(e) = store.disable(&scope, &[name.to_string()]) {
+                crate::dbg_log(&format!("seatwatch: could not disable seat {name} before a kill: {e}"));
+            }
+        }
+    }
+
+    /// Disable the saved seat an app (by app id) stands for, for the Activity
+    /// Monitor's kill, which works on app ids and not window ids (tsk-cednkh).
+    fn disable_seat_for_app(&mut self, app: u64) {
+        let name = self
+            .contents
+            .iter()
+            .find(|(_, c)| matches!(c, WinContent::App(a) if a.0 == app))
+            .and_then(|(w, _)| self.app_keys.get(w).cloned());
+        if let Some(name) = name {
+            self.disable_seat_for_name(&name);
         }
     }
 
