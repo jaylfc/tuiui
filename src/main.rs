@@ -102,23 +102,35 @@ fn instance_error(e: String) -> ! {
     std::process::exit(2);
 }
 
-/// The servers are spawned as `--daemon --instance DIR`: use that directory as
-/// given, so both sides always agree on it. Without the tag, the default applies.
-fn server_instance(rest: &[String]) {
-    if let [flag, dir, ..] = rest {
-        if flag == "--instance" {
-            tuiui::protocol::use_instance(dir.into());
-        }
+/// `--daemon` / `--apphost`, spawned as `--daemon --instance DIR`: run that
+/// server on exactly DIR, so both sides always agree on it. Without the tag the
+/// default applies; a bad one is refused, never replaced by the default. Reads
+/// the raw arguments, because a directory name need not be UTF-8.
+fn run_server() -> Option<std::io::Result<()>> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).take(3).collect();
+    let server = match args.first()?.to_str()? {
+        "--daemon" => tuiui::daemon::run,
+        "--apphost" => tuiui::apphost::server::run,
+        _ => return None,
+    };
+    if args.get(1).is_some_and(|a| a == "--instance") {
+        let dir = tuiui::protocol::parse_instance(args.get(2).map(|d| d.as_os_str()))
+            .unwrap_or_else(|e| instance_error(e));
+        tuiui::protocol::use_instance(dir);
     }
+    Some(server_exit(server()))
 }
 
 fn run() -> std::io::Result<()> {
+    if let Some(done) = run_server() {
+        return done;
+    }
     let mut args = std::env::args().skip(1);
     let mut cmd = args.next();
     // `tuiui --instance DIR <command>`: that instance and no other.
     let explicit = cmd.as_deref() == Some("--instance");
     if explicit {
-        let dir = tuiui::protocol::parse_instance(args.next().as_deref())
+        let dir = tuiui::protocol::parse_instance(args.next().as_deref().map(std::ffi::OsStr::new))
             .and_then(|d| tuiui::protocol::check_instance_dir(&d).map(|()| d))
             .unwrap_or_else(|e| instance_error(e));
         tuiui::protocol::use_instance(dir);
@@ -134,14 +146,6 @@ fn run() -> std::io::Result<()> {
                 std::process::exit(2);
             }
             version(rest.iter().any(|a| a == "--json"))
-        }
-        Some("--daemon") => {
-            server_instance(&rest);
-            server_exit(tuiui::daemon::run())
-        }
-        Some("--apphost") => {
-            server_instance(&rest);
-            server_exit(tuiui::apphost::server::run())
         }
         // The installed service always runs the default instance.
         Some("service") if explicit => instance_error("service does not take --instance".into()),

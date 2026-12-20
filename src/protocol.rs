@@ -164,9 +164,10 @@ pub fn is_default_instance() -> bool {
 
 /// Check an `--instance` value: an absolute path, short enough for the longest
 /// socket name inside it to fit a Unix socket address.
-pub fn parse_instance(raw: Option<&str>) -> Result<PathBuf, String> {
+pub fn parse_instance(raw: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
     let raw = raw.filter(|r| !r.is_empty()).ok_or("--instance needs a directory")?;
     let dir = PathBuf::from(raw);
+    let raw = dir.display();
     if !dir.is_absolute() {
         return Err(format!("--instance {raw}: must be an absolute path"));
     }
@@ -327,11 +328,11 @@ pub fn apphost_socket_path() -> PathBuf {
 /// every other tuiui instance, and so the server uses the same directory as
 /// the process that spawned it. The caller prepends the
 /// executable path with `Command::new(exe).args(server_argv(...))`.
-pub fn server_argv(subcommand: &str, instance: &Path) -> Vec<String> {
+pub fn server_argv(subcommand: &str, instance: &Path) -> Vec<std::ffi::OsString> {
     vec![
-        subcommand.to_string(),
-        "--instance".to_string(),
-        instance.to_string_lossy().to_string(),
+        subcommand.into(),
+        "--instance".into(),
+        instance.into(),
     ]
 }
 

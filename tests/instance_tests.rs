@@ -64,6 +64,16 @@ fn server_argv_carries_the_instance_dir() {
     );
 }
 
+/// A directory name that is not UTF-8 reaches the server byte for byte.
+#[test]
+fn server_argv_keeps_the_directory_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::OsStr::from_bytes(b"/x/\xff");
+    let argv = server_argv("--daemon", Path::new(raw));
+    assert_eq!(argv[2], raw);
+    assert_eq!(tuiui::protocol::parse_instance(Some(&argv[2])).unwrap(), Path::new(raw));
+}
+
 /// `tuiui --apphost --instance <dir>` still starts a serving apphost whose
 /// socket lives in the instance's socket dir.
 #[test]
@@ -131,16 +141,19 @@ impl Root {
 
     /// Run `tuiui <args>` with every shared location pointing inside the root.
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_tuiui"))
-            .args(args)
+        self.command(args).output().expect("run tuiui")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_tuiui"));
+        c.args(args)
             .env("HOME", self.dir.join("home"))
             .env("TMPDIR", self.dir.join("tmp"))
             .env("XDG_RUNTIME_DIR", self.dir.join("xdg"))
             .env("XDG_CONFIG_HOME", self.dir.join("home/.config"))
             .env("USER", "it")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run tuiui")
+            .stdin(Stdio::null());
+        c
     }
 
     fn inst(&self, name: &str) -> String {
@@ -246,6 +259,18 @@ fn bad_instance_arguments_are_refused() {
         let o = r.run(&args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
         // The usage line, not just any exit 2: an unknown command exits 2 too.
+        assert!(String::from_utf8_lossy(&o.stderr).contains("usage: tuiui --instance DIR"), "{args:?}: {o:?}");
+    }
+    // A server with a broken tag must not fall back to the default instance.
+    for args in [vec!["--daemon", "--instance"], vec!["--apphost", "--instance", "relative/dir"]] {
+        let mut c = r.command(&args).stderr(Stdio::piped()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+        let o = c.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
         assert!(String::from_utf8_lossy(&o.stderr).contains("usage: tuiui --instance DIR"), "{args:?}: {o:?}");
     }
     // An existing directory that is not private is refused, never chmodded:
