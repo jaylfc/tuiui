@@ -945,7 +945,7 @@ mod tests {
     /// it. A deliberate stop (`Kill`) reports no code, even on the reaper.
     #[test]
     fn exit_code_survives_second_connection_reaping() {
-        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        use crate::apphost::proto::{recv, HostEvt};
         let dir = crate::protocol::socket_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("apphost-exit-test-{}.sock", std::process::id()));
@@ -970,7 +970,7 @@ mod tests {
         // Second connection (the daemon's seat watcher): connects AFTER the apps
         // are up. It never sends `Watch`, so it watches all apps and tracks them
         // in `known`; it must be told `Gone` for each, with the exit code.
-        let mut second = UnixStream::connect(&path).unwrap();
+        let second = UnixStream::connect(&path).unwrap();
         second.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut sr = BufReader::new(second.try_clone().unwrap());
         match recv::<HostEvt, _>(&mut sr).unwrap().unwrap() {

@@ -254,8 +254,15 @@ impl AppHost for LocalAppHost {
     }
 
     fn remove(&mut self, id: AppId) {
-        // RED (tsk-cednkh): exit-code memory stubbed; the wire shape and tests
-        // are in place so this fails for the right reason.
+        // Capture the exit code BEFORE dropping the instance: the app may have
+        // exited by itself (the code is remembered so a connection that reaps
+        // it second still reports it). A deliberate stop captured nothing, so
+        // nothing is remembered and a later `Gone` reports `None`.
+        if let Some(app) = self.apps.get(&id) {
+            if let Some(code) = app.exit_code() {
+                self.remember_exit(id, code);
+            }
+        }
         self.apps.remove(&id);
         self.meta.remove(&id);
         self.cmds.remove(&id);

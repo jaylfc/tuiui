@@ -460,12 +460,14 @@ impl AppInstance {
     pub fn is_alive(&mut self) -> bool {
         match self.child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_status)) => {
-                // RED (tsk-cednkh): capture stubbed; the wire shape and tests are
-                // in place so this fails for the right reason.
+            Ok(Some(status)) => {
+                if !self.killed && self.exit_code.is_none() {
+                    self.exit_code = Some(status.exit_code());
+                }
                 false
             }
-            // Already reaped by an earlier `is_alive` (or never existed): dead.
+            // Already reaped by an earlier `is_alive` (or never existed): dead,
+            // and any code was captured on that first reap.
             Err(_) => false,
         }
     }
