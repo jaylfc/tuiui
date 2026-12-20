@@ -5,7 +5,7 @@
 //!
 //! ```json
 //! {"proto":5,"instance":"/run/user/1000/tuiui-jay","apps":[{"id":3,"pid":4100,"cmd":"claude","args":[],"alive":true,
-//!   "age_secs":620,"cols":120,"rows":40,"group":"Claude Code",
+//!   "age_secs":620,"cols":120,"rows":40,"group":"Claude Code","launch_name":"Claude Code",
 //!   "label":"Prism bugs","app_title":"✳ Prism bugs","user_renamed":false,
 //!   "on_desktop":true,"minimized":false,
 //!   "claude":{"session_id":"ffad21dc-…","name":"Prism bugs"},
@@ -40,6 +40,9 @@ pub struct PsRow {
     /// Dock group (the immutable launch name the dock groups windows by);
     /// falls back to the command's basename when no desktop window exists.
     pub group: String,
+    /// The app's permanent address: the same value as `group`, under the name
+    /// `tuiui launch --name` gives it.
+    pub launch_name: String,
     /// Window label: the user's rename, else the label the desktop derived
     /// from the app's title, else the app's title (Claude glyph stripped),
     /// else the group.
@@ -52,7 +55,7 @@ pub struct PsRow {
     pub minimized: bool,
     /// The Claude Code session running in the app's process tree, if any.
     pub claude: Option<PsClaude>,
-    /// What scripts should target: the window label, else the dock group,
+    /// What the window is called now: the window label, else the dock group,
     /// else the command basename. Never empty.
     pub name: String,
     /// The working directory the app was spawned in (`null` = unknown, e.g.
@@ -125,6 +128,7 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 age_secs: a.age_secs,
                 cols: a.cols,
                 rows: a.rows,
+                launch_name: group.clone(),
                 group,
                 label,
                 app_title: a.title.clone(),
@@ -142,11 +146,14 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
         .collect()
 }
 
-/// `(id, name)` for each app: exactly the `name` `ps --json` reports, so a
-/// target resolved by name can never disagree with what `ps` printed. The
-/// name never depends on the Claude lookup, so none is made.
-pub fn app_names(apps: &[AppListEntry]) -> Vec<(u64, String)> {
-    rows(apps, |_| None).into_iter().map(|r| (r.id, r.name)).collect()
+/// Each app as a target: exactly the `launch_name` and `name` `ps --json`
+/// reports, so a target can never disagree with what `ps` printed. Neither
+/// depends on the Claude lookup, so none is made.
+pub fn app_targets(apps: &[AppListEntry]) -> Vec<crate::target::AppRef> {
+    rows(apps, |_| None)
+        .into_iter()
+        .map(|r| crate::target::AppRef { id: r.id, launch_name: r.launch_name, name: r.name, alive: r.alive })
+        .collect()
 }
 
 /// Look up the Claude session for each app using one process scan.
@@ -212,6 +219,7 @@ mod tests {
         assert_eq!(v["cmd"], "claude");
         assert_eq!(v["alive"], true);
         assert_eq!(v["group"], "Claude Code");
+        assert_eq!(v["launch_name"], v["group"]);
         assert_eq!(v["label"], "Renamed");
         assert_eq!(v["app_title"], "✳ Session x");
         assert_eq!(v["user_renamed"], true);

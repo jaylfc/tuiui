@@ -43,7 +43,17 @@ pub fn parse_launch_args(args: &[String], cur_dir: &Path) -> Result<LaunchArgs, 
             "--json" => out.json = true,
             "--max" => out.maximized = true,
             "--place" => out.place = Some(value(&mut i, "--place")?),
-            "--name" => out.name = Some(value(&mut i, "--name")?),
+            "--name" => {
+                let name = value(&mut i, "--name")?;
+                // Neither could ever be used as an app target.
+                if name.trim().is_empty() {
+                    return Err("--name must not be empty".to_string());
+                }
+                if crate::target::reads_as_id(&name) {
+                    return Err(format!("--name {name}: a number is always read as an app id"));
+                }
+                out.name = Some(name);
+            }
             "--cwd" => {
                 let raw = value(&mut i, "--cwd")?;
                 let path = cur_dir.join(&raw);

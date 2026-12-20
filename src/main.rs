@@ -270,6 +270,13 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     }
     wait_apphost(std::time::Instant::now() + Duration::from_secs(3));
     let (_, before) = fetch_app_list()?;
+    // A given name is the app's address, so two running apps never share one.
+    if la.name.is_some() {
+        if let Some(a) = tuiui::pslist::app_targets(&before).iter().find(|a| a.alive && a.launch_name == name) {
+            eprintln!("tuiui launch: app {} already has the launch name {name}; pick another --name", a.id);
+            std::process::exit(1);
+        }
+    }
     let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
@@ -287,12 +294,15 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
         let fresh: Vec<_> = now.iter().filter(|a| !known.contains(&a.app)).collect();
         let found = fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None });
         if let Some(app) = found {
-            // The window meta (and so the name `ps` and app targets use) reaches
+            // The window meta (and so the launch name app targets use) reaches
             // the apphost just after the spawn. Return only once it has, so a
             // script can `launch --name x` and then `send x` straight away.
+            // Not the label: the app may have changed its title already.
             let id = app.app;
             let named = |apps: &[tuiui::apphost::AppListEntry]| {
-                tuiui::pslist::app_names(apps).iter().any(|(i, n)| *i == id && *n == name)
+                apps.iter().any(|a| {
+                    a.app == id && tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name)
+                })
             };
             let meta_deadline = std::time::Instant::now() + Duration::from_secs(3);
             let mut have = named(&now);
@@ -1214,7 +1224,7 @@ impl HostConn {
 /// Resolve an app target (id or name, see `tuiui::target`) against the
 /// apphost's roster, or print the error and exit (1 no match, 2 ambiguous).
 fn resolve_or_exit(target: &str, apps: &[tuiui::apphost::AppListEntry]) -> u64 {
-    tuiui::target::resolve_app(target, &tuiui::pslist::app_names(apps)).unwrap_or_else(|e| {
+    tuiui::target::resolve_app(target, &tuiui::pslist::app_targets(apps)).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(e.exit_code());
     })
