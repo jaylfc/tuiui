@@ -102,42 +102,38 @@ fn instance_error(e: String) -> ! {
     std::process::exit(2);
 }
 
-/// `--daemon` / `--apphost`, spawned as `--daemon --instance DIR`: run that
-/// server on exactly DIR, so both sides always agree on it. Without the tag the
-/// default applies; a bad one is refused, never replaced by the default. Reads
-/// the raw arguments, because a directory name need not be UTF-8.
-fn run_server() -> Option<std::io::Result<()>> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).take(3).collect();
-    let server = match args.first()?.to_str()? {
-        "--daemon" => tuiui::daemon::run,
-        "--apphost" => tuiui::apphost::server::run,
-        _ => return None,
-    };
-    if args.get(1).is_some_and(|a| a == "--instance") {
-        let dir = tuiui::protocol::parse_instance(args.get(2).map(|d| d.as_os_str()))
-            .unwrap_or_else(|e| instance_error(e));
-        tuiui::protocol::use_instance(dir);
+/// Take `--instance DIR` out of `args` and select that instance. It stands
+/// before any command, or right after `--daemon` / `--apphost`, which is how
+/// those are spawned. Returns whether it was there; a bad one is refused, never
+/// replaced by the default.
+fn take_instance(args: &mut Vec<std::ffi::OsString>) -> bool {
+    let server = args.first().is_some_and(|a| a == "--daemon" || a == "--apphost");
+    let at = usize::from(server);
+    if args.get(at).is_none_or(|a| a != "--instance") {
+        return false;
     }
-    Some(server_exit(server()))
+    let dir = tuiui::protocol::instance_arg(args.get(at + 1).map(|d| d.as_os_str()))
+        .unwrap_or_else(|e| instance_error(e));
+    tuiui::protocol::use_instance(dir);
+    args.drain(at..at + 2);
+    true
 }
 
 fn run() -> std::io::Result<()> {
-    if let Some(done) = run_server() {
-        return done;
-    }
-    let mut args = std::env::args().skip(1);
-    let mut cmd = args.next();
-    // `tuiui --instance DIR <command>`: that instance and no other.
-    let explicit = cmd.as_deref() == Some("--instance");
-    if explicit {
-        let dir = tuiui::protocol::parse_instance(args.next().as_deref().map(std::ffi::OsStr::new))
-            .and_then(|d| tuiui::protocol::check_instance_dir(&d).map(|()| d))
-            .unwrap_or_else(|e| instance_error(e));
-        tuiui::protocol::use_instance(dir);
-        cmd = args.next();
-    }
+    // Raw arguments: `std::env::args()` panics on one that is not UTF-8.
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let explicit = take_instance(&mut args);
+    let mut args = args.into_iter().map(|a| {
+        a.into_string().unwrap_or_else(|a| {
+            eprintln!("tuiui: argument {a:?} is not valid UTF-8");
+            std::process::exit(2);
+        })
+    });
+    let cmd = args.next();
     let rest: Vec<String> = args.collect();
     match cmd.as_deref() {
+        Some("--daemon") => server_exit(tuiui::daemon::run()),
+        Some("--apphost") => server_exit(tuiui::apphost::server::run()),
         Some("--version") | Some("-V") | Some("version") => {
             // `--version`, `-V` and `version` take only `--json`; anything
             // else is a usage error, exit 2, before any socket or terminal work.

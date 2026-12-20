@@ -179,11 +179,27 @@ pub fn parse_instance(raw: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> 
     Ok(dir)
 }
 
+/// The directory an `--instance` argument names, ready for `use_instance`. The
+/// default directory is tuiui's own, so the servers may still repair its mode
+/// and it keeps whatever bytes the environment gave it; any other directory has
+/// to pass `check_instance_dir`.
+pub fn instance_arg(raw: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    let dir = parse_instance(raw)?;
+    if dir != default_socket_dir() {
+        check_instance_dir(&dir)?;
+    }
+    Ok(dir)
+}
+
 /// Refuse an existing directory that is not already private to this user. The
 /// servers tighten their own socket dir to 0700, and a mistyped `--instance ~`
-/// must not do that to a home directory. A missing directory is fine.
+/// must not do that to a home directory. A missing directory is fine. The name
+/// must be UTF-8, because the updater has to write it into a shell script.
 pub fn check_instance_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
+    if dir.to_str().is_none() {
+        return Err(format!("--instance {}: not valid UTF-8", dir.display()));
+    }
     let Ok(m) = std::fs::symlink_metadata(dir) else { return Ok(()) };
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };

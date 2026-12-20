@@ -140,18 +140,18 @@ tuiui --instance /home/me/scratch/t1 ps
 tuiui --instance /home/me/scratch/t1 kill           # stops that one only
 ```
 
-With the flag tuiui uses that directory as given and looks nowhere else, so a command can never reach another instance: if nothing runs there it says so. The directory is created private (mode 0700); an existing one that is not private is refused. Settings (`~/.config/tuiui`) are still shared between instances. Programs running inside such a desktop must pass the flag too, or they reach the default instance. `tuiui service` always means the default instance and refuses the flag.
+With the flag tuiui uses that directory as given and looks nowhere else, so a command can never reach another instance: if nothing runs there it says so. The directory is created private (mode 0700); an existing one that is not private is refused, and so is a name that is not UTF-8. Settings (`~/.config/tuiui`) are still shared between instances. Programs running inside such a desktop must pass the flag too, or they reach the default instance. `tuiui service` always means the default instance and refuses the flag.
 
 The tag also makes each instance's processes distinguishable in `ps`, so cleanup can target one seat without touching another. Never `pkill -f "~/.local/bin/tuiui --apphost"` -- every instance's processes look identical in `ps`, so a binary-path pattern can kill a real seat. Instead, name the instance:
 
 ```
 tuiui --instance <dir> kill   # stop that instance's daemon and apphost
-# catch any straggler: -x matches the WHOLE command line, so a dir that is
-# only a prefix of another instance's (e.g. /run/user/1000) can never match it
-pkill -x -f -- ".*/tuiui --(daemon|apphost) --instance <dir>"
+# list any straggler: -F takes the dir literally, then read the lines
+ps -eo pid,args | grep -F -- "--instance <dir>"
+kill <pid>                    # only a line whose dir is exactly <dir>
 ```
 
-Use the full instance dir (as `tuiui ps --json` reports it), never a bare substring match: `pkill -f -- '--instance /run/user/1000'` would also match every real seat under that dir.
+Do not hand the dir to `pkill -f`: it is read as a pattern, so a dot or bracket in it, or a dir that is only the start of another one (`/run/user/1000`), also matches other instances.
 
 `tuiui ps --json` reports the instance dir at the top level (`"instance"`), so scripts can match it before killing.
 
@@ -161,6 +161,8 @@ Update later from inside the app (**Settings → Updates → Check / Update**), 
 cargo install --git https://github.com/jaylfc/tuiui --force
 tuiui kill && tuiui     # restart the daemon onto the new build
 ```
+
+For an instance you named, put `--instance DIR` in both commands; without it they act on the default one.
 
 ### Updating tuiui in containers and servers
 
