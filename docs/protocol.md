@@ -142,11 +142,16 @@ Input:
 - `ScrollAt { p, lines }`: scroll the scrollback of the PTY window under `p`.
 
 Window ops:
-- `Launch { name, command, args, cwd, maximized }`: spawn a new PTY-backed
-  app window. `cwd` is optional (`#[serde(default)]`, an absolute path the
-  child starts in); senders that predate it omit it and the child starts in
-  the default directory. `maximized` (`#[serde(default)]`, false) opens the
-  window maximized whatever `launch_maximized` says.
+- `Launch { name, command, args, cwd, maximized, answers, answer_timeout }`:
+  spawn a new PTY-backed app window. `cwd` is optional (`#[serde(default)]`, an
+  absolute path the child starts in); senders that predate it omit it and the
+  child starts in the default directory. `maximized` (`#[serde(default)]`,
+  false) opens the window maximized whatever `launch_maximized` says.
+  `answers` (`#[serde(default)]`, empty) is the list of `TEXT=KEYS` rules the
+  `tuiui launch --answer` flags build (see `autoanswer::AnswerSpec`); each rule
+  sends its keys once, when its TEXT appears on a screen line. `answer_timeout`
+  (`#[serde(default)]`, 0) is the seconds a rule may wait; 0 means the 60 s
+  default, and any other value is clamped to 1..=600.
 - `MaximizeFocused`, `MinimizeFocused`: toggle maximize / minimize.
 - `SnapFocused(SnapZone)`: snap to a screen half.
 - `TileAll`, `ToggleAutoTile`: tile all windows / toggle auto-tile.
@@ -450,7 +455,7 @@ except `tuiui view`, which renders full-screen in the current one.
   "command","args","enabled","running"}`; no app server is not an error there,
   nothing is running then. Exit 2 for a usage error or an argument that looks
   like a credential, 1 for anything else that fails.
-- `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--max] [--json] <cmd> [args...]`:
+- `tuiui launch [--place <id>] [--cwd DIR] [--name NAME] [--max] [--json] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] <cmd> [args...]`:
   open an app window in the running desktop. Flags are accepted in any order
   but only BEFORE the command (`--` also ends them); everything from the
   command on goes to the app untouched, so `tuiui launch echo --json` passes
@@ -465,6 +470,16 @@ except `tuiui view`, which renders full-screen in the current one.
   `--max` opens the window maximized (filling the work area) whatever
   `launch_maximized` says, and sizes the PTY to that rect; it travels as
   `Launch.maximized` (`#[serde(default)]`, false when absent).
+  `--answer 'TEXT=KEYS'` (repeatable) adds a rule that answers the app's own
+  confirmation prompt with no one watching: when TEXT appears on one screen
+  line for at least 250 ms across two reads, the daemon sends KEYS (sendkeys
+  names: `Enter`, `Down Enter`, …) once. A rule ends when it fires, at its
+  timeout, or when the person types into the app; one that never matched is
+  listed in `tuiui ps --json` as `answers_unmatched`. Include the selection
+  marker in TEXT (e.g. `❯ 1. Yes=Enter`): some prompts start on "No", and a
+  bare Enter would answer no. `--answer-timeout SECS` is how long a rule may
+  wait (default 60, accepted 1 to 600; 0 means the 60 s default); both travel
+  as `Launch.answers` and `Launch.answer_timeout`.
   `--place` runs it through the `remote_launch` hook. The CLI reads the app
   list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
   a new app id whose command matches, and prints `launched app <id>` or, with
@@ -572,7 +587,9 @@ v5). Each row also reports the app's agent state: `state` is `working`,
 `~/.claude/sessions/<pid>.json`, never a screen-text guess) and `unknown`
 otherwise; `state_since` is the session's `statusUpdatedAt` in ms (0 when
 unknown); and `waiting_for` is what a `waiting` session is waiting for, or
-`null`.
+`null`. Each row also carries `answers_unmatched`, the `tuiui launch --answer`
+rules that ended without matching (timed out or cancelled by the person), as a
+list of their TEXT; empty for every app that was not launched with `--answer`.
 
 ### Respawn (apphost protocol v7)
 

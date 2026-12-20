@@ -69,6 +69,9 @@ pub struct PsRow {
     pub state_since: u64,
     /// What a `waiting` Claude session is waiting for (e.g. `"input needed"`).
     pub waiting_for: Option<String>,
+    /// `tuiui launch --answer` rules that ended without matching (timed out
+    /// or cancelled by the person); empty for every other app.
+    pub answers_unmatched: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -122,6 +125,7 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
             PsRow {
                 id: a.app,
                 pid: a.pid,
+                answers_unmatched: meta.as_ref().map(|m| m.answers_unmatched.clone()).unwrap_or_default(),
                 cmd: a.cmd.clone(),
                 args: a.args.clone(),
                 alive: a.alive,

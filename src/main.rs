@@ -302,7 +302,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
-    let msg = ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized };
+    let msg = ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized, answers: la.answers.clone(), answer_timeout: la.answer_timeout };
     if !send_control(&msg).map_err(|e| format!("tuiui: {e}"))? {
         return Err(NO_DAEMON.into());
     }

@@ -106,6 +106,8 @@ pub fn run() -> std::io::Result<()> {
                 args: app.args.clone(),
                 cwd: None,
                 maximized: false,
+                answers: vec![],
+                answer_timeout: 0,
             });
         }
     } else {
@@ -133,8 +135,28 @@ pub fn run() -> std::io::Result<()> {
     // seen until a client connects. So `tuiui kill`/`reload` ALSO poke the main
     // socket (a no-op connection) to wake this accept — see `main.rs`. Either way
     // we re-check the control flag on each wake.
+    //
+    // While `--answer` rules are pending the loop also wakes on each accept
+    // tick (no client needed) and steps them, so an unattended launch gets
+    // answered; with no rules pending nothing changes.
     let mut reloading = false;
-    while let Some(stream) = listener.accept(|| true) {
+    loop {
+        let stream = match listener.accept_tick(|| true, || core.has_pending_answers()) {
+            crate::rebind::AcceptOutcome::Client(s) => s,
+            crate::rebind::AcceptOutcome::Tick => {
+                core.pump_auto_answers();
+                core.sync_app_meta();
+                if core.shutdown_requested() {
+                    break;
+                }
+                if core.reload_requested() {
+                    reloading = true;
+                    break;
+                }
+                continue;
+            }
+            crate::rebind::AcceptOutcome::Stop => break,
+        };
         let ctl_handled = apply_ctl(&ctl, &ctl_queue, &mut core);
         // Headless launches (`tuiui launch` with no client) create windows here;
         // push their meta to the apphost now, since the per-frame sync only

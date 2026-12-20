@@ -29,6 +29,8 @@ fn focused_pty_window_paints_its_text_cursor() {
         args: vec!["-c".into(), "printf 'zq'; sleep 5".into()],
         cwd: None,
         maximized: false,
+        answers: vec![],
+        answer_timeout: 60,
     });
     let mut comp = Compositor::new(80, 24);
     let mut hit = None;

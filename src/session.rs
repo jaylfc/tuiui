@@ -49,6 +49,10 @@ struct WinMeta {
     /// window is maximized again and keeps following the work area.
     #[serde(default)]
     maximized: bool,
+    /// `--answer` rules that ended without matching (timed out or cancelled by
+    /// the person), shown by `tuiui ps --json` as `answers_unmatched`.
+    #[serde(default)]
+    answers_unmatched: Vec<String>,
 }
 
 /// What `tuiui ps --json` (and other out-of-process readers of the apphost)
@@ -61,6 +65,8 @@ pub struct WindowMetaInfo {
     pub label: String,
     pub minimized: bool,
     pub user_renamed: bool,
+    /// `--answer` rules that ended without matching (timed out or cancelled).
+    pub answers_unmatched: Vec<String>,
 }
 
 /// Per-client terminal capabilities, stored by `SessionCore` after a
@@ -82,7 +88,7 @@ pub struct ClientCapsInfo {
 pub fn decode_window_meta(bytes: &[u8]) -> Option<WindowMetaInfo> {
     let m: WinMeta = serde_json::from_slice(bytes).ok()?;
     let group = if m.app_key.is_empty() { m.title.clone() } else { m.app_key };
-    Some(WindowMetaInfo { group, label: m.title, minimized: m.minimized, user_renamed: m.user_renamed })
+    Some(WindowMetaInfo { group, label: m.title, minimized: m.minimized, user_renamed: m.user_renamed, answers_unmatched: m.answers_unmatched })
 }
 
 /// A file-manager window's backend identity: `None` browses the local disk,
@@ -191,6 +197,13 @@ pub enum ClientMsg {
         /// Open the window maximized, whatever `launch_maximized` says.
         #[serde(default)]
         maximized: bool,
+        /// `tuiui launch --answer` rules for this window. Empty (the default)
+        /// means nothing is answered automatically.
+        #[serde(default)]
+        answers: Vec<crate::autoanswer::AnswerSpec>,
+        /// `--answer-timeout` seconds; 0 (the default) means the 60 s default.
+        #[serde(default)]
+        answer_timeout: u64,
     },
     /// Left-button press at screen coordinates `p`.
     MouseDown(Point),
@@ -514,6 +527,12 @@ pub struct SessionCore {
     user_renamed: std::collections::HashSet<WindowId>,
     /// User renames waiting to be typed into Claude Code windows as `/rename`.
     claude_renames: HashMap<WindowId, crate::claude::PendingRename>,
+    /// `tuiui launch --answer` rules pending per window (stepped by the frame
+    /// loop and, while non-empty, by the daemon's idle loop).
+    auto_answers: HashMap<WindowId, Vec<crate::autoanswer::AnswerRule>>,
+    /// `--answer` rules that ended without matching, per window (shown by
+    /// `tuiui ps --json` as `answers_unmatched`).
+    auto_unmatched: HashMap<WindowId, Vec<String>>,
     /// When the user last typed / clicked into each app (the Claude rename
     /// never types over fresh input).
     last_app_input: HashMap<AppId, std::time::Instant>,
@@ -643,6 +662,8 @@ impl SessionCore {
             app_keys: HashMap::new(),
             user_renamed: std::collections::HashSet::new(),
             claude_renames: HashMap::new(),
+            auto_answers: HashMap::new(),
+            auto_unmatched: HashMap::new(),
             last_app_input: HashMap::new(),
             dock_popup: None,
             dock_ctx: None,
@@ -747,6 +768,13 @@ impl SessionCore {
                 self.thumb_loader.request(path, 13 * 8, 4 * 16);
             }
         }
+    }
+
+    /// Whether any `--answer` rules are pending. The daemon's idle loop uses
+    /// this to wake up on its accept tick and step them while nobody is
+    /// attached (an unattended launch is exactly that case).
+    pub fn has_pending_answers(&self) -> bool {
+        !self.auto_answers.is_empty()
     }
 
     /// Drain finished thumbnails into the image store, then (re)assign them to the
@@ -1153,7 +1181,8 @@ impl SessionCore {
                 let app_key = self.app_keys.get(&w.id).cloned().unwrap_or_default();
                 let user_renamed = self.user_renamed.contains(&w.id);
                 let maximized = w.state == crate::window::WindowState::Maximized;
-                let meta = WinMeta { rect: w.rect, title, z: w.z, minimized: w.minimized, app_key, user_renamed, maximized };
+                let answers_unmatched = self.auto_unmatched.get(&w.id).cloned().unwrap_or_default();
+                let meta = WinMeta { rect: w.rect, title, z: w.z, minimized: w.minimized, app_key, user_renamed, maximized, answers_unmatched };
                 let bytes = serde_json::to_vec(&meta).unwrap_or_default();
                 if self.last_meta.get(&w.id) != Some(&bytes) {
                     updates.push((*aid, w.id, bytes));
@@ -1202,6 +1231,64 @@ impl SessionCore {
             self.wm.rename_window(id, label);
         }
         self.pump_claude_renames();
+        self.pump_auto_answers();
+    }
+
+    /// Advance pending `--answer` rules (see [`crate::autoanswer::AnswerRule`]).
+    ///
+    /// Stepped from the frame loop (a client attached) and from the daemon's
+    /// idle loop (an unattended launch), so an answer does not depend on
+    /// anyone watching. A rule fires at most once; every rule ends at its
+    /// timeout; any key or paste from the person to the app ends all of that
+    /// app's rules at once. Rules that end without matching are kept in the
+    /// window meta (`answers_unmatched`, shown by `tuiui ps --json`).
+    pub fn pump_auto_answers(&mut self) {
+        use crate::autoanswer::Step;
+        let wins: Vec<WindowId> = self.auto_answers.keys().copied().collect();
+        let now = std::time::Instant::now();
+        for win in wins {
+            let Some(WinContent::App(aid)) = self.contents.get(&win) else {
+                // The window is gone: drop its rules and unmatched list.
+                self.auto_answers.remove(&win);
+                self.auto_unmatched.remove(&win);
+                continue;
+            };
+            let aid = *aid;
+            // `last_app_input` is only set by real client input (keys, paste,
+            // mouse); a script's `tuiui send` goes straight to the apphost and
+            // never lands here, so it does not count as the person typing.
+            let person_typed = self.last_app_input.contains_key(&aid);
+            let grid = self.apphost.snapshot(aid);
+            let Some(rules) = self.auto_answers.get_mut(&win) else { continue };
+            let mut finished: Vec<String> = Vec::new();
+            rules.retain_mut(|rule| {
+                match rule.step(grid.as_ref(), now, person_typed) {
+                    Step::Wait => true,
+                    Step::Send(bytes) => {
+                        crate::dbg_log(&format!("autoanswer: answering {:?} with {:?}", rule.text(), bytes));
+                        self.apphost.input(aid, &bytes);
+                        false
+                    }
+                    Step::Finished => {
+                        if rule.fired() {
+                            false
+                        } else {
+                            let text = rule.text().to_string();
+                            let why = if person_typed { "cancelled" } else { "expired" };
+                            crate::dbg_log(&format!("autoanswer: {why} {:?}", text));
+                            finished.push(text);
+                            false
+                        }
+                    }
+                }
+            });
+            if rules.is_empty() {
+                self.auto_answers.remove(&win);
+            }
+            if !finished.is_empty() {
+                self.auto_unmatched.entry(win).or_default().extend(finished);
+            }
+        }
     }
 
     /// Advance pending Claude `/rename`s (see [`crate::claude::PendingRename`]).
@@ -1245,6 +1332,19 @@ impl SessionCore {
     #[doc(hidden)]
     pub fn app_meta_count_for_test(&self) -> usize {
         self.last_meta.len()
+    }
+
+    /// The `--answer` rules still pending for a window (for tests).
+    #[doc(hidden)]
+    pub fn auto_answers_for_test(&self, id: WindowId) -> usize {
+        self.auto_answers.get(&id).map_or(0, Vec::len)
+    }
+
+    /// The `--answer` rules of a window that ended without matching (for
+    /// tests; the same list `tuiui ps --json` reports as `answers_unmatched`).
+    #[doc(hidden)]
+    pub fn auto_unmatched_for_test(&self, id: WindowId) -> &[String] {
+        self.auto_unmatched.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Inject a placement + image directly into the most-recently-launched app's
@@ -1815,7 +1915,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             crate::dbg_log(&format!("apply {:?}", msg));
         }
         match msg {
-            ClientMsg::Launch { name, command, args, cwd, maximized } => {
+            ClientMsg::Launch { name, command, args, cwd, maximized, answers, answer_timeout } => {
                 // The `tuiui launch` escape hatch (CLI / assistant / dock pins).
                 // A bare launch of a catalog-flagged CLI tool would open a window
                 // that prints usage and instantly dies, so give it the same
@@ -1829,7 +1929,21 @@ or a remote-side error — its authorized_keys was left untouched)",
                 } else {
                     (command, args)
                 };
-                self.launch_in(name, command, args, cwd.map(std::path::PathBuf::from), maximized);
+                let win = self.launch_in(name, command, args, cwd.map(std::path::PathBuf::from), maximized);
+                // `--answer` rules: pending until they fire, time out, or the
+                // person types into the app. Off unless asked for; no built-ins.
+                if let Some(win) = win {
+                    if !answers.is_empty() {
+                        let secs = crate::autoanswer::timeout_secs(answer_timeout);
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                        let mut rules = Vec::with_capacity(answers.len());
+                        for spec in answers {
+                            crate::dbg_log(&format!("autoanswer: pending {:?}", spec.text));
+                            rules.push(crate::autoanswer::AnswerRule::new(spec, deadline));
+                        }
+                        self.auto_answers.insert(win, rules);
+                    }
+                }
             }
             ClientMsg::MouseDown(p) => {
                 self.cursor = p;
@@ -3238,7 +3352,7 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Spawn a new PTY-backed window, starting the child in `cwd` (or the user's
     /// home when `None`).
-    fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) {
+    fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) -> Option<WindowId> {
         crate::dbg_log(&format!("launch_in {} cmd={}", name, command));
         // Cascade new windows with a generous offset so each one is clearly
         // visible (not buried under the previous window), clamped so the whole
@@ -3268,9 +3382,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if self.simple {
                     self.sync_app_size(id);
                 }
+                Some(id)
             }
             Err(_) => {
                 self.wm.close(id);
+                None
             }
         }
     }
@@ -3879,6 +3995,11 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.app_keys.remove(&id);
         self.user_renamed.remove(&id);
         self.claude_renames.remove(&id);
+        // Drop this window's `--answer` state. The pump only revisits windows
+        // that still have pending rules, so an unmatched list left behind here
+        // would otherwise never be cleaned up.
+        self.auto_answers.remove(&id);
+        self.auto_unmatched.remove(&id);
         // Close popup if its group no longer exists after this window closes.
         if let Some(ref key) = self.dock_popup.clone() {
             let still_has_group = self.app_keys.values().any(|k| k == key);

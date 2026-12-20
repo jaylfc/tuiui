@@ -262,6 +262,8 @@ impl Seat {
             name: Some(self.name.clone()),
             json: false,
             maximized: self.max,
+            answers: Vec::new(),
+            answer_timeout: 60,
             command: self.command.clone(),
             args: self.args.clone(),
         }
