@@ -110,7 +110,10 @@ tuiui start --size 180x50  # same, with a chosen headless desktop size (fresh st
 tuiui launch htop        # open an app in the running desktop, no client attached
 tuiui launch --max <cmd> # open it maximized, so its PTY fills the desktop
 tuiui launch --cwd ~/proj --name myseat <cmd>   # pick its directory and window name;
-                         # prints the new app id (--json for scripts)
+                          # --name is the app's permanent address (`launch_name` in
+                          # `tuiui ps --json`); it keeps answering to `myseat` even
+                          # after the app retitles itself, and survives reloads.
+                          # prints the new app id (--json for scripts)
 tuiui ps                 # list hosted apps (--json for scripts)
 tuiui wait <app> --for idle|blocked|working|exited|change [--after MS] [--timeout SECS] [--json]
                           # poll an app's agent state: exit 0 when a
@@ -186,7 +189,8 @@ tuiui attach --takeover  # detach the attached client and attach here (like tmux
 tuiui open       # start the daemon if needed, then attach, taking over any attached client
 tuiui reload     # restart the UI only; apps keep running
 tuiui ps         # list every hosted app (id, pid, cmd, age, alive)
-tuiui ps --json  # same, machine-readable, with dock group + window label
+tuiui ps --json  # same, machine-readable, with dock group, window label and
+                 # the permanent launch name (`launch_name`)
 tuiui text <app>  # print an app's scrollback as plain text (--from N --count N)
 tuiui view <app>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --resize fits its PTY to this terminal if no desktop window shows it
@@ -197,6 +201,11 @@ tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, s
 tuiui kill-app <app|all>  # kill one hosted app (`all` reaps exited apps)
 tuiui version   # print the version (--json adds the protocol numbers)
 tuiui kill       # shut the daemon down (closes all windows)
+
+Apps are addressed by id or by the launch name (`tuiui launch --name`); the
+launch name is the permanent address and keeps working after an app retitles
+itself or the UI is reloaded. The current title-derived `name` still works as
+a fallback. `tuiui ps --json` shows both `name` and `launch_name`.
 
 # Control a running desktop from any shell (also how the AI assistant drives it):
 tuiui launch btop          # open a new window running btop

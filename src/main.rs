@@ -240,6 +240,16 @@ fn launch(rest: &[String]) -> std::io::Result<()> {
     let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
+    // The launch name is a permanent address: refuse to launch a second app
+    // that would share it with a live one.
+    if before.iter().any(|a| {
+        tuiui::session::decode_window_meta(&a.meta)
+            .map(|m| m.launch_name.as_str())
+            .unwrap_or("") == name
+    }) {
+        eprintln!("tuiui launch: an app named {name} is already running; use its id or choose another --name");
+        std::process::exit(1);
+    }
     if !send_control(&ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized })? {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
@@ -1180,8 +1190,10 @@ impl HostConn {
 
 /// Resolve an app target (id or name, see `tuiui::target`) against the
 /// apphost's roster, or print the error and exit (1 no match, 2 ambiguous).
+/// A launch `--name` is the permanent address and is tried first, so
+/// `tuiui send seat-a` keeps working after the app retitles itself.
 fn resolve_or_exit(target: &str, apps: &[tuiui::apphost::AppListEntry]) -> u64 {
-    tuiui::target::resolve_app(target, &tuiui::pslist::app_names(apps)).unwrap_or_else(|e| {
+    tuiui::pslist::resolve_app(target, apps).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(e.exit_code());
     })

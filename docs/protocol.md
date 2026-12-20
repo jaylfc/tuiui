@@ -442,15 +442,20 @@ except `tuiui view`, which renders full-screen in the current one.
   command on goes to the app untouched, so `tuiui launch echo --json` passes
   `--json` to `echo`. `--cwd` starts the app in DIR (a relative path is
   resolved against the CLI's current directory; exit 2 if it is not an
-  existing directory). `--name` sets the window and dock name, which
-  `tuiui ps --json` then reports as `name` (default: the command basename).
+  existing directory). `--name` sets the window and dock name, and the launch
+  name: a permanent address stored with the app (and in its apphost metadata)
+  that survives retitles and `tuiui reload`. `tuiui ps --json` reports it as
+  `launch_name` (default: the command basename, absent when no launch name
+  was stored); the current title-derived name is still reported as `name`.
+  Target resolution for `send`, `capture`, `kill-app` etc. matches, in order:
+  id, launch name, then current name.
   `--max` opens the window maximized (filling the work area) whatever
   `launch_maximized` says, and sizes the PTY to that rect; it travels as
   `Launch.maximized` (`#[serde(default)]`, false when absent).
   `--place` runs it through the `remote_launch` hook. The CLI reads the app
   list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
   a new app id whose command matches, and prints `launched app <id>` or, with
-  `--json`, `{"app":ID,"pid":PID|null,"name":"NAME"}`. Exit 1 with one stderr
+  `--json`, `{"app":ID,"pid":PID|null,"name":"NAME","launch_name":"LAUNCH_NAME"}`.
   line if no daemon is running or no new app appeared in time (a command that
   exits at once can vanish before it is seen); exit 2 on a usage error. It
   works with no client attached.

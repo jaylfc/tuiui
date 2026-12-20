@@ -55,8 +55,13 @@ struct WinMeta {
 /// can learn from a window's opaque apphost metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowMetaInfo {
-    /// The dock group (immutable launch name).
+    /// The dock group (immutable launch name); falls back to the title when
+    /// no launch name was stored.
     pub group: String,
+    /// The launch name (`tuiui launch --name`): the permanent address of the
+    /// app, stable across retitles and reloads. Empty when no launch name was
+    /// stored (old metadata, or launched without `--name`).
+    pub launch_name: String,
     /// The current window label (titlebar + dock pill).
     pub label: String,
     pub minimized: bool,
@@ -81,8 +86,8 @@ pub struct ClientCapsInfo {
 /// (`None` for an empty / foreign blob).
 pub fn decode_window_meta(bytes: &[u8]) -> Option<WindowMetaInfo> {
     let m: WinMeta = serde_json::from_slice(bytes).ok()?;
-    let group = if m.app_key.is_empty() { m.title.clone() } else { m.app_key };
-    Some(WindowMetaInfo { group, label: m.title, minimized: m.minimized, user_renamed: m.user_renamed })
+    let group = if m.app_key.is_empty() { m.title.clone() } else { m.app_key.clone() };
+    Some(WindowMetaInfo { group, launch_name: m.app_key.clone(), label: m.title, minimized: m.minimized, user_renamed: m.user_renamed })
 }
 
 /// A file-manager window's backend identity: `None` browses the local disk,

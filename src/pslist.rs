@@ -40,6 +40,11 @@ pub struct PsRow {
     /// Dock group (the immutable launch name the dock groups windows by);
     /// falls back to the command's basename when no desktop window exists.
     pub group: String,
+    /// The launch name (`tuiui launch --name`): the permanent address of the
+    /// app, stable across retitles and reloads. Empty when the app was not
+    /// given an explicit launch name (old metadata or launched without
+    /// `--name`).
+    pub launch_name: String,
     /// Window label: the user's rename, else the label the desktop derived
     /// from the app's title, else the app's title (Claude glyph stripped),
     /// else the group.
@@ -93,6 +98,7 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
             let meta = crate::session::decode_window_meta(&a.meta);
             let base = a.cmd.rsplit('/').next().unwrap_or(&a.cmd).to_string();
             let group = meta.as_ref().map(|m| m.group.clone()).filter(|g| !g.is_empty()).unwrap_or_else(|| base.clone());
+            let launch_name = meta.as_ref().map(|m| m.launch_name.clone()).unwrap_or_default();
             let from_title = a.title.as_deref().and_then(|t| {
                 if crate::claude::is_claude_app(&a.cmd, &group) {
                     crate::claude::label_from_title(t)
@@ -126,6 +132,7 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 cols: a.cols,
                 rows: a.rows,
                 group,
+                launch_name,
                 label,
                 app_title: a.title.clone(),
                 user_renamed: meta.as_ref().map(|m| m.user_renamed).unwrap_or(false),
@@ -147,6 +154,35 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
 /// name never depends on the Claude lookup, so none is made.
 pub fn app_names(apps: &[AppListEntry]) -> Vec<(u64, String)> {
     rows(apps, |_| None).into_iter().map(|r| (r.id, r.name)).collect()
+}
+
+/// `(id, launch_name)` for each app that was given a launch name, in roster
+/// order. The launch name is the permanent address (`tuiui launch --name`):
+/// it is preferred over the current title-derived `name` when resolving
+/// targets, so `tuiui send seat-a` keeps working after the app retitles
+/// itself. Apps without a stored launch name are omitted.
+pub fn launch_names(apps: &[AppListEntry]) -> Vec<(u64, String)> {
+    apps.iter()
+        .filter_map(|a| {
+            let meta = crate::session::decode_window_meta(&a.meta);
+            let launch_name = meta.as_ref().map(|m| m.launch_name.clone()).unwrap_or_default();
+            (!launch_name.is_empty()).then_some((a.app, launch_name))
+        })
+        .collect()
+}
+
+/// Resolve `target` against `apps`, matching in order: id, launch name
+/// (permanent address), then current title-derived `name`. Mirrors
+/// [`crate::target::resolve_app`] but tries launch names first.
+pub fn resolve_app(target: &str, apps: &[AppListEntry]) -> Result<u64, crate::target::TargetError> {
+    use crate::target::{resolve_app as resolve_names, TargetError};
+    let by_launch = launch_names(apps);
+    match resolve_names(target, &by_launch) {
+        Ok(id) => return Ok(id),
+        Err(TargetError::NoMatch(_)) => {}
+        Err(e) => return Err(e),
+    }
+    resolve_names(target, &app_names(apps))
 }
 
 /// Look up the Claude session for each app using one process scan.
