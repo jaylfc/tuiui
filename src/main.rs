@@ -1336,8 +1336,17 @@ fn restart(args: &[String]) -> std::io::Result<()> {
 }
 
 /// How long `send` waits for an app's first frame to learn whether it enabled
-/// bracketed paste.
-const PASTE_PROBE: Duration = Duration::from_millis(300);
+/// bracketed paste. The first frame normally arrives at once, so this costs
+/// nothing in the usual case; a slow host can take longer than 300 ms, and
+/// timing out sends multi-line text without paste markers, so wait as long as
+/// any other CLI socket read.
+const PASTE_PROBE: Duration = IO_TIMEOUT;
+
+/// Pause between the text and the Enter of `tuiui send --enter`. Apps that
+/// treat a burst of raw input as a paste take a `\r` in the same read as a new
+/// line; sending it a moment later delivers it as its own Enter keypress and
+/// submits the text.
+const ENTER_PAUSE: Duration = Duration::from_millis(100);
 
 /// `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>`: write input to
 /// an app's PTY with the apphost's existing `HostReq::Input` (no protocol
@@ -1384,7 +1393,7 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
         }
         Some(_) => {}
     }
-    let mut bytes = if let Some(k) = keys_bytes {
+    let bytes = if let Some(k) = keys_bytes {
         k
     } else {
         let bracketed = if sendkeys::wants_paste(&parsed.text) {
@@ -1395,11 +1404,16 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
         };
         sendkeys::encode_text(&parsed.text, bracketed).unwrap_or_else(|e| usage_err(e))
     };
-    if parsed.enter {
-        bytes.push(b'\r');
+    let n = bytes.len() + usize::from(parsed.enter);
+    if parsed.enter && !bytes.is_empty() {
+        c.input(app, bytes)?;
+        std::thread::sleep(ENTER_PAUSE);
+        c.input(app, vec![b'\r'])?;
+    } else if parsed.enter {
+        c.input(app, vec![b'\r'])?;
+    } else {
+        c.input(app, bytes)?;
     }
-    let n = bytes.len();
-    c.input(app, bytes)?;
     tuiui::dbg_log(&format!("send: app {app}, {n} bytes"));
     if parsed.json {
         print_lines(&[sendargs::json_line(app, n)])?;
