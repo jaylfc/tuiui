@@ -105,7 +105,14 @@ pub struct ImgBlob {
 /// scrolled back into history (0 = live), so the daemon's keyboard scrollback
 /// decides from the apphost's real, clamped offset instead of an estimate.
 /// Additive, MIN_COMPAT unchanged (an old apphost reads as 0: live).
-pub const PROTO_VERSION: u32 = 8;
+///
+/// v9: `HostEvt::Gone` carries `exit: Option<u32>`, the child's exit code when
+/// the apphost knows it (`Some(code)` for a child that exited by itself; a
+/// signal death reads as non-zero). `None` for an app the app server was told
+/// to kill, an app that exited before the code could be read, or an apphost
+/// older than v9 (it omits the field). Purely additive, MIN_COMPAT unchanged:
+/// an old frontend ignores the unknown field and an old apphost omits it.
+pub const PROTO_VERSION: u32 = 9;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -182,8 +189,17 @@ pub enum HostEvt {
         #[serde(default)]
         scroll_offset: u32,
     },
-    /// The app's child exited.
-    Gone { app: u64 },
+    /// The app's child exited. `exit` (v9+) carries the child's exit code when
+    /// the apphost knows it: `Some(code)` for a child that exited by itself
+    /// (a signal death reads as non-zero), `None` for an app the app server was
+    /// told to kill, an app that exited before the code could be read, or an
+    /// apphost older than v9. Additive: an old apphost omits the field and a
+    /// new one reads it as `None`.
+    Gone {
+        app: u64,
+        #[serde(default)]
+        exit: Option<u32>,
+    },
     /// Sent right after a frontend connects so it can rebuild its window list.
     Roster {
         apps: Vec<RosterEntry>,
@@ -281,7 +297,7 @@ mod tests {
         let stream = b"not json at all\n\n{\"Gone\":{\"app\":7}}\n";
         let mut r = std::io::BufReader::new(&stream[..]);
         match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
-            HostEvt::Gone { app } => assert_eq!(app, 7, "recovered the next valid frame"),
+            HostEvt::Gone { app, .. } => assert_eq!(app, 7, "recovered the next valid frame"),
             other => panic!("expected Gone after skipping junk, got {other:?}"),
         }
         // Then clean EOF.

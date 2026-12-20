@@ -13,6 +13,14 @@ pub struct AppId(pub u64);
 /// How long `respawn` waits for the killed old child to exit before moving on.
 const REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many exited apps' codes [`LocalAppHost`] remembers after removing them.
+/// The server reaps an app on the FIRST connection that notices it, so every
+/// other connection sends `Gone` for an id that is already gone from `list()`;
+/// they read the code from this memory. Bounded so a flood of exits cannot grow
+/// it without limit; `AppId`s never repeat within one apphost's lifetime, so a
+/// dropped entry only affects an app that exited long before a late connection.
+const EXIT_MEMORY_CAP: usize = 256;
+
 /// Owns the live [`AppInstance`] map plus an opaque per-app metadata blob.
 ///
 /// The metadata is never interpreted here — it is window state the frontend
@@ -26,12 +34,38 @@ pub struct LocalAppHost {
     cmds: HashMap<AppId, (String, Vec<String>)>,
     /// Working directory each app was spawned in (requested, else $HOME).
     cwds: HashMap<AppId, String>,
+    /// Exit codes of apps that exited by themselves, kept after they are
+    /// removed so a connection that reaps the app second still reports the
+    /// code (see [`EXIT_MEMORY_CAP`]). Deliberate stops (`kill`) store nothing.
+    exits: HashMap<AppId, u32>,
     next: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: HashMap::new(), next: 1 }
+    }
+
+    /// Remember an exited app's code so a connection that reaps it second still
+    /// reports it (see [`EXIT_MEMORY_CAP`]). Bounded: once full, the entry with
+    /// the lowest id (oldest, `next` is monotonic) is dropped to make room. Only
+    /// ever called for apps that exited by themselves, never for deliberate stops.
+    fn remember_exit(&mut self, id: AppId, code: u32) {
+        if self.exits.len() >= EXIT_MEMORY_CAP {
+            // `AppId` is not `Ord`; compare the raw u64 (ids are monotonic, so
+            // the lowest key is the oldest entry).
+            if let Some(oldest) = self.exits.keys().map(|k| k.0).min() {
+                self.exits.retain(|k, _| k.0 != oldest);
+            }
+        }
+        self.exits.insert(id, code);
+    }
+
+    /// The exit code of an app that exited by itself and was removed, if still
+    /// remembered. `None` while the app is still hosted, for a deliberate stop,
+    /// or once the entry has been dropped from the bounded memory.
+    pub fn remembered_exit(&self, id: AppId) -> Option<u32> {
+        self.exits.get(&id).copied()
     }
 
     /// The original `cmd` + `args` used to spawn the app, if known.
@@ -171,6 +205,16 @@ impl AppHost for LocalAppHost {
         self.apps.get_mut(&id).map(|a| a.is_alive()).unwrap_or(false)
     }
 
+    fn take_exit_code(&mut self, id: AppId) -> Option<u32> {
+        // Live app first (its reap point captured the code), then the bounded
+        // memory left behind by `remove` (the app this connection did not reap).
+        // Drains: a second read returns `None`.
+        if let Some(code) = self.apps.get_mut(&id).and_then(|a| a.take_exit_code()) {
+            return Some(code);
+        }
+        self.exits.remove(&id)
+    }
+
     fn take_bells(&mut self, id: AppId) -> u32 {
         self.apps.get(&id).map(|a| a.take_bells()).unwrap_or(0)
     }
@@ -210,6 +254,8 @@ impl AppHost for LocalAppHost {
     }
 
     fn remove(&mut self, id: AppId) {
+        // RED (tsk-cednkh): exit-code memory stubbed; the wire shape and tests
+        // are in place so this fails for the right reason.
         self.apps.remove(&id);
         self.meta.remove(&id);
         self.cmds.remove(&id);
@@ -491,5 +537,43 @@ mod tests {
         assert_eq!((c, a), ("sh", &sh("pwd; sleep 30")[..]));
         host.kill(id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// tsk-cednkh: an app that exits by itself has its code captured at the reap
+    /// point and remembered after removal, so a connection that reaps it second
+    /// still reports it. A deliberate stop reports nothing, and the code is
+    /// drained once read.
+    #[test]
+    fn exit_code_captured_on_reap_and_remembered_after_remove() {
+        let mut host = LocalAppHost::new();
+        let sh = |c: &str| vec!["-c".to_string(), c.to_string()];
+        // Self-exit with code 3: captured at the reap point, then remembered.
+        let id = host.spawn("sh", &sh("exit 3"), None, 40, 10).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.is_alive(id) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!host.is_alive(id), "child must have exited");
+        assert_eq!(host.take_exit_code(id), Some(3), "code 3 captured on self-exit");
+        assert_eq!(host.take_exit_code(id), None, "the code is drained once read");
+        // Removed with the code remembered: a second connection still reads it.
+        let id2 = host.spawn("sh", &sh("exit 3"), None, 40, 10).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.is_alive(id2) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        host.remove(id2); // what the FIRST connection does in the TRAP
+        assert_eq!(host.remembered_exit(id2), Some(3), "code survives removal for the second connection");
+        assert_eq!(host.take_exit_code(id2), Some(3), "take_exit_code reads the remembered code");
+        // A deliberate stop reports nothing, even after removal.
+        let id3 = host.spawn("sh", &sh("sleep 30"), None, 40, 10).unwrap();
+        host.kill(id3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.is_alive(id3) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(host.take_exit_code(id3), None, "a killed app reports no code");
+        host.remove(id3);
+        assert_eq!(host.remembered_exit(id3), None, "a killed app leaves nothing behind");
     }
 }

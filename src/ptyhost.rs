@@ -111,6 +111,13 @@ pub struct AppInstance {
     /// Wall-clock instant the child was spawned. Used by the activity monitor to
     /// show how long each app has been running.
     spawned_at: Instant,
+    /// `true` once [`kill`](Self::kill) was called, so a later reap knows the
+    /// exit was deliberate and must not be reported as a crash code.
+    killed: bool,
+    /// The child's exit code, captured the first time the child is seen dead
+    /// (by [`is_alive`](Self::is_alive), the reap point). `None` until then;
+    /// `None` forever if the child was killed or the code could not be read.
+    exit_code: Option<u32>,
 }
 
 impl AppInstance {
@@ -237,7 +244,7 @@ impl AppInstance {
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now() })
+        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), killed: false, exit_code: None })
     }
 
     /// Bell rings since the last call (drained).
@@ -434,14 +441,48 @@ impl AppInstance {
         }
     }
 
-    /// Kill the child process.
+    /// Kill the child process. Marks the instance so a later reap knows the exit
+    /// was deliberate and reports no code (a stopped app is never a crash to
+    /// restart), even if the child was already dead at this moment: any code
+    /// captured before the kill is cleared.
     pub fn kill(&mut self) {
+        self.killed = true;
+        self.exit_code = None;
         let _ = self.child.kill();
     }
 
-    /// Whether the child process is still running.
+    /// Whether the child process is still running. This is the single reap
+    /// point: the first call that sees the child dead captures its exit code
+    /// (via [`exit_code`](Self::exit_code)) so a later read still finds it:
+    /// `try_wait` only yields the status once, and a second call returns
+    /// `Err(ECHILD)`, which also means "already reaped, therefore dead".
+    /// `None` while running; a deliberate [`kill`](Self::kill) captures no code.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_status)) => {
+                // RED (tsk-cednkh): capture stubbed; the wire shape and tests are
+                // in place so this fails for the right reason.
+                false
+            }
+            // Already reaped by an earlier `is_alive` (or never existed): dead.
+            Err(_) => false,
+        }
+    }
+
+    /// The child's exit code, captured once when it is first seen dead (by
+    /// [`is_alive`](Self::is_alive), the reap point). `None` while the child
+    /// runs, when [`kill`](Self::kill) was called (a deliberate stop reports no
+    /// code), or when the code could not be read. A child that dies on a signal
+    /// reads as non-zero.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.exit_code
+    }
+
+    /// Read and clear the captured exit code. Drains, so a second read returns
+    /// `None`: the code is reported to exactly one consumer.
+    pub fn take_exit_code(&mut self) -> Option<u32> {
+        self.exit_code.take()
     }
 
     /// The child process's OS pid, if available. `None` when the platform can't

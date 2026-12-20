@@ -313,15 +313,18 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
     let live: HashSet<AppId> = ids.iter().copied().collect();
     let vanished: Vec<AppId> = st.known.iter().copied().filter(|id| !live.contains(id)).collect();
     for id in vanished {
-        out.push(HostEvt::Gone { app: id.0 });
+        // Another connection reaped this app already (it is gone from `list()`);
+        // its code is in the host's bounded exit memory, if it exited by itself.
+        out.push(HostEvt::Gone { app: id.0, exit: host.remembered_exit(id) });
         st.forget(id);
     }
     for id in ids {
         if !host.is_alive(id) {
-            // First connection to notice reaps it; the others see it vanish
-            // from `list()` on their next tick and send their own `Gone`.
-            out.push(HostEvt::Gone { app: id.0 });
+            // `is_alive` is the reap point: it captured the child's exit code
+            // the first time it was seen dead. `remove` moves that code into the
+            // host's bounded exit memory, so read it back from there.
             host.remove(id);
+            out.push(HostEvt::Gone { app: id.0, exit: host.remembered_exit(id) });
             st.forget(id);
             continue;
         }
