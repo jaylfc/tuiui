@@ -63,15 +63,37 @@ impl SeatWatch {
     /// The seat was started (by hand or by the daemon). Clears `failed` and
     /// records the start for the ten-minute reset; the exit count and the
     /// chain are kept so the give-up limit still accumulates.
-    pub fn note_start(&mut self, _now: u64) {
-        // RED (tsk-cednkh): stub; the real version records the start.
+    pub fn note_start(&mut self, now: u64) {
+        self.failed = false;
+        self.last_start = Some(now);
     }
 
     /// The seat exited by itself at `now`. Decide what to do.
-    pub fn note_exit(&mut self, _now: u64) -> Decision {
-        // RED (tsk-cednkh): stub; the real version applies the ten-minute
-        // reset, the window, the limit and the backoff.
-        Decision::Restart(FIRST_DELAY_S)
+    pub fn note_exit(&mut self, now: u64) -> Decision {
+        // A seat that ran the full ten minutes is healthy: the count and the
+        // chain start over, and this exit does not grow the crash chain.
+        let mut healthy = false;
+        if let Some(started) = self.last_start {
+            if now.saturating_sub(started) >= RESET_UPTIME_S {
+                healthy = true;
+                self.exits.clear();
+                self.step = 0;
+            }
+        }
+        // Only the window counts; older exits are pruned.
+        self.exits.retain(|t| now.saturating_sub(*t) < GIVE_UP_WINDOW_S);
+        self.exits.push(now);
+        if self.exits.len() >= GIVE_UP_COUNT {
+            self.failed = true;
+            return Decision::GiveUp;
+        }
+        if healthy {
+            return Decision::Restart(FIRST_DELAY_S);
+        }
+        let delay = delay_for(self.step);
+        // The chain advances: the next consecutive crash waits longer.
+        self.step = self.step.saturating_add(1).min(64);
+        Decision::Restart(delay)
     }
 
     /// Whether the seat gave up (too many exits within the window).
