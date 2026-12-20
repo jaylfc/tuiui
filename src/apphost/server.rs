@@ -13,12 +13,10 @@
 use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry, MAX_READ_LINES};
 use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
+use crate::rebind::RebindListener;
 use std::collections::{HashMap, HashSet};
-use std::fs::Permissions;
 use std::io::BufReader;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -47,13 +45,12 @@ pub fn run() -> std::io::Result<()> {
         crate::dbg_log(&format!("apphost: refusing socket dir: {e}"));
         return Err(e);
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let listener = RebindListener::bind(&path, "apphost")?;
+    listener.watch();
     crate::dbg_log("apphost: listening");
 
     let local: SharedHost = Arc::new(Mutex::new(LocalAppHost::new()));
-    serve(listener, &path, &local);
+    serve(&listener, &local);
 
     // Full shutdown: kill every app, then remove the socket.
     {
@@ -62,27 +59,25 @@ pub fn run() -> std::io::Result<()> {
             host.kill(id);
         }
     }
-    let _ = std::fs::remove_file(&path);
+    listener.close();
     crate::dbg_log("apphost: shut down");
     Ok(())
 }
 
-/// Accept frontends on `listener` (bound at `path`) until one sends
-/// `Shutdown`, serving each on its own thread. Returns once shut down; the
-/// caller kills the apps.
-pub fn serve(listener: UnixListener, path: &Path, local: &SharedHost) {
+/// Accept frontends on `listener` until one sends `Shutdown`, serving each on
+/// its own thread. Returns once shut down; the caller kills the apps.
+pub fn serve(listener: &RebindListener, local: &SharedHost) {
     let shutdown = Arc::new(AtomicBool::new(false));
-    for stream in listener.incoming() {
+    while let Some(stream) = listener.accept(|| !shutdown.load(Ordering::SeqCst)) {
         if shutdown.load(Ordering::SeqCst) {
             break; // woken by the thread that saw Shutdown
         }
-        let Ok(stream) = stream else { continue };
         if !crate::peercred::check_or_log(&stream, "apphost") {
             continue;
         }
         let local = Arc::clone(local);
         let flag = Arc::clone(&shutdown);
-        let wake_path = path.to_path_buf();
+        let wake_path = listener.path().to_path_buf();
         std::thread::spawn(move || {
             serve_frontend(&local, stream, &flag);
             if flag.load(Ordering::SeqCst) {

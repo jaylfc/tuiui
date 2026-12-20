@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use tuiui::protocol::{runtime_base, socket_dir_name};
+
 struct Env {
     root: PathBuf,
     user: String,
@@ -114,11 +116,25 @@ fn headless_launch_is_applied_exactly_once() {
         let (out, _) = env.run(&["launch", "sleep", "60"]);
         assert!(out.status.success(), "launch failed: {out:?}");
     }
-    // Give any duplicate time to appear before counting.
+    let count = || {
+        let (out, _) = env.run(&["ps", "--json"]);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ps --json");
+        (doc["apps"].as_array().map(|a| a.len()).unwrap_or(0), doc)
+    };
+    // Poll until all five launches show up.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (n, doc) = count();
+        if n >= 5 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "5 headless launches did not give 5 apps, got {n}: {doc}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A duplicate can only show up late, so "exactly once" needs a fixed settle
+    // window: no readiness signal exists for an app that must not appear.
     std::thread::sleep(Duration::from_millis(1500));
-    let (out, _) = env.run(&["ps", "--json"]);
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ps --json");
-    let n = doc["apps"].as_array().map(|a| a.len()).unwrap_or(0);
+    let (n, doc) = count();
     assert_eq!(n, 5, "5 headless launches must give 5 apps, got {n}: {doc}");
 }
 
@@ -195,25 +211,34 @@ fn headless_reload_respawns_the_daemon_and_keeps_apps() {
     assert_eq!(doc["apps"].as_array().map(|a| a.len()), Some(1), "the app survives the reload: {doc}");
 }
 
-#[test]
-fn ps_json_piped_to_closed_reader_exits_quietly() {
-    let env = Env::new("p");
-    let (out, _) = env.run(&["start"]);
-    assert!(out.status.success(), "{out:?}");
-
-    let mut head = Command::new("head")
-        .arg("-c0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("spawn head");
-    let out = env
-        .cmd(&["ps", "--json"])
-        .stdout(head.stdin.take().unwrap())
+/// Run tuiui with nothing reading its stdout and wait for its write to error
+/// (EPIPE), instead of relying on the timing of a `head -c0` close. The
+/// process must exit quietly: no panic, status 0 or 141 (SIGPIPE).
+fn exits_quietly_on_closed_pipe(env: &Env, args: &[&str]) {
+    let mut child = env
+        .cmd(args)
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .expect("run tuiui ps --json");
-    let _ = head.wait();
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn tuiui {args:?}: {e}"));
+    // No reader for stdout: tuiui's first write hits EPIPE.
+    drop(child.stdout.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("tuiui {args:?} did not exit within 5s");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("waiting for tuiui {args:?} to exit: {e}"),
+        }
+    }
+    let out = child.wait_with_output().expect("read tuiui output");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "{err}");
     assert!(
@@ -221,6 +246,14 @@ fn ps_json_piped_to_closed_reader_exits_quietly() {
         "{:?}",
         out.status
     );
+}
+
+#[test]
+fn ps_json_piped_to_closed_reader_exits_quietly() {
+    let env = Env::new("p");
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "{out:?}");
+    exits_quietly_on_closed_pipe(&env, &["ps", "--json"]);
 }
 
 /// Two `start`s racing must not spawn two daemons. The spawn is serialised, so
@@ -253,7 +286,11 @@ fn concurrent_starts_spawn_one_daemon() {
     assert_eq!(started, 1, "exactly one start may claim to have started: {lines:?}");
     let (out, _) = env.run(&["ps", "--json"]);
     assert!(out.status.success(), "ps against the single daemon failed: {out:?}");
-    let sock_dir = env.root.join("xdg").join(format!("tuiui-{}", env.user));
+    // Derive the socket dir with the daemon's own functions from this test's
+    // values; no process env is changed, since tests run in parallel threads.
+    let uid = unsafe { libc::getuid() };
+    let sock_dir = runtime_base(Some(&xdg), uid, &std::env::temp_dir())
+        .join(socket_dir_name(Some(&user), uid, false));
     let daemon_socks: Vec<_> = std::fs::read_dir(&sock_dir)
         .unwrap()
         .filter(|e| e.as_ref().unwrap().file_name() == "daemon.sock")
@@ -271,22 +308,7 @@ fn capture_piped_to_closed_reader_exits_quietly() {
     assert!(out.status.success(), "launch failed: {out:?}");
     let app = first_app(&env);
     let id = app["id"].to_string();
-    let mut head = Command::new("head")
-        .arg("-c0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("spawn head");
-    let out = env
-        .cmd(&["capture", &id])
-        .stdout(head.stdin.take().unwrap())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run tuiui capture");
-    let _ = head.wait();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("panicked"), "{err}");
-    assert!(out.status.code() == Some(0) || out.status.code() == Some(141), "{:?}", out.status);
+    exits_quietly_on_closed_pipe(&env, &["capture", &id]);
 }
 
 /// `tuiui kill | head -c0` must exit quietly: println! panics on EPIPE,
