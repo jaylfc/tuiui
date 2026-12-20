@@ -360,3 +360,49 @@ fn the_default_directory_is_still_repaired() {
     ok(&r.run(&["start"]), "start in a default directory with mode 0755");
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
 }
+
+/// Test files that may run the tuiui binary without naming an instance, each
+/// with its reason. Everything else must pass `--instance` on every invocation,
+/// so no test can ever reach a host outside its own directory.
+const INSTANCE_FREE: &[(&str, &str)] = &[(
+    "version_tests.rs",
+    "`version`, `--version` and `-V` print and exit before any socket, instance \
+     or terminal handling, so no host is reachable and there is nothing to name.",
+)];
+
+/// Every test that runs the tuiui binary names its own instance directory: a
+/// test's `kill` or probe must never be able to reach a real session. Reads
+/// the tests/ sources and fails on any file that runs the binary without the
+/// `--instance` argv token, apart from the allowlist above.
+#[test]
+fn every_cli_test_names_its_instance() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read tests/")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".rs"))
+        .collect();
+    names.sort();
+    let mut offenders = vec![];
+    for name in names {
+        let src = std::fs::read_to_string(dir.join(&name)).expect("read source");
+        if !src.contains("CARGO_BIN_EXE_tuiui") {
+            continue;
+        }
+        if INSTANCE_FREE.iter().any(|(f, _)| *f == name) {
+            continue;
+        }
+        // The quoted token is the argv literal; a pkill regex that merely
+        // mentions --instance inside a longer string does not count.
+        if !src.contains("\"--instance\"") {
+            offenders.push(name);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these test files run the tuiui binary without naming an instance \
+         (pass --instance <dir> on every invocation, or add the file to \
+         INSTANCE_FREE with a reason): {offenders:?}"
+    );
+}

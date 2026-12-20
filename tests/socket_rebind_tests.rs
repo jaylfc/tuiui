@@ -15,30 +15,32 @@ struct Env {
 
 impl Env {
     /// The root sits directly in the temp dir, not in CARGO_TARGET_TMPDIR: a
-    /// socket path over 104 bytes (macOS; 108 on Linux) cannot be bound.
+    /// socket path over 104 bytes (macOS; 108 on Linux) cannot be bound. The
+    /// root is this test's own scratch dir (unique name, removed on Drop); the
+    /// daemon only ever reaches it through the explicit --instance tag, never
+    /// by looking in a shared directory.
     fn new(tag: &str) -> Env {
         let user = format!("r{}{tag}", std::process::id());
         let root = std::env::temp_dir().join(format!("trb-{user}"));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("xdg")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
-        chmod(&root.join("xdg"), 0o700);
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
+        std::fs::create_dir_all(root.join("inst")).unwrap();
+        chmod(&root.join("inst"), 0o700);
         Env { root, user }
     }
 
-    fn xdg(&self) -> PathBuf {
-        self.root.join("xdg")
-    }
-
     fn socket_dir(&self) -> PathBuf {
-        self.xdg().join(format!("tuiui-{}", self.user))
+        self.root.join("inst")
     }
 
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_tuiui"))
+            .arg("--instance")
+            .arg(self.root.join("inst"))
             .args(args)
-            .env("XDG_RUNTIME_DIR", self.xdg())
             .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
             .env("USER", &self.user)
             .env_remove("TUIUI_DEBUG")
             .stdin(Stdio::null())
@@ -92,7 +94,9 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        chmod(&self.xdg(), 0o700);
+        // A failed rebind test may have left the root read-only; make it
+        // removable before `kill` and the cleanup.
+        chmod(&self.root, 0o700);
         let _ = self.run(&["kill"]);
         std::thread::sleep(Duration::from_millis(300));
         // If a test failed because the sockets are gone, `kill` reached nobody.
@@ -122,19 +126,20 @@ fn apps_stay_reachable_after_the_socket_dir_is_removed() {
     env.assert_kill_works(before.1);
 }
 
-/// At logout the whole runtime dir goes, and its parent is root's, so the first
-/// re-bind attempts fail. A read-only runtime dir gives the same failure.
+/// The instance dir goes and its parent turns read-only (the shape of a
+/// logout removing the runtime dir), so the first re-bind attempts fail. The
+/// app must survive until the parent is usable again.
 #[test]
 fn rebind_is_retried_until_the_runtime_dir_is_usable() {
     let env = Env::new("b");
     let before = env.start_with_app();
     std::fs::remove_dir_all(env.socket_dir()).expect("remove the socket dir");
-    chmod(&env.xdg(), 0o500);
+    chmod(&env.root, 0o500);
     // Longer than the 5 s check interval, so at least one attempt fails.
     std::thread::sleep(Duration::from_millis(6500));
     assert!(alive(before.1), "a failed re-bind must not end the app");
     assert!(!env.socket_dir().exists());
-    chmod(&env.xdg(), 0o700);
+    chmod(&env.root, 0o700);
     let after = env.wait_for_app(Duration::from_secs(10));
     assert_eq!(after, Some(before), "socket not re-bound after the runtime dir came back");
     env.assert_kill_works(before.1);

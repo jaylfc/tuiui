@@ -1,0 +1,393 @@
+//! `tuiui seat add|list|remove|start|stop`, and the part of `tuiui start` that
+//! brings the saved seats up. The file and its rules are in `tuiui::seats`.
+
+use crate::{bound, launch_app, put_line, query_app_list, send_and_drain, wait_apphost, Launched};
+use std::collections::HashSet;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+use tuiui::apphost::AppListEntry;
+use tuiui::seats::{parse_add, Scope, Seat, Seats, Store, ADD_USAGE};
+
+const USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] -- <command> [args...]
+       tuiui seat list [--json]
+       tuiui seat remove <name>
+       tuiui seat start <name>|--all
+       tuiui seat stop <name>|--all";
+
+/// How long to wait for the app server before the first seat. At boot it can
+/// take a while.
+const HOST_WAIT: Duration = Duration::from_secs(30);
+
+/// How long `seat stop` waits for the apps to be gone.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// A failed command: what to print and the exit code.
+struct Failure(i32, String);
+
+/// Everything but a usage error exits 1.
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Failure(1, e)
+    }
+}
+
+fn usage(e: String) -> Failure {
+    Failure(2, e)
+}
+
+/// One seat, or all of this instance.
+enum Which {
+    One(String),
+    All,
+}
+
+pub fn run(args: &[String]) -> std::io::Result<()> {
+    let (cmd, rest) = match args.split_first() {
+        Some((c, r)) => (c.as_str(), r),
+        None => ("", args),
+    };
+    let done = match cmd {
+        "add" => add(rest),
+        "list" => list(rest),
+        "remove" => remove(rest),
+        "start" => which(rest).and_then(start),
+        "stop" => which(rest).and_then(stop),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    match done {
+        Ok(Some(out)) => put_line(&out),
+        Ok(None) => Ok(()),
+        Err(Failure(code, e)) => {
+            eprintln!("tuiui seat {cmd}: {e}");
+            std::process::exit(code);
+        }
+    }
+}
+
+type Outcome = Result<Option<String>, Failure>;
+
+fn one_name(args: &[String]) -> Result<&str, Failure> {
+    match args {
+        [name] if !name.starts_with('-') => Ok(name),
+        _ => Err(usage(format!("wants one seat name\n{USAGE}"))),
+    }
+}
+
+fn which(args: &[String]) -> Result<Which, Failure> {
+    match args {
+        [a] if a == "--all" => Ok(Which::All),
+        [a] if !a.starts_with('-') => Ok(Which::One(a.clone())),
+        _ => Err(usage(format!("wants one seat name or --all\n{USAGE}"))),
+    }
+}
+
+fn unknown(name: &str) -> Failure {
+    Failure(1, format!("no saved seat named {name} (see `tuiui seat list`)"))
+}
+
+/// The running apps; none when no app server runs. Any other failure is an
+/// error, because it would make a running seat look stopped.
+fn running() -> Result<Vec<AppListEntry>, String> {
+    match query_app_list() {
+        Ok((_, apps)) => Ok(apps),
+        Err(e) if e.no_host() => Ok(Vec::new()),
+        Err(e) => Err(bare(e.to_string())),
+    }
+}
+
+/// Ids of the live apps launched under exactly `name`. Never a target lookup:
+/// that also matches prefixes and window titles.
+fn live_ids(apps: &[AppListEntry], name: &str) -> Vec<u64> {
+    tuiui::pslist::app_targets(apps).into_iter().filter(|a| a.alive && a.launch_name == name).map(|a| a.id).collect()
+}
+
+/// An error line without the command it was written for.
+fn bare(line: String) -> String {
+    let line = line.strip_prefix("tuiui launch: ").or(line.strip_prefix("tuiui: ")).unwrap_or(&line);
+    line.to_string()
+}
+
+/// Progress goes to stderr and may be lost: with nobody reading, the remaining
+/// seats still have to start.
+fn note(line: &str) {
+    tuiui::dbg_log(&format!("seat: {line}"));
+    let _ = writeln!(std::io::stderr(), "tuiui: {line}");
+}
+
+fn add(args: &[String]) -> Outcome {
+    if args.is_empty() {
+        return Err(usage(ADD_USAGE.into()));
+    }
+    let scope = Scope::current();
+    let cur = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    let seat = parse_add(args, &cur, &scope).map_err(usage)?;
+    let store = Store::open()?;
+    let _lock = store.lock()?;
+    let mut all = store.load()?;
+    if all.find(&scope, &seat.name).is_some() {
+        return Err(Failure(1, format!("there is already a seat named {}; remove it first", seat.name)));
+    }
+    let out = format!("saved seat {0} (`tuiui seat start {0}` opens it now, `tuiui start` brings it back)", seat.name);
+    all.seats.push(seat);
+    store.save(&all)?;
+    Ok(Some(out))
+}
+
+/// What to say when this instance has no seats but the file does. The default
+/// directory follows the environment, so the seats may just be in another one.
+fn elsewhere(all: &Seats, scope: &Scope) -> Option<String> {
+    let dirs: std::collections::BTreeSet<&str> = all.seats.iter().filter_map(|s| s.instance.as_deref()).collect();
+    if dirs.is_empty() || all.seats.iter().any(|s| scope.owns(s)) {
+        return None;
+    }
+    let dirs: Vec<&str> = dirs.into_iter().collect();
+    Some(format!("no saved seats for {}; there are some for {}", scope.dir().display(), dirs.join(", ")))
+}
+
+fn list(args: &[String]) -> Outcome {
+    let json = match args {
+        [] => false,
+        [a] if a == "--json" => true,
+        _ => return Err(usage(format!("takes only --json\n{USAGE}"))),
+    };
+    let scope = Scope::current();
+    let all = Store::open()?.load()?;
+    let seats: Vec<&Seat> = all.seats.iter().filter(|s| scope.owns(s)).collect();
+    let apps = if seats.is_empty() { Vec::new() } else { running()? };
+    let up = |s: &Seat| !live_ids(&apps, &s.name).is_empty();
+    if json {
+        let rows: Vec<_> = seats
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name, "cwd": s.cwd, "max": s.max, "command": s.command, "args": s.args,
+                    "enabled": s.enabled, "running": up(s),
+                })
+            })
+            .collect();
+        return Ok(Some(serde_json::Value::from(rows).to_string()));
+    }
+    if seats.is_empty() {
+        return Ok(Some(elsewhere(&all, &scope).unwrap_or_else(|| "(no saved seats)".into())));
+    }
+    let yn = |b: bool| if b { "yes" } else { "no" };
+    let mut out = format!("{:<20} {:<7} {:<7}  COMMAND", "NAME", "ENABLED", "RUNNING");
+    for s in seats {
+        let cmd = crate::format_cmdline(&s.command, &s.args);
+        out.push_str(&format!("\n{:<20} {:<7} {:<7}  {cmd}  ({})", s.name, yn(s.enabled), yn(up(s)), s.cwd));
+    }
+    Ok(Some(out))
+}
+
+fn remove(args: &[String]) -> Outcome {
+    let name = one_name(args)?;
+    let scope = Scope::current();
+    let store = Store::open()?;
+    let _lock = store.lock()?;
+    let mut all = store.load()?;
+    if all.find(&scope, name).is_none() {
+        return Err(unknown(name));
+    }
+    all.seats.retain(|s| !(scope.owns(s) && s.name == name));
+    store.save(&all)?;
+    // The seat is gone either way, so a host that does not answer is no error.
+    let up = running().is_ok_and(|apps| !live_ids(&apps, name).is_empty());
+    Ok(Some(if up {
+        format!("removed seat {name}; its app keeps running (`tuiui kill-app {name}` ends it)")
+    } else {
+        format!("removed seat {name}")
+    }))
+}
+
+fn stop(which: Which) -> Outcome {
+    let scope = Scope::current();
+    let store = Store::open()?;
+    let names = {
+        // Saved as stopped before anything is killed: a starter running at the
+        // same time must not bring it straight back.
+        let _lock = store.lock()?;
+        let mut all = store.load()?;
+        let names: Vec<String> = match which {
+            Which::One(n) if all.find(&scope, &n).is_none() => return Err(unknown(&n)),
+            Which::One(n) => vec![n],
+            Which::All => all.seats.iter().filter(|s| scope.owns(s)).map(|s| s.name.clone()).collect(),
+        };
+        let mut changed = false;
+        for s in all.seats.iter_mut().filter(|s| scope.owns(s) && names.contains(&s.name)) {
+            changed |= std::mem::replace(&mut s.enabled, false);
+        }
+        if changed {
+            store.save(&all)?;
+        }
+        names
+    };
+    let left = || -> Result<Vec<(String, Vec<u64>)>, String> {
+        let apps = running()?;
+        Ok(names.iter().map(|n| (n.clone(), live_ids(&apps, n))).filter(|(_, ids)| !ids.is_empty()).collect())
+    };
+    for (name, ids) in left()? {
+        tuiui::dbg_log(&format!("seat: stopping {name} (apps {ids:?})"));
+        for id in ids {
+            kill(id).map_err(|e| format!("could not reach the app server to end {name}: {e}"))?;
+        }
+    }
+    let deadline = Instant::now() + STOP_WAIT;
+    loop {
+        let rest: Vec<String> = left()?.into_iter().map(|(n, _)| n).collect();
+        if rest.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure(1, format!("still running after {}s: {}", STOP_WAIT.as_secs(), rest.join(", "))));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(Some(match names.as_slice() {
+        [] => "(no saved seats)".into(),
+        names => format!("stopped {} (`tuiui seat start <name>` brings a seat back)", names.join(", ")),
+    }))
+}
+
+fn kill(app: u64) -> std::io::Result<()> {
+    let mut s = UnixStream::connect(tuiui::protocol::apphost_socket_path())?;
+    bound(&s);
+    let mut buf = serde_json::to_vec(&tuiui::apphost::proto::HostReq::Kill { app }).map_err(std::io::Error::other)?;
+    buf.push(b'\n');
+    send_and_drain(&mut s, &buf)
+}
+
+fn start(which: Which) -> Outcome {
+    let store = Store::open()?;
+    let ok = match which {
+        Which::One(name) => return start_one(&store, &name),
+        Which::All => start_enabled(&store, &store.load()?)?,
+    };
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(None)
+}
+
+/// Start one seat by name and have `tuiui start` bring it back from now on.
+fn start_one(store: &Store, name: &str) -> Outcome {
+    let scope = Scope::current();
+    let seat = {
+        let _lock = store.lock()?;
+        let mut all = store.load()?;
+        let Some(s) = all.seats.iter_mut().find(|s| scope.owns(s) && s.name == name) else {
+            return Err(unknown(name));
+        };
+        let was = std::mem::replace(&mut s.enabled, true);
+        let seat = s.clone();
+        if !was {
+            store.save(&all)?;
+        }
+        seat
+    };
+    need_host()?;
+    let _lock = store.lock()?;
+    if !live_ids(&running()?, name).is_empty() {
+        return Ok(Some(format!("seat {name} is already running")));
+    }
+    let l = launch(&seat)?;
+    Ok(Some(format!("seat {name} started (app {})", l.app)))
+}
+
+/// Refuse when no daemon runs; wait for an app server that is still coming up.
+fn need_host() -> Result<(), String> {
+    if crate::attach_status().is_none() {
+        return Err("no daemon running; `tuiui start` starts one and every enabled seat".into());
+    }
+    if !wait_apphost(Instant::now() + HOST_WAIT) {
+        return Err(format!("the app server did not answer within {}s", HOST_WAIT.as_secs()));
+    }
+    Ok(())
+}
+
+/// Launch `seat`. Call with the store's lock held and the seat seen not running.
+fn launch(seat: &Seat) -> Result<Launched, String> {
+    // The daemon would fall back to another directory without a word.
+    if !std::path::Path::new(&seat.cwd).is_dir() {
+        return Err(format!("{} is not an existing directory", seat.cwd));
+    }
+    launch_app(&seat.launch_args()).map_err(bare)
+}
+
+/// For `tuiui start`: read the seats before anything is spawned, so a broken
+/// file is reported and nothing starts.
+pub fn load_or_exit() -> (Store, Seats) {
+    let read = Store::open().and_then(|s| s.load().map(|all| (s, all)));
+    read.unwrap_or_else(|e| {
+        eprintln!("tuiui start: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// Start every enabled seat of this instance that is not running, a pause apart.
+/// Returns whether all of them came up; a seat that fails is reported and the
+/// others still start. `known` is the file as just read.
+pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
+    let scope = Scope::current();
+    // No seats, no locks and no files: most people have none.
+    if !known.seats.iter().any(|s| scope.owns(s) && s.enabled) {
+        // Somebody who named an instance knows which one it is.
+        if let Some(line) = elsewhere(known, &scope).filter(|_| scope.is_default()) {
+            note(&line);
+        }
+        return Ok(true);
+    }
+    need_host()?;
+    let _turn = take_turn()?;
+    let pause = Duration::from_secs(tuiui::config::Config::load().seat_stagger_secs);
+    let mut tried: HashSet<String> = HashSet::new();
+    let (mut ok, mut launched) = (true, false);
+    // The file is read again every round: seats can be added, stopped or
+    // removed during the pauses.
+    let next = |tried: &HashSet<String>| -> Result<Option<Seat>, String> {
+        let all = store.load()?;
+        let apps = running()?;
+        let mut due = all.seats.into_iter().filter(|s| scope.owns(s) && s.enabled && !tried.contains(&s.name));
+        Ok(due.find(|s| live_ids(&apps, &s.name).is_empty()))
+    };
+    loop {
+        if next(&tried)?.is_none() {
+            return Ok(ok);
+        }
+        if launched {
+            std::thread::sleep(pause);
+        }
+        // Checked again with the lock held, which nobody has to wait out a
+        // pause for.
+        let _lock = store.lock()?;
+        let Some(seat) = next(&tried)? else { return Ok(ok) };
+        launched = std::path::Path::new(&seat.cwd).is_dir();
+        match launch(&seat) {
+            Ok(l) => note(&format!("seat {} started (app {})", seat.name, l.app)),
+            Err(e) => {
+                ok = false;
+                note(&format!("seat {} did not start: {e}", seat.name));
+            }
+        }
+        tried.insert(seat.name);
+    }
+}
+
+/// One starter at a time per instance, or their pauses would overlap. The second
+/// waits, so it too returns with the seats up.
+fn take_turn() -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tuiui::protocol::socket_dir();
+    tuiui::protocol::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("seat-start.lock");
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(fail)?;
+    if file.try_lock().is_err() {
+        note("another tuiui is starting the seats; waiting for it");
+        file.lock().map_err(fail)?;
+    }
+    Ok(file)
+}
