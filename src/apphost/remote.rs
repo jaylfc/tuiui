@@ -745,12 +745,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("apphost-multi-test-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = crate::rebind::RebindListener::bind(&path, "apphost").unwrap();
         let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
         let server = {
-            let path = path.clone();
             let local = local.clone();
-            std::thread::spawn(move || crate::apphost::server::serve(listener, &path, &local))
+            std::thread::spawn(move || crate::apphost::server::serve(&listener, &local))
         };
 
         let mut desktop = RemoteAppHost::connect(&path).unwrap();
@@ -876,14 +875,13 @@ mod tests {
         std::fs::create_dir_all(&dir.0).unwrap();
         std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let path = dir.0.join("apphost.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = crate::rebind::RebindListener::bind(&path, "apphost").unwrap();
         let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
         {
-            let path = path.clone();
             let local = local.clone();
             // Detached: the guard removes the socket dir; the server thread
             // dies with the test process.
-            std::thread::spawn(move || crate::apphost::server::serve(listener, &path, &local));
+            std::thread::spawn(move || crate::apphost::server::serve(&listener, &local));
         }
         std::thread::sleep(Duration::from_millis(50));
 

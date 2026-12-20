@@ -79,6 +79,9 @@ real terminal              composites frames, routes input    survives UI reload
 - **daemon** (`src/daemon.rs`): serves one client at a time; out-of-band
   control socket accepts any `ClientMsg` (the `tuiui launch/tile/theme/msg`
   CLI and the AI assistant use it).
+- **sockets** (`src/rebind.rs`): the daemon, control and apphost listeners are
+  `RebindListener`s, which bind their path again if it is deleted under them.
+  Accept through them, and end one with `close()` so its watcher stops.
 - **session** (`src/session.rs`, the big one): `SessionCore` is the
   `ClientMsg`-in / frame-out boundary. All UI widgets live here as fields.
 - **apphost** (`src/apphost/`, `src/ptyhost.rs`): PTY children behind the
