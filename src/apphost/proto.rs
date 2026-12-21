@@ -55,6 +55,15 @@ pub enum HostReq {
         #[serde(default)]
         cwd: Option<String>,
     },
+    /// (v11+) Ask the app server to exit, but ONLY if it owns no running app.
+    /// The app server decides in one atomic step under its host lock, so an app
+    /// launched at that exact moment is never closed. Replies with
+    /// `HostEvt::ReplaceResult` on the requesting connection. A pre-v11 app
+    /// server skips the unparseable line and never answers, so callers MUST
+    /// check the roster `proto >= 11` first (and wait on the reply with a
+    /// timeout regardless). Used by the daemon to replace an idle app server
+    /// that runs another build after an update (tsk-b7wpsh).
+    ReplaceIfIdle { req_id: u64 },
 }
 
 /// Most lines one `ReadText` reply carries; larger `count`s are clamped.
@@ -124,7 +133,39 @@ pub struct ImgBlob {
 /// Both additive, MIN_COMPAT unchanged: an old frontend ignores the broadcast
 /// (it completes no request whose `req_id` is 0) and reads no spacers, and an
 /// old apphost omits the field.
-pub const PROTO_VERSION: u32 = 10;
+///
+/// v11 (tsk-b7wpsh, the idle-app-server stopgap): (1) `HostEvt::Roster` gains
+/// `#[serde(default)] build: Option<String>`, the app server's build version, so
+/// a frontend can tell an app server of another build (an absent field = an older
+/// app server that cannot say). (2) `HostReq::ReplaceIfIdle { req_id }` asks the
+/// app server to exit, but ONLY if it owns no running app, decided inside the app
+/// server in one atomic step under its host lock so an app launched at that moment
+/// is never closed; the reply is `HostEvt::ReplaceResult { req_id, replaced,
+/// reason }`. An app server older than v11 skips the unknown request line and
+/// never answers, so a frontend MUST check the roster `proto >= 11` before sending
+/// it or it will wait forever (it waits on the reply channel with a timeout, so
+/// even a mistaken send only stalls that one request). Both purely additive,
+/// MIN_COMPAT unchanged: an old apphost omits `build` (reads as `None`) and
+/// ignores `ReplaceIfIdle`; an old frontend ignores `build` and `ReplaceResult`.
+pub const PROTO_VERSION: u32 = 11;
+
+/// The protocol version the idle-replace request (`ReplaceIfIdle`, tsk-b7wpsh)
+/// was introduced in. A FIXED floor, deliberately NOT `PROTO_VERSION`: the
+/// daemon must only ask servers that can answer this request, and asking a
+/// server that declares a HIGHER proto is harmless but asking one that declares
+/// a lower proto stalls it. Gating on `PROTO_VERSION` instead would move the
+/// floor on every future bump (at 12, every v11 server would read as "too old"
+/// and never be replaced). Pin the floor to the version that added the request.
+pub const REPLACE_IF_IDLE_PROTO: u32 = 11;
+
+// Compile-time invariant (tsk-b7wpsh review 13307 item 2): the replace floor
+// must not exceed the current proto, or no server could ever reach it and the
+// idle replace would never fire. A const assert so a future bump that moves
+// PROTO_VERSION below the floor fails the build, not a test.
+const _: () = assert!(
+    REPLACE_IF_IDLE_PROTO <= PROTO_VERSION,
+    "the replace floor must not exceed the current proto"
+);
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -218,6 +259,12 @@ pub enum HostEvt {
         /// The apphost's [`PROTO_VERSION`] (0 = an apphost too old to say).
         #[serde(default)]
         proto: u32,
+        /// The app server's build version (v11+), so a frontend can tell it is
+        /// talking to an app server of another build after an update. `None`
+        /// = an app server too old to say (treated as another build). Additive:
+        /// an old apphost omits the field, an old frontend ignores it.
+        #[serde(default)]
+        build: Option<String>,
     },
     SpawnFailed { req_id: u64, error: String },
     /// Reply to `HostReq::Spawn`. The apphost now also reports the child's
@@ -241,6 +288,16 @@ pub enum HostEvt {
     },
     /// Reply to `HostReq::ListApps`.
     AppList { apps: Vec<AppListEntry> },
+    /// (v11+) Reply to `HostReq::ReplaceIfIdle`, sent on the requesting
+    /// connection only. `replaced` is true when the app server exited because
+    /// it owned no running app; false when it still owns one (it stays up,
+    /// `reason` says why). Additive: an old frontend ignores the variant.
+    ReplaceResult {
+        req_id: u64,
+        replaced: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// (v4+) Reply to `HostReq::ReadText`: plain text lines (trailing spaces
     /// trimmed) starting at the requested `from`, and `total` = every line
     /// available (scrollback + screen). An out-of-range `from` gives empty
@@ -318,7 +375,7 @@ mod tests {
 
     #[test]
     fn roster_proto_round_trips_and_legacy_defaults_to_zero() {
-        let evt = HostEvt::Roster { apps: vec![], proto: PROTO_VERSION };
+        let evt = HostEvt::Roster { apps: vec![], proto: PROTO_VERSION, build: Some(crate::VERSION.to_string()) };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
         let mut r = std::io::BufReader::new(&buf[..]);
@@ -433,9 +490,29 @@ mod tests {
     /// per-row wide-char spacer columns (item 2); both are additive on protocol v10.
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
-    fn proto_version_is_ten_with_compat_unchanged() {
-        assert_eq!(PROTO_VERSION, 10, "the answer-v10 release must declare protocol 10");
+    fn proto_version_is_eleven_with_compat_unchanged() {
+        assert_eq!(PROTO_VERSION, 11, "the idle-app-server stopgap declares protocol 11");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
+    }
+
+    /// tsk-b7wpsh review 13307 item 2: the daemon's idle-replace gate must use a
+    /// FIXED floor (`REPLACE_IF_IDLE_PROTO`, the version that introduced
+    /// `ReplaceIfIdle`), never `PROTO_VERSION`. Gating on `PROTO_VERSION` would
+    /// move the floor on every future bump: at v12, every current v11 server
+    /// would read as "too old" and never be replaced. This pins the floor to the
+    /// version that added the request, independently of `PROTO_VERSION`.
+    #[test]
+    fn replace_if_idle_floor_is_fixed_independent_of_proto_version() {
+        assert_eq!(
+            REPLACE_IF_IDLE_PROTO, 11,
+            "the idle-replace floor is the version that introduced ReplaceIfIdle"
+        );
+        // The floor must NOT track PROTO_VERSION: if it ever did, a future bump
+        // would silently skip replacing every server on the previous proto. The
+        // two are equal today only because v11 added both the request and this
+        // release. The "floor <= proto" invariant is a compile-time const assert
+        // next to the const definition (a runtime assert on two consts would
+        // trip clippy::assertions_on_constants).
     }
 
     #[test]

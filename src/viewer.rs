@@ -220,7 +220,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     // daemon holds it we would wait forever for the roster.
     r.get_ref().set_read_timeout(Some(Duration::from_secs(3)))?;
     let (proto, roster) = match recv::<HostEvt, _>(&mut r) {
-        Ok(Some(HostEvt::Roster { apps, proto })) => (proto, apps),
+        Ok(Some(HostEvt::Roster { apps, proto, .. })) => (proto, apps),
         Ok(_) => {
             eprintln!("tuiui view: unexpected first message from the apphost");
             return Ok(1);
@@ -520,6 +520,7 @@ mod tests {
                 HostReq::Watch { .. } => "Watch",
                 HostReq::ReadText { .. } => "ReadText",
                 HostReq::Respawn { .. } => "Respawn",
+                HostReq::ReplaceIfIdle { .. } => "ReplaceIfIdle",
             };
             if sink.allows(req) {
                 allowed.push(name);
