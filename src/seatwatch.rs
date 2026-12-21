@@ -88,6 +88,13 @@ impl SeatWatch {
             return Decision::GiveUp;
         }
         if healthy {
+            // The healthy run reset the count and the chain (step = 0 above),
+            // but this crash still advances the chain: it is the first exit of
+            // the fresh chain (FIRST_DELAY_S now), and the next consecutive
+            // crash must wait longer, not repeat 5 s (tsk-cednkh round-2 item
+            // 7). Without this the early return would leave step at 0 and the
+            // following crash would also be FIRST_DELAY_S.
+            self.step = self.step.saturating_add(1).min(64);
             return Decision::Restart(FIRST_DELAY_S);
         }
         let delay = delay_for(self.step);
@@ -315,8 +322,10 @@ mod tests {
         assert_eq!(w.note_exit(1250), Decision::Restart(5));
         assert_eq!(w.exit_count(), 1, "the ten-minute run cleared the old exit");
         w.note_start(1255);
-        // The chain restarted from the first delay, not the second.
-        assert_eq!(w.note_exit(1300), Decision::Restart(5));
+        // The chain advanced past the reset: the healthy-run crash was the
+        // first of the fresh chain (5 s), so this next crash takes the second
+        // delay (10 s), not another 5 s.
+        assert_eq!(w.note_exit(1300), Decision::Restart(10));
     }
 
     #[test]
