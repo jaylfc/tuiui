@@ -341,7 +341,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                     cursor = c;
                     dirty = true;
                 }
-                Ok(HostEvt::Gone { app: ga }) if ga == app => {
+                Ok(HostEvt::Gone { app: ga, .. }) if ga == app => {
                     exit_msg = Some(format!("tuiui view: app {} exited", app));
                     break 'main;
                 }

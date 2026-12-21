@@ -159,14 +159,47 @@ fn list(args: &[String]) -> Outcome {
     let seats: Vec<&Seat> = all.seats.iter().filter(|s| scope.owns(s)).collect();
     let apps = if seats.is_empty() { Vec::new() } else { running()? };
     let up = |s: &Seat| !live_ids(&apps, &s.name).is_empty();
+    // The daemon's restart watch (tsk-cednkh), so `seat list` can show whether a
+    // seat is restarting (and when) or gave up (and how often). A missing or
+    // unreadable watch file simply shows no watch state.
+    let watch = tuiui::seatwatch::load(&tuiui::protocol::socket_dir());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     if json {
         let rows: Vec<_> = seats
             .iter()
             .map(|s| {
-                serde_json::json!({
-                    "name": s.name, "cwd": s.cwd, "max": s.max, "command": s.command, "args": s.args,
-                    "answers": s.answers, "answer_timeout": s.answer_secs(), "enabled": s.enabled, "running": up(s),
-                })
+                let w = watch.entry(&s.name);
+                // A disabled seat is not coming back on its own, so it must
+                // never show as restarting even if a restart is still pending
+                // in the watch state (e.g. `seat stop` right after a crash).
+                let restarting = s.enabled && w.is_some_and(|e| e.restart_at.is_some());
+                let next = w.and_then(|e| e.restart_at).filter(|_| restarting);
+                let failed = w.is_some_and(|e| e.watch.failed());
+                let exits = w.map(|e| e.watch.exit_count()).unwrap_or(0);
+                let mut row = serde_json::Map::new();
+                row.insert("name".into(), serde_json::json!(s.name));
+                row.insert("cwd".into(), serde_json::json!(s.cwd));
+                row.insert("max".into(), serde_json::json!(s.max));
+                row.insert("command".into(), serde_json::json!(s.command));
+                row.insert("args".into(), serde_json::json!(s.args));
+                row.insert("answers".into(), serde_json::json!(s.answers));
+                row.insert("answer_timeout".into(), serde_json::json!(s.answer_secs()));
+                row.insert("enabled".into(), serde_json::json!(s.enabled));
+                row.insert("running".into(), serde_json::json!(up(s)));
+                row.insert("restarting".into(), serde_json::json!(restarting));
+                row.insert(
+                    "restart_in".into(),
+                    match next {
+                        Some(t) => serde_json::json!(t.saturating_sub(now)),
+                        None => serde_json::Value::Null,
+                    },
+                );
+                row.insert("failed".into(), serde_json::json!(failed));
+                row.insert("exits".into(), serde_json::json!(exits));
+                serde_json::Value::Object(row)
             })
             .collect();
         return Ok(Some(serde_json::Value::from(rows).to_string()));
@@ -175,12 +208,41 @@ fn list(args: &[String]) -> Outcome {
         return Ok(Some(elsewhere(&all, &scope).unwrap_or_else(|| "(no saved seats)".into())));
     }
     let yn = |b: bool| if b { "yes" } else { "no" };
-    let mut out = format!("{:<20} {:<7} {:<7}  COMMAND", "NAME", "ENABLED", "RUNNING");
+    let mut out = format!("{:<20} {:<7} {:<7} {:<14}  COMMAND", "NAME", "ENABLED", "RUNNING", "WATCH");
     for s in seats {
         let cmd = crate::format_cmdline(&s.command, &s.args);
-        out.push_str(&format!("\n{:<20} {:<7} {:<7}  {cmd}  ({})", s.name, yn(s.enabled), yn(up(s)), s.cwd));
+        let w = watch.entry(&s.name);
+        let watch_str = match w {
+            // A disabled seat never shows as restarting (see the JSON path):
+            // it is not coming back on its own.
+            Some(e) if s.enabled && e.restart_at.is_some() => {
+                let in_s = e.restart_at.unwrap().saturating_sub(now);
+                format!("restarting in {}", short_age(in_s))
+            }
+            Some(e) if e.watch.failed() => format!("failed ({} exits)", e.watch.exit_count()),
+            _ => "-".to_string(),
+        };
+        out.push_str(&format!(
+            "\n{:<20} {:<7} {:<7} {:<14}  {cmd}  ({})",
+            s.name,
+            yn(s.enabled),
+            yn(up(s)),
+            watch_str,
+            s.cwd
+        ));
     }
     Ok(Some(out))
+}
+
+/// A short "in Ns / Nm / Nh" age for a restart that is still pending.
+fn short_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
 }
 
 fn remove(args: &[String]) -> Outcome {

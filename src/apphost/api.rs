@@ -65,6 +65,14 @@ pub trait AppHost: Send {
     /// Whether the child is still running. Unknown ids report `false`.
     fn is_alive(&mut self, id: AppId) -> bool;
 
+    /// The exit code of an app that exited by itself, once. `Some(code)` for a
+    /// child that exited on its own (a signal death reads as non-zero), `None`
+    /// while the app runs, for a deliberate stop ([`kill`](Self::kill)), for an
+    /// app the host cannot read a code for, or a second call for the same app
+    /// (the code is drained). The daemon's seat watcher restarts a seat only on
+    /// `Some(non-zero)`; `None` is never a crash to restart.
+    fn take_exit_code(&mut self, _id: AppId) -> Option<u32> { None }
+
     /// Current terminal grid for the app, or `None` if unknown.
     fn snapshot(&self, id: AppId) -> Option<CellBuffer>;
 

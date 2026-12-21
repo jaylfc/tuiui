@@ -1565,6 +1565,31 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
             );
             std::process::exit(1);
         }
+        // A deliberate stop must not be restarted: disable the seat this app
+        // stands for (by its launch name) BEFORE the kill, so the daemon does not
+        // bring it back (tsk-cednkh). If that disable cannot be done, refuse the
+        // kill and exit non-zero: killing an enabled seat means it is restarted,
+        // so reporting "sent kill" would be claiming a success we did not get.
+        // `all` is cleanup of dead apps only, so it disables nothing.
+        let names: Vec<String> = tuiui::pslist::app_targets(&apps)
+            .iter()
+            .filter(|a| a.id == id)
+            .map(|a| a.launch_name.clone())
+            .collect();
+        if !names.is_empty() {
+            match tuiui::seats::Store::open() {
+                Ok(store) => {
+                    if let Err(e) = store.disable(&tuiui::seats::Scope::current(), &names) {
+                        eprintln!("tuiui kill-app: could not disable the seat: {e}; refusing the kill so the seat is not restarted unexpectedly");
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("tuiui kill-app: could not open the seats store: {e}; refusing the kill");
+                    std::process::exit(1);
+                }
+            }
+        }
         vec![id]
     };
     if to_kill.is_empty() {

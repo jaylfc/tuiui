@@ -44,6 +44,10 @@ struct Cached {
     spawned_at: Option<Instant>,
     /// The app's OSC 0/2 title as of its last frame (v3+ apphosts).
     title: Option<String>,
+    /// The child's exit code, captured from the `Gone` event (v9+ apphosts).
+    /// `None` while the app runs, for a deliberate stop, or against an older
+    /// apphost. The daemon's seat watcher reads it via `take_exit_code`.
+    exit: Option<u32>,
 }
 
 #[derive(Default)]
@@ -173,9 +177,13 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 }
             }
         }
-        HostEvt::Gone { app } => {
+        HostEvt::Gone { app, exit } => {
             if let Some(e) = cache.lock().unwrap().apps.get_mut(&AppId(app)) {
                 e.alive = false;
+                // v9+ apphosts carry the child's exit code; older ones omit it
+                // and `exit` reads as `None`, so a deliberate stop and an unread
+                // code both stay `None` (never a crash to restart).
+                e.exit = exit;
             }
         }
         HostEvt::Roster { apps, proto } => {
@@ -269,6 +277,10 @@ impl AppHost for RemoteAppHost {
 
     fn is_alive(&mut self, id: AppId) -> bool {
         self.cache.lock().unwrap().apps.get(&id).map(|c| c.alive).unwrap_or(false)
+    }
+
+    fn take_exit_code(&mut self, id: AppId) -> Option<u32> {
+        self.cache.lock().unwrap().apps.get_mut(&id).map(|c| c.exit.take()).unwrap_or(None)
     }
 
     fn take_bells(&mut self, id: AppId) -> u32 {
@@ -831,7 +843,7 @@ mod tests {
         let mut saw_gone = false;
         for _ in 0..200 {
             match recv::<HostEvt, _>(&mut vr) {
-                Ok(Some(HostEvt::Gone { app })) if app == other.0 => {
+                Ok(Some(HostEvt::Gone { app, .. })) if app == other.0 => {
                     saw_gone = true;
                     break;
                 }
@@ -922,6 +934,89 @@ mod tests {
             Ok(Some(HostEvt::Roster { .. })) => {}
             other => panic!("second connection should get a Roster, got {other:?}"),
         }
+    }
+
+    /// tsk-cednkh: the exit code survives the TRAP. `collect_frames` lets the
+    /// FIRST connection that notices reap the app; every other connection sends
+    /// `Gone` for an id that is simply missing. This is the daemon's case: it
+    /// connects SECOND, so a `tuiui view` or another client may reap first and
+    /// the daemon would lose the code. The apphost must remember the code of an
+    /// app that exited by itself, and the second connection's `Gone` must carry
+    /// it. A deliberate stop (`Kill`) reports no code, even on the reaper.
+    #[test]
+    fn exit_code_survives_second_connection_reaping() {
+        use crate::apphost::proto::{recv, HostEvt};
+        let dir = crate::protocol::socket_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("apphost-exit-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::rebind::RebindListener::bind(&path, "apphost").unwrap();
+        let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+        let server = {
+            let local = local.clone();
+            std::thread::spawn(move || crate::apphost::server::serve(&listener, &local))
+        };
+
+        // First connection: spawns the apps and stays attached (its reader thread
+        // keeps the connection alive), so its tick reaps the apps when they exit.
+        let mut first = RemoteAppHost::connect(&path).unwrap();
+        let app = first
+            .spawn("sh", &["-c".into(), "sleep 0.3; exit 3".into()], None, 40, 10)
+            .unwrap();
+        let app2 = first
+            .spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10)
+            .unwrap();
+
+        // Second connection (the daemon's seat watcher): connects AFTER the apps
+        // are up. It never sends `Watch`, so it watches all apps and tracks them
+        // in `known`; it must be told `Gone` for each, with the exit code.
+        let second = UnixStream::connect(&path).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut sr = BufReader::new(second.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut sr).unwrap().unwrap() {
+            HostEvt::Roster { .. } => {}
+            other => panic!("second connection should get a Roster, got {other:?}"),
+        }
+
+        // The self-exiting app: the first connection reaps it; the second must
+        // still carry the exit code from the host's memory.
+        let mut got_exit: Option<Option<u32>> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while got_exit.is_none() && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut sr) {
+                Ok(Some(HostEvt::Gone { app: ga, exit })) if ga == app.0 => {
+                    got_exit = Some(exit);
+                    break;
+                }
+                Ok(Some(HostEvt::Frame { .. })) => continue,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got_exit, Some(Some(3)), "second connection must carry the exit code");
+
+        // A deliberate stop reports no code, even on the connection that reaps.
+        first.kill(app2);
+        let mut got_kill: Option<Option<u32>> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while got_kill.is_none() && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut sr) {
+                Ok(Some(HostEvt::Gone { app: ga, exit })) if ga == app2.0 => {
+                    got_kill = Some(exit);
+                    break;
+                }
+                Ok(Some(HostEvt::Frame { .. })) => continue,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got_kill, Some(None), "a deliberate stop reports no code");
+
+        first.shutdown_apphost();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
     }
 
 }
