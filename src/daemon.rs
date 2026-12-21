@@ -149,7 +149,17 @@ pub fn run() -> std::io::Result<()> {
     // client attached.
     let mut reloading = false;
     loop {
-        let stream = match listener.accept_tick(|| true, || core.has_pending_answers() || core.seat_watch_needs_tick()) {
+        let stream = match listener.accept_tick(|| true, || {
+            // The 300 ms tick is for pending `--answer` rules ONLY (tsk-4v3kbc
+            // review B): a seat-watch-only daemon stays on the 1 s tick, so a
+            // default install with saved seats running does not wake every
+            // 300 ms forever. The seat watch still gets its 1 s tick.
+            if core.has_pending_answers() {
+                crate::rebind::ACCEPT_TICK_PENDING_MS
+            } else {
+                crate::rebind::ACCEPT_TICK_MS
+            }
+        }) {
             crate::rebind::AcceptOutcome::Client(s) => s,
             crate::rebind::AcceptOutcome::Tick => {
                 core.pump_auto_answers();
