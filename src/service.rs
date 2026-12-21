@@ -643,6 +643,52 @@ fn strip_profile_block(text: &str) -> String {
     out
 }
 
+// ---- lingering, which a start at boot on systemd needs ----
+
+/// What `install` did about lingering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LingerOn {
+    Left,
+    Recorded,
+    NotRecorded(String),
+    StillOff(Option<String>),
+    Unmeasured(Option<String>),
+}
+
+/// What `uninstall` did about lingering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LingerOff {
+    Left,
+    TurnedOff,
+    Failed(String),
+    RecordKept(String),
+}
+
+impl LingerOn {
+    pub fn lines(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+impl LingerOff {
+    pub fn lines(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+pub fn turn_linger_on(
+    _before: Option<bool>,
+    _record: Option<&Path>,
+    _run: &mut dyn FnMut(&[&str]) -> Result<(), String>,
+    _measure: &mut dyn FnMut() -> Option<bool>,
+) -> LingerOn {
+    LingerOn::Left
+}
+
+pub fn turn_linger_off(_record: Option<&Path>, _run: &mut dyn FnMut(&[&str]) -> Result<(), String>) -> LingerOff {
+    LingerOff::Left
+}
+
 // ---- an update brings the installed files up to date ----
 //
 // Files are recognised by writing them again with every template a release has
