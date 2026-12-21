@@ -112,7 +112,19 @@ pub struct ImgBlob {
 /// to kill, an app that exited before the code could be read, or an apphost
 /// older than v9 (it omits the field). Purely additive, MIN_COMPAT unchanged:
 /// an old frontend ignores the unknown field and an old apphost omits it.
-pub const PROTO_VERSION: u32 = 9;
+///
+/// v10 (tsk-cwqmjh, the answer-v10 release): (1) a successful `Respawn` is
+/// broadcast as `HostEvt::Respawned { req_id: 0, .. }` to EVERY connection
+/// BEFORE the new run's first frame, so a frontend that did not ask for the
+/// respawn still learns the app's run changed (and can end its pending
+/// `--answer` rules); `req_id: 0` marks an unsolicited broadcast (a request's
+/// `req_id` is never 0). (2) `CellBuffer` carries a `#[serde(default)]`
+/// `spacers` list marking the wide-char spacer columns (the second column of
+/// a wide char), so a reader can skip them instead of reading them as spaces.
+/// Both additive, MIN_COMPAT unchanged: an old frontend ignores the broadcast
+/// (it completes no request whose `req_id` is 0) and reads no spacers, and an
+/// old apphost omits the field.
+pub const PROTO_VERSION: u32 = 10;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -415,6 +427,15 @@ mod tests {
             HostEvt::Respawned { pid, .. } => assert_eq!(pid, None),
             other => panic!("wrong variant {other:?}"),
         }
+    }
+
+    /// tsk-cwqmjh item 3: this release adds the Respawned broadcast (item 1) and the
+    /// per-row wide-char spacer columns (item 2); both are additive on protocol v10.
+    /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
+    #[test]
+    fn proto_version_is_ten_with_compat_unchanged() {
+        assert_eq!(PROTO_VERSION, 10, "the answer-v10 release must declare protocol 10");
+        assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }
 
     #[test]

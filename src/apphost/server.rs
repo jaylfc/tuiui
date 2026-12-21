@@ -105,6 +105,13 @@ struct ConnState {
     /// Bell total / clipboard sequence already forwarded on THIS connection.
     bells_seen: HashMap<AppId, u64>,
     clip_seen: HashMap<AppId, u64>,
+    /// Respawn count already forwarded on THIS connection (tsk-cwqmjh item 1).
+    /// When the host's respawn total for an app rises above this, the connection
+    /// is told with a `Respawned { req_id: 0, .. }` broadcast BEFORE the app's
+    /// next frame, so a frontend that did not ask for the respawn still learns
+    /// the run changed. Seeded at the roster total, so a late connection does
+    /// not get a stale `Respawned` for a run it already joined.
+    respawn_seen: HashMap<AppId, u64>,
     /// Apps this connection has been streaming (so it can be told `Gone` even
     /// when another connection's thread reaped the app first).
     known: HashSet<AppId>,
@@ -125,6 +132,7 @@ impl ConnState {
         self.sent_images.remove(&id);
         self.bells_seen.remove(&id);
         self.clip_seen.remove(&id);
+        self.respawn_seen.remove(&id);
         self.known.remove(&id);
     }
 
@@ -162,6 +170,11 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             .map(|id| {
                 st.bells_seen.insert(id, host.bell_total(id));
                 st.clip_seen.insert(id, host.clipboard_latest(id).0);
+                // Seed the respawn watermark at the CURRENT total (tsk-cwqmjh
+                // item 1): this connection joined a run that may already have
+                // respawned, so it must not get a stale `Respawned` for a run it
+                // is already part of. Only a LATER rise is broadcast.
+                st.respawn_seen.insert(id, host.respawn_total(id));
                 RosterEntry { app: id.0, meta: host.meta(id).unwrap_or_default(), pid: host.pid(id) }
             })
             .collect();
@@ -332,6 +345,18 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
             continue;
         }
         st.known.insert(id);
+        // Respawned broadcast (tsk-cwqmjh item 1): if the host's respawn total
+        // for this app rose since this connection last saw it, tell the
+        // connection BEFORE the app's next frame, so a frontend that did not ask
+        // for the respawn still learns the run changed. `req_id: 0` marks an
+        // unsolicited broadcast (a request's req_id is never 0). Sent to viewers
+        // too (it is not a bell / clipboard store), then the watermark advances.
+        let respawn_total = host.respawn_total(id);
+        let seen_respawn = st.respawn_seen.entry(id).or_insert(0);
+        if respawn_total > *seen_respawn {
+            out.push(HostEvt::Respawned { req_id: 0, app: id.0, pid: host.pid(id) });
+            *seen_respawn = respawn_total;
+        }
         let Some(grid) = host.snapshot(id) else { continue };
         let placements = host.placements(id);
         let mouse = host.mouse_mode(id);

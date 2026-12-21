@@ -100,6 +100,15 @@ pub trait AppHost: Send {
     /// The app's latest OSC-52 clipboard store, if any (drained; default none).
     fn take_clipboard(&mut self, _id: AppId) -> Option<String> { None }
 
+    /// Whether the app's child was replaced in place (`respawn`) since the last
+    /// call (drained; default false). The daemon reads this to end the window's
+    /// pending `--answer` rules and note a new seat start when the app it stands
+    /// for restarts under the SAME `AppId` (tsk-cwqmjh item 1): the old rules
+    /// belong to the run that is gone, so they must not fire into the new one.
+    /// A `respawn` keeps the `AppId`, so the seat watch's new-app-id branch
+    /// never fires; this is how the daemon learns the run changed.
+    fn take_respawned(&mut self, _id: AppId) -> bool { false }
+
     /// The child process's OS pid, if known. Default returns `None` (the remote
     /// host doesn't surface this to its in-process callers).
     fn pid(&self, _id: AppId) -> Option<u32> { None }

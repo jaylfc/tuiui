@@ -165,6 +165,7 @@ pub fn run() -> std::io::Result<()> {
         }) {
             crate::rebind::AcceptOutcome::Client(s) => s,
             crate::rebind::AcceptOutcome::Tick => {
+                core.pump_respawns();
                 core.pump_auto_answers();
                 core.step_seat_watch();
                 core.sync_app_meta();
