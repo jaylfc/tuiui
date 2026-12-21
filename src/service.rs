@@ -610,6 +610,59 @@ fn strip_profile_block(text: &str) -> String {
     out
 }
 
+/// The files `service install` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    AppUnit,
+    SeatsUnit,
+    AppAgent,
+    SeatsAgent,
+    Profile,
+}
+
+/// An installed file (for `~/.profile`, our block) against this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Current,
+    Older,
+    Edited,
+}
+
+/// Where installed files are looked for; `None` is not looked at.
+pub struct Files {
+    pub systemd_dir: Option<PathBuf>,
+    pub agents_dir: Option<PathBuf>,
+    pub profile: Option<PathBuf>,
+}
+
+/// What a refresh did with one file. A current file gets no outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Updated,
+    Created,
+    LeftEdited,
+    LeftOtherBinary,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub path: PathBuf,
+    pub action: Action,
+}
+
+pub fn verdict(_kind: FileKind, _text: &str) -> Verdict {
+    Verdict::Edited
+}
+
+pub fn refresh(_files: &Files, _running: &Path, _run: &mut dyn FnMut(&[&str]) -> bool) -> Vec<Outcome> {
+    Vec::new()
+}
+
+pub fn edited_files(_files: &Files) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
