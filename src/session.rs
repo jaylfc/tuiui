@@ -4899,18 +4899,34 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// stale seat list. A test override (`seat_source_override`) always wins;
     /// a test file (`seats_file_override`) is read and parsed like the real one.
     fn load_seats(&self) -> crate::seats::Seats {
+        match self.load_seats_checked() {
+            Ok(seats) => seats,
+            Err(_) => crate::seats::Seats::default(),
+        }
+    }
+
+    /// [`load_seats`](Self::load_seats), but telling "no file" from "could not
+    /// read" (tsk-cednkh final review items B, C and E): a MISSING seats file
+    /// holds no seats and is `Ok(empty)`; a file that cannot be read, statted,
+    /// opened or parsed is an `Err`. The kill path must fail closed on the
+    /// error (item E, like `tuiui kill-app`), the seat-watch fresh read must
+    /// keep its pending restart on the error (item B), and the hot-path cache
+    /// must not cache the error (item C).
+    fn load_seats_checked(&self) -> Result<crate::seats::Seats, String> {
         if let Some(ref override_seats) = self.seat_source_override {
-            return override_seats.clone();
+            return Ok(override_seats.clone());
         }
         if let Some(ref path) = self.seats_file_override {
             return match std::fs::read_to_string(path) {
-                Ok(text) => crate::seats::Seats::parse(&text).unwrap_or_default(),
-                Err(_) => crate::seats::Seats::default(),
+                Ok(text) => crate::seats::Seats::parse(&text)
+                    .map_err(|e| format!("{}: {e}", path.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(crate::seats::Seats::default()),
+                Err(e) => Err(format!("{}: {e}", path.display())),
             };
         }
         match crate::seats::Store::open() {
-            Ok(store) => store.load().unwrap_or_default(),
-            Err(_) => crate::seats::Seats::default(),
+            Ok(store) => store.load(),
+            Err(e) => Err(e),
         }
     }
 
@@ -4974,8 +4990,24 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// stopped. Returns `false` when the disable failed (the caller must NOT
     /// kill the seat and must report the error); `true` when the seat was
     /// disabled or needed no action.
+    ///
+    /// Fails closed when the seats file cannot be read (tsk-cednkh final review
+    /// item E): "could not check" is not "not a seat", and an enabled seat with
+    /// an unreadable file may still be one the daemon owes a restart, so the
+    /// kill is refused like `tuiui kill-app` does (bus 13037). A MISSING file
+    /// holds no seats and stays fine.
     fn disable_seat_for_name(&mut self, name: &str) -> bool {
-        let seats = self.load_seats();
+        let seats = match self.load_seats_checked() {
+            Ok(seats) => seats,
+            Err(e) => {
+                let msg = format!(
+                    "seatwatch: could not read the seats file before a kill (seat {name}): \
+                     {e}; the kill was NOT sent"
+                );
+                crate::dbg_log(&msg);
+                return false;
+            }
+        };
         let scope = crate::seats::Scope::current();
         let enabled = seats
             .seats
@@ -5982,6 +6014,43 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_file(&state);
+    }
+
+    /// (tsk-cednkh final review item E) A deliberate kill must fail closed like
+    /// `tuiui kill-app` when the seats file cannot be READ: the seat may still
+    /// be an enabled seat whose restart the daemon owes, and "could not check"
+    /// is not "not a seat". Pre-fix, `disable_seat_for_name` read the file
+    /// through `load_seats`, which swallows a read error into an empty list, so
+    /// an unreadable seats.toml looked like "no such seat" and the kill went
+    /// through (returning true), leaving the seat enabled and restartable.
+    /// A MISSING file stays fine (no seats, nothing to disable, kill allowed).
+    #[test]
+    fn a_disable_fails_closed_when_the_seats_file_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-disableread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        std::fs::write(&seats_file, "[[seat]]\nname = \"sleeper\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+        // Unreadable file: not a missing file, a file that cannot be read.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&seats_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = core.disable_seat_for_name("sleeper");
+        std::fs::set_permissions(&seats_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            !refused,
+            "a seats file that cannot be read must fail closed: the kill is refused, \
+             like tuiui kill-app (the seat may still be enabled and restartable)"
+        );
+        // A missing file is NOT an error: no seats, nothing to disable, the
+        // kill is allowed (the daemon cannot restart what was never saved).
+        let _ = std::fs::remove_file(&seats_file);
+        assert!(
+            core.disable_seat_for_name("sleeper"),
+            "a missing seats file holds no seats, so the kill is allowed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// (tsk-cednkh round-2 item 2) A daemon reload must not lose the seat
