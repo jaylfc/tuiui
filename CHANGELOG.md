@@ -6,6 +6,8 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 Upgrade notes for this release:
 - Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
 - Several fixes below live in the **app server** (apphost, apphost protocol v10) and only take effect once it is restarted: run `tuiui kill`, then `tuiui` (or `tuiui start` for a headless seat). **This closes every running app**, so save your work first. `MIN_COMPAT` is unchanged, so nothing forces this restart: an older app server keeps working with the new UI, it just lacks those fixes. Entries that need it say so. Two of them are the `--answer` fixes: the respawn broadcast that ends a pending rule when its app is restarted, and the wide-char spacer columns that let a prompt's words match across a wide char. Until the app server is restarted, a rule pending across a `tuiui restart` can still fire into the new run, and a prompt with wide chars may not match.
