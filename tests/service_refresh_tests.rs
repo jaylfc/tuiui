@@ -379,3 +379,21 @@ fn an_edited_or_broken_profile_block_is_left_alone() {
         assert_eq!(edited_files(&d.profile()), [d.path(".profile")]);
     }
 }
+
+#[test]
+fn a_profile_that_links_to_nothing_is_named() {
+    let d = Dir::new("profile-dangling");
+    // No entry at all, and a link to a profile without our block: not ours.
+    assert!(d.run(&d.profile(), true).0.is_empty());
+    assert!(edited_files(&d.profile()).is_empty());
+    d.write("real", "export A=1\n");
+    symlink(d.path("real"), d.path(".profile")).unwrap();
+    assert!(d.run(&d.profile(), true).0.is_empty());
+    assert!(edited_files(&d.profile()).is_empty());
+    // The target is gone.
+    fs::remove_file(d.path("real")).unwrap();
+    let (out, _) = d.run(&d.profile(), true);
+    assert_eq!(actions(&out), [acted(".profile", Action::LeftEdited)]);
+    assert_eq!(edited_files(&d.profile()), [d.path(".profile")]);
+    assert!(!d.path("real").exists());
+}

@@ -846,7 +846,7 @@ impl Outcome {
 }
 
 /// An installed file that may be rewritten, or why not.
-type Found = Result<(Verdict, Stored), Action>;
+type Found = Result<(Verdict, Stored, Vec<u8>), Action>;
 
 /// Read one unit or LaunchAgent; `None` when there is none.
 fn inspect(kind: FileKind, path: &Path) -> Option<Found> {
@@ -859,12 +859,12 @@ fn inspect(kind: FileKind, path: &Path) -> Option<Found> {
         return Some(Err(Action::LeftEdited));
     }
     Some(match std::fs::read(path) {
-        Ok(bytes) => judge(kind, &bytes),
+        Ok(bytes) => judge(kind, &bytes).map(|(v, s)| (v, s, bytes)),
         Err(e) => Err(Action::Failed(e.to_string())),
     })
 }
 
-fn judge(kind: FileKind, bytes: &[u8]) -> Found {
+fn judge(kind: FileKind, bytes: &[u8]) -> Result<(Verdict, Stored), Action> {
     match std::str::from_utf8(bytes).map(|text| read_installed(kind, text)) {
         Ok((v, Some(s))) => Ok((v, s)),
         _ => Err(Action::LeftEdited),
@@ -898,13 +898,18 @@ struct Block {
 
 /// Read our block of the profile; `None` when there is none.
 fn inspect_profile(path: &Path) -> Option<Result<Block, Action>> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    let link = match std::fs::symlink_metadata(path) {
+        Ok(m) => m.file_type().is_symlink(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(Action::Failed(e.to_string()))),
     };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        // A link to nothing: there is an entry, and it is not ours to write.
+        Err(e) if link && e.kind() == io::ErrorKind::NotFound => return Some(Err(Action::LeftEdited)),
+        Err(e) => return Some(Err(Action::Failed(e.to_string()))),
+    };
     let span = block_span(&bytes)?;
-    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let Some(span) = span.filter(|_| !link) else { return Some(Err(Action::LeftEdited)) };
     Some(judge(FileKind::Profile, &bytes[span.clone()]).map(|(verdict, stored)| Block { bytes, span, verdict, stored }))
 }
@@ -915,7 +920,12 @@ fn same_binary(stored: &str, running: &Path) -> bool {
 
 /// Replace `path` in one step: a temp file next to it, then a rename. An
 /// existing file keeps its mode.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+///
+/// `expected` is what `path` held when it was judged, `None` for a file we
+/// create. If it holds something else by now, nothing is written. This narrows
+/// the window for losing a change saved meanwhile, it does not close it: a save
+/// between the second read and the rename is still lost.
+fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
     use std::io::Write;
     let tmp = path.with_file_name(format!(".tuiui-refresh-{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -925,6 +935,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         file.write_all(bytes)?;
         file.sync_all()?;
+        let now = match std::fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if now.as_deref() != expected {
+            return Err(io::Error::other("it changed meanwhile"));
+        }
         std::fs::rename(&tmp, path)
     })();
     if written.is_err() {
@@ -933,8 +951,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-fn written(path: &Path, bytes: &[u8], action: Action) -> Outcome {
-    match write_atomic(path, bytes) {
+fn written(path: &Path, bytes: &[u8], expected: Option<&[u8]>, action: Action) -> Outcome {
+    match write_atomic(path, bytes, expected) {
         Ok(()) => Outcome::new(path, action),
         Err(e) => Outcome::new(path, Action::Failed(e.to_string())),
     }
@@ -951,12 +969,12 @@ fn refresh_pair(
     // Without the app server's file nothing is installed.
     let Some(found) = inspect(app_kind, &app) else { return false };
     let stored = match found {
-        Ok((_, s)) if !same_binary(&s.exe, running) => {
+        Ok((_, s, _)) if !same_binary(&s.exe, running) => {
             out.push(Outcome::new(&app, Action::LeftOtherBinary));
             return false;
         }
-        Ok((Verdict::Older, s)) => {
-            let done = written(&app, render(app_kind, &s).as_bytes(), Action::Updated);
+        Ok((Verdict::Older, s, read)) => {
+            let done = written(&app, render(app_kind, &s).as_bytes(), Some(&read), Action::Updated);
             let ok = done.action == Action::Updated;
             out.push(done);
             if !ok {
@@ -964,7 +982,7 @@ fn refresh_pair(
             }
             Some(s)
         }
-        Ok((_, s)) => Some(s),
+        Ok((_, s, _)) => Some(s),
         Err(why) => {
             out.push(Outcome::new(&app, why));
             None
@@ -972,13 +990,13 @@ fn refresh_pair(
     };
     match (inspect(seats_kind, &seats), stored) {
         (None, Some(s)) => {
-            let done = written(&seats, render(seats_kind, &s).as_bytes(), Action::Created);
+            let done = written(&seats, render(seats_kind, &s).as_bytes(), None, Action::Created);
             let ok = done.action == Action::Created;
             out.push(done);
             return ok;
         }
         (Some(Err(why)), _) => out.push(Outcome::new(&seats, why)),
-        (Some(Ok((_, s))), _) if !same_binary(&s.exe, running) => {
+        (Some(Ok((_, s, _))), _) if !same_binary(&s.exe, running) => {
             out.push(Outcome::new(&seats, Action::LeftOtherBinary));
         }
         _ => {}
@@ -991,8 +1009,9 @@ fn refresh_profile(path: &Path, running: &Path, out: &mut Vec<Outcome>) {
     match found {
         Ok(b) if !same_binary(&b.stored.exe, running) => out.push(Outcome::new(path, Action::LeftOtherBinary)),
         Ok(mut b) if b.verdict == Verdict::Older => {
+            let read = b.bytes.clone();
             b.bytes.splice(b.span, render(FileKind::Profile, &b.stored).into_bytes());
-            out.push(written(path, &b.bytes, Action::Updated));
+            out.push(written(path, &b.bytes, Some(&read), Action::Updated));
         }
         Ok(_) => {}
         Err(why) => out.push(Outcome::new(path, why)),
@@ -1311,6 +1330,32 @@ mod tests {
         let old = format!("{PROFILE_START}\n( /x/tuiui --apphost >/dev/null 2>&1 & )\n{PROFILE_END}\n");
         assert_eq!(profile_installed(&old), (Installed::Yes, Installed::No));
         assert_eq!(strip_profile_block(&old), "");
+    }
+
+    #[test]
+    fn a_file_that_changed_since_it_was_read_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("tuiui-write-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".profile");
+        let changed = |expected: Option<&[u8]>| {
+            let e = write_atomic(&path, b"ours", expected).expect_err("it changed meanwhile");
+            assert_eq!(e.to_string(), "it changed meanwhile");
+        };
+        // A file we create: it must still be absent.
+        write_atomic(&path, b"read", None).unwrap();
+        changed(None);
+        // A file we rewrite: it must still hold what was read.
+        std::fs::write(&path, "saved by the user").unwrap();
+        changed(Some(b"read"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved by the user");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left");
+        write_atomic(&path, b"ours", Some(b"saved by the user")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        // Removed meanwhile: it is not brought back.
+        std::fs::remove_file(&path).unwrap();
+        changed(Some(b"ours"));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
