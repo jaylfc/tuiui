@@ -3,7 +3,7 @@
 //! and made-up measurements. The real `loginctl` is never run.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tuiui::service::{turn_linger_off, turn_linger_on, LingerOff, LingerOn};
 
@@ -16,13 +16,13 @@ fn record(name: &str) -> PathBuf {
     root.join("data/tuiui/linger-enabled")
 }
 
-fn write_record(path: &PathBuf) {
+fn write_record(path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, "").unwrap();
 }
 
 /// The install step: what it returned, what it ran and how often it measured.
-fn on(before: Option<bool>, record: &PathBuf, ran: Result<(), &str>, after: Option<bool>) -> (LingerOn, Vec<Vec<String>>, u32) {
+fn on(before: Option<bool>, record: &Path, ran: Result<(), &str>, after: Option<bool>) -> (LingerOn, Vec<Vec<String>>, u32) {
     let mut calls = Vec::new();
     let mut measured = 0;
     let got = turn_linger_on(
@@ -41,7 +41,7 @@ fn on(before: Option<bool>, record: &PathBuf, ran: Result<(), &str>, after: Opti
 }
 
 /// The uninstall step: what it returned and what it ran.
-fn off(record: &PathBuf, ran: Result<(), &str>) -> (LingerOff, Vec<Vec<String>>) {
+fn off(record: &Path, ran: Result<(), &str>) -> (LingerOff, Vec<Vec<String>>) {
     let mut calls = Vec::new();
     let got = turn_linger_off(Some(record), &mut |args| {
         calls.push(args.iter().map(|a| a.to_string()).collect());

@@ -6,6 +6,16 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Changed
+
+- **`tuiui service install` now turns on the start at boot itself (Linux / WSL with systemd).** A start at boot needs systemd lingering, and tuiui only printed the command for you to run.
+  - **What:** when lingering is measured off, install runs `loginctl --no-ask-password enable-linger` for your user and measures again. It never uses sudo. Lingering keeps **all** your user services running after you log out, not only tuiui's. If lingering is already on, or cannot be read, nothing is run.
+  - **How:** `tuiui service install`; `tuiui service status` shows `starts at boot: yes / no / unknown`. If the system refuses, the install still succeeds and prints `loginctl enable-linger <user>` for you to run.
+  - **Uninstall:** `tuiui service uninstall` turns lingering off only if tuiui turned it on (it remembers that in `~/.local/share/tuiui/linger-enabled`, or under `$XDG_DATA_HOME`). Lingering that you turned on is left on.
+  - **Upgrade:** run `tuiui service install` once more. An update on its own never turns lingering on, because you did not ask for it then.
+  - **Rollback:** older versions do not turn lingering off. Before going back, run `tuiui service uninstall` (this closes the desktop and its apps), or run `loginctl disable-linger` yourself.
+  - **Limitations:** the refresh of the installed files after an update does not turn lingering on; only `tuiui service install` does. A refusal is reported without the system's own error text; run the printed command to see it. Lingering is one setting for your user: if something else came to rely on it after tuiui turned it on, uninstall still turns it off. An uninstall from a shell that cannot reach `systemctl --user` leaves it on.
+
 ### Fixed
 
 - **An update now also brings the installed service up to date.** Files written by an older `tuiui service install` stayed as they were, so your saved seats did not come back after a reboot until you ran the command again.
