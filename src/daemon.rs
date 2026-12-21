@@ -149,7 +149,20 @@ pub fn run() -> std::io::Result<()> {
     // client attached.
     let mut reloading = false;
     loop {
-        let stream = match listener.accept_tick(|| true, || core.has_pending_answers() || core.seat_watch_needs_tick()) {
+        let stream = match listener.accept_tick(|| true, || {
+            // The 300 ms tick is for pending `--answer` rules ONLY (tsk-4v3kbc
+            // review B). The seat watch (tsk-cednkh) keeps its 1 s tick. With
+            // neither wanting one, `None` polls 1 s and continues without a
+            // Tick, exactly the old `accept()` behaviour: an idle daemon with
+            // no seats and no answers stays untouched (tuiui-dev 13139).
+            if core.has_pending_answers() {
+                Some(crate::rebind::ACCEPT_TICK_PENDING_MS)
+            } else if core.seat_watch_needs_tick() {
+                Some(crate::rebind::ACCEPT_TICK_MS)
+            } else {
+                None
+            }
+        }) {
             crate::rebind::AcceptOutcome::Client(s) => s,
             crate::rebind::AcceptOutcome::Tick => {
                 core.pump_auto_answers();

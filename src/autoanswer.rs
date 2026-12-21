@@ -73,12 +73,15 @@ impl AnswerRule {
     ///
     /// The rule fires when TEXT sits on one row across two consecutive reads at
     /// least [`MIN_STABLE`] apart, at most once; it ends (without answering) at
-    /// its deadline or the moment the person types into the app.
+    /// its deadline or the moment the person types into the app. `scrolled`
+    /// says the app's view is scrolled back into history (not the live
+    /// program), in which case nothing matches and the window stays reset.
     pub fn step(
         &mut self,
         screen: Option<&crate::buffer::CellBuffer>,
         now: Instant,
         person_typed: bool,
+        scrolled: bool,
     ) -> Step {
         // The person taking over ends the rule at once, fired or not.
         if person_typed {
@@ -97,6 +100,12 @@ impl AnswerRule {
             // No screen to read (app gone between spawns): keep waiting.
             return Step::Wait;
         };
+        // A scrolled-back view shows history, not the live program: never
+        // match from it, and keep the two-reads window reset while scrolled.
+        if scrolled {
+            self.seen = None;
+            return Step::Wait;
+        }
         // TEXT must sit on ONE row: scan row by row, never across rows.
         let on_row = (0..grid.height()).any(|y| {
             let row: String = (0..grid.width())
@@ -151,14 +160,14 @@ mod tests {
         let t0 = Instant::now();
         let mut r = AnswerRule::new(spec("Yes", "Down Enter"), t0 + Duration::from_secs(60));
         let g = grid(&ANSWER_ROWS);
-        assert_eq!(r.step(Some(&g), t0, false), Step::Wait);
+        assert_eq!(r.step(Some(&g), t0, false, false), Step::Wait);
         assert_eq!(
-            r.step(Some(&g), t0 + MIN_STABLE, false),
+            r.step(Some(&g), t0 + MIN_STABLE, false, false),
             Step::Send(vec![0x1b, b'[', b'B', b'\r']),
             "Down Enter must go out once the text has been stable"
         );
         assert!(r.fired());
-        assert_eq!(r.step(Some(&g), t0 + MIN_STABLE * 2, false), Step::Finished);
+        assert_eq!(r.step(Some(&g), t0 + MIN_STABLE * 2, false, false), Step::Finished);
     }
 
     /// One read alone never fires, and a read that loses the text resets the
@@ -169,14 +178,14 @@ mod tests {
         let mut r = AnswerRule::new(spec("Yes", "Enter"), t0 + Duration::from_secs(60));
         let with = grid(&ANSWER_ROWS);
         let without = grid(&["Proceed with the delete?", "  \u{276e} No", "    Maybe"]);
-        assert_eq!(r.step(Some(&with), t0, false), Step::Wait);
+        assert_eq!(r.step(Some(&with), t0, false, false), Step::Wait);
         // A single read is not enough, however recent.
-        assert_eq!(r.step(Some(&with), t0 + Duration::from_millis(10), false), Step::Wait);
+        assert_eq!(r.step(Some(&with), t0 + Duration::from_millis(10), false, false), Step::Wait);
         // The text vanishing resets; the next stable window starts over.
-        assert_eq!(r.step(Some(&without), t0 + Duration::from_millis(20), false), Step::Wait);
-        assert_eq!(r.step(Some(&with), t0 + Duration::from_millis(30), false), Step::Wait);
+        assert_eq!(r.step(Some(&without), t0 + Duration::from_millis(20), false, false), Step::Wait);
+        assert_eq!(r.step(Some(&with), t0 + Duration::from_millis(30), false, false), Step::Wait);
         assert_eq!(
-            r.step(Some(&with), t0 + Duration::from_millis(30) + MIN_STABLE, false),
+            r.step(Some(&with), t0 + Duration::from_millis(30) + MIN_STABLE, false, false),
             Step::Send(b"\r".to_vec())
         );
     }
@@ -187,9 +196,9 @@ mod tests {
         let t0 = Instant::now();
         let mut r = AnswerRule::new(spec("Yes", "Enter"), t0 + Duration::from_millis(300));
         let g = grid(&ANSWER_ROWS);
-        assert_eq!(r.step(Some(&g), t0, false), Step::Wait);
+        assert_eq!(r.step(Some(&g), t0, false, false), Step::Wait);
         assert_eq!(
-            r.step(Some(&g), t0 + Duration::from_millis(400), false),
+            r.step(Some(&g), t0 + Duration::from_millis(400), false, false),
             Step::Finished,
             "a rule past its deadline ends without answering"
         );
@@ -202,9 +211,9 @@ mod tests {
         let t0 = Instant::now();
         let mut r = AnswerRule::new(spec("Yes", "Enter"), t0 + Duration::from_secs(60));
         let g = grid(&ANSWER_ROWS);
-        assert_eq!(r.step(Some(&g), t0, false), Step::Wait);
+        assert_eq!(r.step(Some(&g), t0, false, false), Step::Wait);
         assert_eq!(
-            r.step(Some(&g), t0 + Duration::from_millis(100), true),
+            r.step(Some(&g), t0 + Duration::from_millis(100), true, false),
             Step::Finished,
             "the person typing must cancel the rule even mid-window"
         );
@@ -218,9 +227,9 @@ mod tests {
         let mut r = AnswerRule::new(spec("Yes", "Enter"), t0 + Duration::from_millis(300));
         let g = grid(&["Working...", "nothing to answer here"]);
         for i in 0..10 {
-            assert_eq!(r.step(Some(&g), t0 + Duration::from_millis(i * 20), false), Step::Wait);
+            assert_eq!(r.step(Some(&g), t0 + Duration::from_millis(i * 20), false, false), Step::Wait);
         }
-        assert_eq!(r.step(Some(&g), t0 + Duration::from_millis(400), false), Step::Finished);
+        assert_eq!(r.step(Some(&g), t0 + Duration::from_millis(400), false, false), Step::Finished);
         assert!(!r.fired());
     }
 
@@ -233,12 +242,32 @@ mod tests {
         let g = grid(&ANSWER_ROWS);
         for i in 0..10 {
             assert_eq!(
-                r.step(Some(&g), t0 + Duration::from_millis(i * 100), false),
+                r.step(Some(&g), t0 + Duration::from_millis(i * 100), false, false),
                 Step::Wait,
                 "a marker on the wrong row must not match"
             );
         }
         assert!(!r.fired());
+    }
+
+    /// A scrolled-back view shows history, not the live program: nothing
+    /// matches while scrolled, and the two-reads window stays reset, so
+    /// scrolling back onto an old prompt and forward again starts over.
+    #[test]
+    fn a_scrolled_view_never_matches_and_keeps_the_window_reset() {
+        let t0 = Instant::now();
+        let mut r = AnswerRule::new(spec("Yes", "Enter"), t0 + Duration::from_secs(60));
+        let g = grid(&ANSWER_ROWS);
+        // Scrolled: even repeated stable reads never match.
+        for i in 0..6 {
+            assert_eq!(r.step(Some(&g), t0 + Duration::from_millis(i * 200), false, true), Step::Wait);
+        }
+        // Back to live: the window starts over, and fires only after two reads.
+        assert_eq!(r.step(Some(&g), t0 + Duration::from_secs(2), false, false), Step::Wait);
+        assert_eq!(
+            r.step(Some(&g), t0 + Duration::from_secs(2) + MIN_STABLE, false, false),
+            Step::Send(b"\r".to_vec())
+        );
     }
 
     /// `0` (the serde default a sender gets when it omits `--answer-timeout`)
