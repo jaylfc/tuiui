@@ -58,6 +58,26 @@ impl Root {
         self.dir.join(name).to_string_lossy().into_owned()
     }
 
+    /// A self-explaining dump for a red seat test: the tail of the daemon's
+    /// debug log (the instance writes it under its `HOME`, i.e. `<root>/home`)
+    /// plus the live seat list. Used in a failure message so a failing run on
+    /// CI explains itself without needing the runner's files afterwards.
+    fn debug_tail(&self, inst: &str, lines: usize) -> String {
+        let log = self.dir.join("home").join("tuiui-debug.log");
+        let tail = std::fs::read_to_string(&log)
+            .map(|s| {
+                let all: Vec<&str> = s.lines().collect();
+                let start = all.len().saturating_sub(lines);
+                all[start..].join("\n")
+            })
+            .unwrap_or_else(|e| format!("<no debug log at {}: {e}>", log.display()));
+        let seats = match self.run(inst, &["seat", "list", "--json"]) {
+            o if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            o => format!("<seat list failed: {}>", show(&o)),
+        };
+        format!("--- debug log tail ({inst}) ---\n{tail}\n--- seat list --json ---\n{seats}")
+    }
+
     fn file(&self) -> PathBuf {
         self.dir.join("config/tuiui/seats.toml")
     }
@@ -504,8 +524,9 @@ fn a_crash_with_an_attach_at_once_relaunches_exactly_once() {
     });
     assert!(
         wait_until(Duration::from_secs(25), || marker_lines(&r, "once.marker") >= 2),
-        "the crashed seat was not relaunched after an attach; marker has {}",
-        marker_lines(&r, "once.marker")
+        "the crashed seat was not relaunched after an attach; marker has {}\n{}",
+        marker_lines(&r, "once.marker"),
+        r.debug_tail("a", 80)
     );
     // Give a second restart window the chance to fire wrongly, then it must
     // still be exactly one relaunch (two runs), not more.
