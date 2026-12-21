@@ -633,7 +633,8 @@ fn inode_of(meta: &std::fs::Metadata) -> u64 {
 /// seat's `--answer` rules (secret-ish input) on every restart. The initial
 /// `seat start` goes through the control socket and is NOT in scope here, so
 /// the check is scoped to the restart: the `apply Launch` dump must not appear
-/// after the outcome line.
+/// anywhere in the restart's log, from the crash line ("exited by itself") to
+/// the end, not just after the outcome line (tsk-cednkh final review item F).
 #[test]
 fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
     let r = Root::new("sl");
@@ -658,16 +659,17 @@ fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
         r.debug_tail("a", 30)
     );
     // ...and the restart path must not dump the whole Launch via `apply`. The
-    // initial start (control socket) also dumps it; scope to AFTER the
-    // outcome line. (`autoanswer: pending` is a separate pre-existing log that
-    // fires on every launch, initial and restart; not this item.)
-    let after = log
-        .split_once("seatwatch: seat secret relaunched")
+    // initial start (control socket) also dumps it; scope to the restart's
+    // whole log: from the crash line that starts the restart to the end of the
+    // log. (`autoanswer: pending` is a separate pre-existing log that fires on
+    // every launch, initial and restart; not this item.)
+    let restart = log
+        .split_once("seatwatch: seat secret exited by itself")
         .map(|(_, rest)| rest)
         .unwrap_or("");
     assert!(
-        !after.contains("apply Launch"),
-        "the restart path must not dump the whole Launch (args and answers) via apply; log tail:\n{}",
+        !restart.contains("apply Launch"),
+        "the restart path must not dump the whole Launch (args and answers) via apply, before or after the outcome line; log tail:\n{}",
         r.debug_tail("a", 30)
     );
 }
