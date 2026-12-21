@@ -337,21 +337,31 @@ fn start(which: Which) -> Outcome {
 /// Start one seat by name and have `tuiui start` bring it back from now on.
 fn start_one(store: &Store, name: &str) -> Outcome {
     let scope = Scope::current();
-    let seat = {
+    {
         let _lock = store.lock()?;
         let mut all = store.load()?;
         let Some(s) = all.seats.iter_mut().find(|s| scope.owns(s) && s.name == name) else {
             return Err(unknown(name));
         };
+        // Saved as enabled before anything is waited on, so `tuiui start`
+        // brings it back even if this command is interrupted.
         let was = std::mem::replace(&mut s.enabled, true);
-        let seat = s.clone();
         if !was {
             store.save(&all)?;
         }
-        seat
-    };
+    }
     need_host()?;
     let _lock = store.lock()?;
+    // The seat can be removed or stopped while `need_host` waits, so launch the
+    // copy read under THIS lock, not the one from before the wait
+    // (tsk-4v3kbc item 7). Gone: say so. Stopped meanwhile: say so, do not start.
+    let all = store.load()?;
+    let Some(seat) = all.seats.iter().find(|s| scope.owns(s) && s.name == name).cloned() else {
+        return Err(unknown(name));
+    };
+    if !seat.enabled {
+        return Ok(Some(format!("seat {name} was stopped while starting; not started")));
+    }
     if !live_ids(&running()?, name).is_empty() {
         return Ok(Some(format!("seat {name} is already running")));
     }

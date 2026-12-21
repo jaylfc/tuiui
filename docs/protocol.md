@@ -481,8 +481,9 @@ except `tuiui view`, which renders full-screen in the current one.
   listed in `tuiui ps --json` as `answers_unmatched`. Include the selection
   marker in TEXT (e.g. `❯ 1. Yes=Enter`): some prompts start on "No", and a
   bare Enter would answer no. `--answer-timeout SECS` is how long a rule may
-  wait (default 60, accepted 1 to 600; 0 means the 60 s default); both travel
-  as `Launch.answers` and `Launch.answer_timeout`.
+  wait (default 60, accepted 1 to 600; `0` on the command line is a usage
+  error); only the wire field `Launch.answer_timeout` treats 0 as the 60 s
+  default. Both travel as `Launch.answers` and `Launch.answer_timeout`.
   `--place` runs it through the `remote_launch` hook. The CLI reads the app
   list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
   a new app id whose command matches, and prints `launched app <id>` or, with

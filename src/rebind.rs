@@ -22,12 +22,18 @@ use std::time::Duration;
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// How long `accept` waits before it looks for a re-bound listener.
 const ACCEPT_TICK_MS: i32 = 1000;
+/// While `--answer` rules are pending the poll wait drops to this, so the
+/// daemon's idle loop steps the rules often enough for a 1 s timeout to ever
+/// match (two stable reads must fit in the deadline). Only the answers path
+/// shortens; the seat watch of tsk-cednkh stays on the 1 s tick.
+const ACCEPT_TICK_PENDING_MS: i32 = 300;
 
 /// Device and inode of the socket file: tells our file from someone else's.
 type Ident = (u64, u64);
 
 /// What [`RebindListener::accept_tick`] returned: a connection, a poll
 /// tick wake-up (only when `wake_on_tick` allowed it), or a stop.
+#[derive(Debug)]
 pub enum AcceptOutcome {
     Client(UnixStream),
     Tick,
@@ -203,8 +209,11 @@ impl RebindListener {
         while keep_going() {
             let listener = Arc::clone(&self.state().listener);
             let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // While answers are pending the caller wants ticks often enough to
+            // step its rules (tsk-4v3kbc item 4); otherwise the 1 s tick stands.
+            let tick_ms = if wake_on_tick() { ACCEPT_TICK_PENDING_MS } else { ACCEPT_TICK_MS };
             // SAFETY: one valid pollfd, and `listener` keeps its fd open.
-            if unsafe { libc::poll(&mut fd, 1, ACCEPT_TICK_MS) } <= 0 {
+            if unsafe { libc::poll(&mut fd, 1, tick_ms) } <= 0 {
                 if wake_on_tick() {
                     return AcceptOutcome::Tick;
                 }
@@ -279,6 +288,27 @@ mod tests {
         while UnixStream::connect(path).is_ok() {
             assert!(std::time::Instant::now() < deadline, "{path:?} still has a listener");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `--answer-timeout 1` must be answerable while detached: with rules
+    /// pending the accept tick is 300 ms or less (two stable reads fit in one
+    /// second), while with nothing pending it stays on the 1 s tick so the
+    /// seat watch of tsk-cednkh is untouched.
+    #[test]
+    fn a_pending_answer_ticks_within_300_ms() {
+        let s = Scratch::new("tick");
+        let l = RebindListener::bind(&s.sock(), "test").unwrap();
+        let start = std::time::Instant::now();
+        match l.accept_tick(|| true, || true) {
+            AcceptOutcome::Tick => {
+                let waited = start.elapsed();
+                assert!(
+                    waited <= Duration::from_millis(350),
+                    "a pending-answer tick took {waited:?}; it must be 300 ms or less"
+                );
+            }
+            other => panic!("expected a tick while answers are pending, got {other:?}"),
         }
     }
 
