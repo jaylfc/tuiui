@@ -2,7 +2,7 @@ use crate::apphost::AppHost;
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
 use crate::ptyhost::AppInstance;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 /// Opaque handle to a hosted application. Stable for the app's lifetime; the
@@ -37,35 +37,33 @@ pub struct LocalAppHost {
     /// Exit codes of apps that exited by themselves, kept after they are
     /// removed so a connection that reaps the app second still reports the
     /// code (see [`EXIT_MEMORY_CAP`]). Deliberate stops (`kill`) store nothing.
-    exits: HashMap<AppId, u32>,
+    /// Insertion order is the exit order; the front is the earliest exit.
+    exits: VecDeque<(AppId, u32)>,
     next: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: HashMap::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), next: 1 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
-    /// reports it (see [`EXIT_MEMORY_CAP`]). Bounded: once full, the entry with
-    /// the lowest id (oldest, `next` is monotonic) is dropped to make room. Only
-    /// ever called for apps that exited by themselves, never for deliberate stops.
+    /// reports it (see [`EXIT_MEMORY_CAP`]). Bounded: once full, the EARLIEST
+    /// exit is dropped to make room (tsk-cednkh round-2 item 8: evict by exit
+    /// order, not by AppId, which is spawn order). Only ever called for apps
+    /// that exited by themselves, never for deliberate stops.
     fn remember_exit(&mut self, id: AppId, code: u32) {
         if self.exits.len() >= EXIT_MEMORY_CAP {
-            // `AppId` is not `Ord`; compare the raw u64 (ids are monotonic, so
-            // the lowest key is the oldest entry).
-            if let Some(oldest) = self.exits.keys().map(|k| k.0).min() {
-                self.exits.retain(|k, _| k.0 != oldest);
-            }
+            self.exits.pop_front();
         }
-        self.exits.insert(id, code);
+        self.exits.push_back((id, code));
     }
 
     /// The exit code of an app that exited by itself and was removed, if still
     /// remembered. `None` while the app is still hosted, for a deliberate stop,
     /// or once the entry has been dropped from the bounded memory.
     pub fn remembered_exit(&self, id: AppId) -> Option<u32> {
-        self.exits.get(&id).copied()
+        self.exits.iter().find(|(k, _)| *k == id).map(|(_, c)| *c)
     }
 
     /// The original `cmd` + `args` used to spawn the app, if known.
@@ -212,7 +210,8 @@ impl AppHost for LocalAppHost {
         if let Some(code) = self.apps.get_mut(&id).and_then(|a| a.take_exit_code()) {
             return Some(code);
         }
-        self.exits.remove(&id)
+        let pos = self.exits.iter().position(|(k, _)| *k == id)?;
+        self.exits.remove(pos).map(|(_, code)| code)
     }
 
     fn take_bells(&mut self, id: AppId) -> u32 {
@@ -582,5 +581,45 @@ mod tests {
         assert_eq!(host.take_exit_code(id3), None, "a killed app reports no code");
         host.remove(id3);
         assert_eq!(host.remembered_exit(id3), None, "a killed app leaves nothing behind");
+    }
+
+    /// tsk-cednkh round-2 item 8: the bounded exit memory evicts by EXIT order
+    /// (insertion order), not by AppId. AppId is spawn order, not exit order: a
+    /// long-running low-id app that exits LAST would otherwise have its code
+    /// evicted while a later-spawned app that exited FIRST is kept.
+    #[test]
+    fn exit_memory_evicts_by_exit_order_not_app_id() {
+        let mut host = LocalAppHost::new();
+        // Exit order differs from spawn order: id 200 exits FIRST (the earliest
+        // exit), then every other id 1..=CAP exits later. Fill to exactly the
+        // cap (200 plus the CAP-1 other ids), so the memory holds
+        // [200, 1, 2, ..., 199, 201, ..., CAP] — id 200 is the FRONT (earliest
+        // exit) even though it is not id 1.
+        host.remember_exit(AppId(200), 3); // the earliest exit
+        for id in 1..=(EXIT_MEMORY_CAP as u64) {
+            if id != 200 {
+                host.remember_exit(AppId(id), 3); // later exits
+            }
+        }
+        assert_eq!(
+            host.exits.len(),
+            EXIT_MEMORY_CAP,
+            "filled to the cap without overflowing"
+        );
+        // Overflow: one more exit. The EARLIEST exit (id 200, the front) must be
+        // evicted; id 1 (a low id, but a later exit) must survive.
+        host.remember_exit(AppId(300), 3);
+        assert_eq!(host.exits.len(), EXIT_MEMORY_CAP, "still bounded after the overflow");
+        assert_eq!(
+            host.remembered_exit(AppId(200)),
+            None,
+            "the earliest exit is evicted, not the lowest id"
+        );
+        assert_eq!(
+            host.remembered_exit(AppId(1)),
+            Some(3),
+            "a low id that exited later survives the eviction"
+        );
+        assert_eq!(host.remembered_exit(AppId(300)), Some(3), "the newest exit survives");
     }
 }
