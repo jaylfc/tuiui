@@ -313,7 +313,14 @@ seats keep running.
 The installer bakes your current `PATH`/`HOME`/`SHELL`/`LANG` into the service so it
 can find and launch your apps, and `USER`/`TMPDIR`/`XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`
 so it uses the same socket directory and the same saved seats as your shell. Run
-`tuiui service install` again to refresh them. The apphost is idempotent: a redundant
+`tuiui service install` again to pick up new values.
+
+After an update, the next start of the desktop (the default instance) also brings the
+installed files up to date, and creates the seats unit or LaunchAgent if only the app
+server's was installed. It keeps the program path and values stored in them, and starts
+or restarts nothing. It leaves alone a file you edited or symlinked (`tuiui service status`
+names it, and `tuiui service install` replaces it) and a service that runs another copy of
+tuiui. The apphost is idempotent: a redundant
 start (service + the daemon's on-demand spawn) exits cleanly instead of fighting over
 the socket.
 

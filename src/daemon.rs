@@ -67,6 +67,12 @@ pub fn run() -> std::io::Result<()> {
         std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached));
     }
 
+    // An update may have changed what `service install` writes. The service only
+    // serves the default instance; `systemctl` must not hold up the desktop.
+    if crate::protocol::is_default_instance() {
+        std::thread::spawn(crate::service::refresh_installed);
+    }
+
     let cfg = Config::load();
     crate::theme::set(&cfg.theme);
     // Provisional until the first client reports its size. `tuiui start --size`
