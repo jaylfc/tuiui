@@ -614,3 +614,48 @@ fn inode_of(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.ino()
 }
+
+/// The seatwatch relaunch must not dump the whole `Launch` (args AND answers)
+/// into the debug log: `fire_due_restarts` logs "seatwatch: relaunching seat
+/// NAME" itself, and the `apply` dump would additionally print the seat's
+/// `--answer` rules (secret-ish input) on every restart. The initial `seat
+/// start` goes through the control socket and is NOT in scope here, so the
+/// check is scoped to the restart: the `apply Launch` dump must not appear
+/// after the "relaunching seat" line.
+#[test]
+fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
+    let r = Root::new("sl");
+    let script = "echo run >> rel.marker; sleep 1; exit 3; sleep 300";
+    r.ok("a", &[
+        "seat", "add", "secret", "--cwd", &r.path("w1"),
+        "--answer", "Trust this? Yes=Down Enter", "--answer-timeout", "30",
+        "--", "sh", "-c", script,
+    ]);
+    r.ok("a", &[ "start" ]);
+    // Wait for the crash + the first relaunch (first delay 5 s).
+    assert!(
+        wait_until(Duration::from_secs(25), || marker_lines(&r, "rel.marker") >= 2),
+        "the crashed seat was not relaunched; marker has {}",
+        marker_lines(&r, "rel.marker")
+    );
+    let log = std::fs::read_to_string(r.dir.join("home/tuiui-debug.log")).unwrap_or_default();
+    // The relaunch is logged (by name only)...
+    assert!(
+        log.contains("seatwatch: relaunching seat secret"),
+        "the relaunch must still be logged; log tail:\n{}",
+        r.debug_tail("a", 30)
+    );
+    // ...and the restart path must not dump the whole Launch via `apply`. The
+    // initial start (control socket) also dumps it; scope to AFTER the
+    // relaunch. (`autoanswer: pending` is a separate pre-existing log that
+    // fires on every launch, initial and restart; not this item.)
+    let after = log
+        .split_once("seatwatch: relaunching seat secret")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    assert!(
+        !after.contains("apply Launch"),
+        "the restart path must not dump the whole Launch (args and answers) via apply; log tail:\n{}",
+        r.debug_tail("a", 30)
+    );
+}

@@ -663,6 +663,12 @@ pub struct SessionCore {
     /// refreshed from `&self` readers (`seat_watch_needs_tick`); `SessionCore` is
     /// never required to be `Send` (nothing moves it across a thread).
     seats_cache: std::cell::RefCell<Option<(u64, crate::seats::Seats)>>,
+    /// Suppresses the `apply {:?}` debug dump for one internal `apply` call
+    /// (tsk-cednkh round-2 item 5). The seatwatch relaunch path logs the seat
+    /// by name itself, and must not additionally dump the whole `Launch` (args
+    /// AND `--answer` rules) on every restart. Always `false` except inside
+    /// [`apply_quiet`](Self::apply_quiet).
+    quiet_apply: bool,
 }
 
 impl SessionCore {
@@ -747,6 +753,7 @@ impl SessionCore {
             seat_watch_dir_override: None,
             last_saved_watch: None,
             seats_cache: std::cell::RefCell::new(None),
+            quiet_apply: false,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -1390,6 +1397,12 @@ impl SessionCore {
         self.seat_watch.entry(name).map(|e| (e.restart_at, e.watch.exit_count()))
     }
 
+    /// Whether the watch believes `name` is running (for tests).
+    #[doc(hidden)]
+    pub fn seat_watch_running_for_test(&self, name: &str) -> bool {
+        self.seat_watch.entry(name).is_some_and(|e| e.running)
+    }
+
     /// Seed the seat watch's exit history for `name` (for tests), so a test can
     /// build up prior crashes before a healthy run and a crash.
     #[doc(hidden)]
@@ -1967,17 +1980,19 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// dispatches to private sub-handlers so that none of the internal
     /// machinery (WM, PTY handles, drag state) leaks through the public API.
     pub fn apply(&mut self, msg: ClientMsg) {
-        if !matches!(
-            msg,
-            ClientMsg::MouseDown(_)
-                | ClientMsg::MouseUp(_)
-                | ClientMsg::MouseDrag(_)
-                | ClientMsg::MouseInput(_)
-                | ClientMsg::Resize { .. }
-                | ClientMsg::Key(_)
-                | ClientMsg::RenameChar(_)
-                | ClientMsg::RenameBackspace
-        ) {
+        if !self.quiet_apply
+            && !matches!(
+                msg,
+                ClientMsg::MouseDown(_)
+                    | ClientMsg::MouseUp(_)
+                    | ClientMsg::MouseDrag(_)
+                    | ClientMsg::MouseInput(_)
+                    | ClientMsg::Resize { .. }
+                    | ClientMsg::Key(_)
+                    | ClientMsg::RenameChar(_)
+                    | ClientMsg::RenameBackspace
+            )
+        {
             crate::dbg_log(&format!("apply {:?}", msg));
         }
         match msg {
@@ -4524,11 +4539,83 @@ or a remote-side error — its authorized_keys was left untouched)",
         let install_finished = dead.iter().any(|id| {
             self.titles.iter().any(|(i, t)| i == id && t.starts_with("install:"))
         });
+        // Drain seat exits BEFORE the windows close (tsk-cednkh round-2 item 1,
+        // the sw4 flake): the daemon steps the seat watch and then reaps in the
+        // same tick, and an app that dies between the two `is_alive` checks
+        // would otherwise be closed without the watch ever seeing its exit —
+        // no restart would be scheduled and the seat was lost for the session.
+        let now = epoch_now();
+        for id in &dead {
+            self.handle_seat_exit(*id, now);
+        }
         for id in dead {
             self.close(id, CloseCause::AppExited);
         }
+        // A restart scheduled here must survive a daemon restart before the
+        // next watch step persists it (tsk-cednkh round-2 item 2 reads it back).
+        self.persist_seat_watch();
         if install_finished {
             self.refresh_installed_apps();
+        }
+    }
+
+    /// Drain the exit of the app window `win` exactly once (tsk-cednkh
+    /// round-2 item 1). Called by `step_seat_watch_at` AND by `reap_dead`, so
+    /// an app that dies between the two `is_alive` checks is still handled
+    /// before the window closes: a crash schedules a restart, a clean exit or
+    /// a deliberate stop does not. A window that is not an enabled seat of
+    /// this instance, or whose exit is already handled, changes nothing.
+    fn handle_seat_exit(&mut self, win: WindowId, now: u64) {
+        let aid = match self.contents.get(&win) {
+            Some(WinContent::App(aid)) => *aid,
+            _ => return,
+        };
+        let Some(name) = self.app_keys.get(&win).cloned() else { return };
+        let seats = self.seats_for_watch(now);
+        let scope = crate::seats::Scope::current();
+        if !seats.seats.iter().any(|s| scope.owns(s) && s.enabled && s.name == name) {
+            return;
+        }
+        {
+            let entry = self.seat_watch.entry_mut(&name);
+            if entry.handled_app == Some(aid.0) {
+                return;
+            }
+            entry.handled_app = Some(aid.0);
+            entry.running = false;
+        }
+        let code = self.apphost.take_exit_code(aid);
+        let entry = self.seat_watch.entry_mut(&name);
+        match code {
+            Some(0) => {
+                // Deliberate clean exit: not a crash, no restart, no count.
+                crate::dbg_log(&format!("seatwatch: seat {name} exited cleanly (code 0); not restarted"));
+            }
+            Some(c) => {
+                // A crash: schedule a restart or give up.
+                let decision = entry.watch.note_exit(now);
+                match decision {
+                    crate::seatwatch::Decision::Restart(delay) => {
+                        entry.restart_at = Some(now.saturating_add(delay));
+                        crate::dbg_log(&format!(
+                            "seatwatch: seat {name} exited by itself (code {c}); restart in {delay}s"
+                        ));
+                    }
+                    crate::seatwatch::Decision::GiveUp => {
+                        entry.restart_at = None;
+                        crate::dbg_log(&format!(
+                            "seatwatch: seat {name} exited by itself (code {c}) too often; giving up"
+                        ));
+                    }
+                }
+            }
+            None => {
+                // A deliberate stop, or an app server that sends no code:
+                // never a crash to restart (rule 6).
+                crate::dbg_log(&format!(
+                    "seatwatch: seat {name} exited with no code (stopped or unknown); not restarted"
+                ));
+            }
         }
     }
 
@@ -4581,9 +4668,9 @@ or a remote-side error — its authorized_keys was left untouched)",
                     Some(WinContent::App(aid)) => *aid,
                     _ => continue,
                 };
-                let entry = self.seat_watch.entry_mut(&seat.name);
                 let alive = self.apphost.is_alive(aid);
                 if alive {
+                    let entry = self.seat_watch.entry_mut(&seat.name);
                     // Note the start only when this is a NEW app id for the
                     // seat (a start, or a restart): that clears a give-up and
                     // records the start for the ten-minute reset. A seat that
@@ -4594,50 +4681,20 @@ or a remote-side error — its authorized_keys was left untouched)",
                     // stepping every tick is seen as one run.
                     if entry.running_app != Some(aid.0) {
                         entry.watch.note_start(now);
+                        // A new run supersedes any pending restart (tsk-cednkh
+                        // round-2 item 3): a manual `seat start` during a
+                        // backoff must not be followed by the deadline firing
+                        // a second instance.
+                        entry.clear_restart();
                     }
                     entry.running = true;
                     entry.running_app = Some(aid.0);
                     entry.handled_app = None;
                     continue;
                 }
-                // Dead. Handle this exit once.
-                if entry.handled_app == Some(aid.0) {
-                    continue;
-                }
-                entry.handled_app = Some(aid.0);
-                entry.running = false;
-                let code = self.apphost.take_exit_code(aid);
-                match code {
-                    Some(0) => {
-                        // Deliberate clean exit: not a crash, no restart, no count.
-                        crate::dbg_log(&format!("seatwatch: seat {} exited cleanly (code 0); not restarted", seat.name));
-                    }
-                    Some(c) => {
-                        // A crash: schedule a restart or give up.
-                        let decision = entry.watch.note_exit(now);
-                        match decision {
-                            crate::seatwatch::Decision::Restart(delay) => {
-                                entry.restart_at = Some(now.saturating_add(delay));
-                                crate::dbg_log(&format!(
-                                    "seatwatch: seat {} exited by itself (code {c}); restart in {delay}s",
-                                    seat.name
-                                ));
-                            }
-                            crate::seatwatch::Decision::GiveUp => {
-                                entry.restart_at = None;
-                                crate::dbg_log(&format!(
-                                    "seatwatch: seat {} exited by itself (code {c}) too often; giving up",
-                                    seat.name
-                                ));
-                            }
-                        }
-                    }
-                    None => {
-                        // A deliberate stop, or an app server that sends no code:
-                        // never a crash to restart (rule 6).
-                        crate::dbg_log(&format!("seatwatch: seat {} exited with no code (stopped or unknown); not restarted", seat.name));
-                    }
-                }
+                // Dead. Drain the exit once (shared with `reap_dead`, so an
+                // exit the watch never sees is still handled at the reap).
+                self.handle_seat_exit(win, now);
             }
         }
         // Fire any restart whose time has come (and clear the dead window's
@@ -4692,9 +4749,19 @@ or a remote-side error — its authorized_keys was left untouched)",
     fn fire_due_restarts(&mut self, enabled: &[crate::seats::Seat], now: u64) {
         // Which enabled seats have a restart due? Collect the names first so no
         // borrow of `self.seat_watch` is held across the `self` calls below.
+        // A seat with a LIVE window is skipped (tsk-cednkh round-2 item 3):
+        // the pending restart was already superseded by a start, and firing
+        // it would launch a second instance.
         let due: Vec<String> = enabled
             .iter()
-            .filter(|s| self.seat_watch.entry(&s.name).is_some_and(|e| e.restart_due(now)))
+            .filter(|s| {
+                self.seat_watch.entry(&s.name).is_some_and(|e| e.restart_due(now))
+                    && !self.contents.iter().any(|(w, c)| {
+                        matches!(c, WinContent::App(aid)
+                            if self.app_keys.get(w).map(String::as_str) == Some(s.name.as_str())
+                                && self.apphost.is_alive(*aid))
+                    })
+            })
             .map(|s| s.name.clone())
             .collect();
         for name in due {
@@ -4736,10 +4803,30 @@ or a remote-side error — its authorized_keys was left untouched)",
                         answer_timeout: la.answer_timeout,
                     };
                     crate::dbg_log(&format!("seatwatch: relaunching seat {}", seat.name));
+                    // Quiet: the seat is logged by name above; the `apply`
+                    // dump would additionally print args and `--answer` rules
+                    // on every restart (tsk-cednkh round-2 item 5).
+                    self.quiet_apply = true;
                     self.apply(msg);
+                    self.quiet_apply = false;
+                    // Record the run only if a window for the seat actually
+                    // exists after the launch (tsk-cednkh round-2 item 4): a
+                    // failed spawn must not stick the seat with `running =
+                    // true`. Otherwise keep a restart pending on the backoff.
+                    let launched = self
+                        .contents
+                        .iter()
+                        .any(|(w, c)| matches!(c, WinContent::App(aid)
+                            if self.app_keys.get(w).map(String::as_str) == Some(seat.name.as_str())
+                                && self.apphost.is_alive(*aid)));
                     let entry = self.seat_watch.entry_mut(&name);
-                    entry.watch.note_start(now);
-                    entry.running = true;
+                    if launched {
+                        entry.watch.note_start(now);
+                        entry.running = true;
+                    } else {
+                        entry.running = false;
+                        entry.restart_at = Some(now.saturating_add(crate::seatwatch::FIRST_DELAY_S));
+                    }
                 }
                 Err(e) => {
                     crate::dbg_log(&format!("seatwatch: seat {name} could not be relaunched: {e}"));
@@ -4846,6 +4933,16 @@ or a remote-side error — its authorized_keys was left untouched)",
             crate::dbg_log(&format!("seatwatch: could not save the watch state: {e}"));
             return;
         }
+        self.last_saved_watch = Some(self.seat_watch.clone());
+    }
+
+    /// Load the seat watch from `dir` at daemon start (tsk-cednkh round-2
+    /// item 2): a reload must not lose the exit counts, the give-up flag, or
+    /// a pending restart. A missing or unreadable file loads empty (the same
+    /// leniency as [`seatwatch::load`]). Only the daemon calls this; in-process
+    /// cores stay empty so tests never pick up a developer's watch file.
+    pub fn load_seat_watch(&mut self, dir: &std::path::Path) {
+        self.seat_watch = seatwatch::load(dir);
         self.last_saved_watch = Some(self.seat_watch.clone());
     }
 
@@ -5330,10 +5427,14 @@ mod tests {
         next: u64,
         alive: HashMap<u64, bool>,
         exits: HashMap<u64, u32>,
+        /// When set, `spawn` fails (tsk-cednkh round-2 item 4: a restart
+        /// whose launch errors must keep a restart pending, not stick the
+        /// seat with `running = true`).
+        fail_spawn: bool,
     }
     impl SeatTestHost {
         fn new() -> SeatTestHost {
-            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new() })) }
+            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false })) }
         }
         /// Spawn an app the test controls; returns its id (it starts alive).
         fn spawn_app(&mut self) -> AppId {
@@ -5350,6 +5451,9 @@ mod tests {
     }
     impl AppHost for SeatTestHost {
         fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            if self.inner.lock().unwrap().fail_spawn {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "seat test: spawn disabled"));
+            }
             Ok(self.spawn_app())
         }
         fn input(&mut self, _id: AppId, _bytes: &[u8]) {}
@@ -5605,5 +5709,261 @@ mod tests {
         assert!(core.contents.contains_key(&live_win), "respawned app's window must survive reap_dead");
         assert!(!core.contents.contains_key(&dead_win), "a dead app's window must be reaped");
         core.apphost.kill(live);
+    }
+
+    /// (tsk-cednkh round-2 item 1, the sw4 flake) An app that dies BETWEEN the
+    /// seat watch's `is_alive` check and `reap_dead`'s must still get its
+    /// restart scheduled. The daemon steps the watch and then reaps in the same
+    /// tick; before the fix `reap_dead` closed the window without the watch
+    /// ever draining the exit, so no restart was scheduled and the seat was
+    /// lost for the rest of the session.
+    #[test]
+    fn seat_exit_between_watch_and_reap_still_restarts() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-reaprace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // Hermetic: the watch persists into the private dir, the seats come
+        // from the override, never from the real config or socket dirs.
+        core.seat_watch_dir_override = Some(dir.clone());
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core.seat_source_override = Some(seats);
+        // The seat's app window, as a launch would have registered it.
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        // The app is ALIVE when the watch steps: the watch notes the start and
+        // schedules no restart.
+        core.step_seat_watch_at(1000);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper"),
+            Some((None, 0)),
+            "a live app must schedule no restart"
+        );
+        // The app dies AFTER the watch stepped but BEFORE reap_dead checks.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        // reap_dead runs. It must handle the exit (schedule the restart) BEFORE
+        // it closes the window, or the seat is lost.
+        core.reap_dead();
+        let (restart_at, exits) = core
+            .seat_watch_for_test("sleeper")
+            .expect("the seat must have a watch entry");
+        assert!(
+            restart_at.is_some(),
+            "an exit between the watch and the reap must still schedule a restart"
+        );
+        assert_eq!(exits, 1, "the exit is counted exactly once");
+        assert!(
+            !core.contents.contains_key(&win),
+            "reap_dead must still close the dead window"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 2) A daemon reload must not lose the seat
+    /// watch: the exit counts, the give-up flag, and any pending restart.
+    /// State one core saved is loaded by a new core, and the pending
+    /// restart fires. In-process cores that never call `load_seat_watch`
+    /// stay empty.
+    #[test]
+    fn reload_keeps_the_seat_watch_state_and_fires_a_pending_restart() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        // The old daemon: a crash at t=100 schedules a restart at t=105.
+        {
+            let mut host = SeatTestHost::new();
+            let aid = host.spawn_app();
+            let ctl = host.ctl();
+            let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+            core.seat_watch_dir_override = Some(dir.clone());
+            core.seat_source_override = Some(seats.clone());
+            let win = WindowId(1);
+            core.contents.insert(win, WinContent::App(aid));
+            core.app_keys.insert(win, "sleeper".into());
+            core.step_seat_watch_at(95);
+            {
+                let mut st = ctl.lock().unwrap();
+                st.alive.insert(aid.0, false);
+                st.exits.insert(aid.0, 3);
+            }
+            core.step_seat_watch_at(100);
+            // The step persisted the state (restart at 105, one exit).
+        }
+        // The new daemon core loads the saved state from the socket dir...
+        let host = SeatTestHost::new();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.load_seat_watch(&dir);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper"),
+            Some((Some(105), 1)),
+            "the reload must keep the pending restart and the exit count"
+        );
+        // ...and the pending restart fires when its time comes.
+        core.seat_source_override = Some(seats);
+        core.step_seat_watch_at(106);
+        let (restart_at, exits) = core
+            .seat_watch_for_test("sleeper")
+            .expect("the seat keeps its watch entry");
+        assert!(restart_at.is_none(), "the pending restart fired");
+        assert_eq!(exits, 1, "firing a restart does not count another exit");
+        assert!(
+            core.contents.values().any(|c| matches!(c, WinContent::App(_))),
+            "the relaunch opened a window for the seat"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 3) A manual `seat start` during a restart
+    /// backoff must cancel the pending restart, or the deadline fires and
+    /// launches a SECOND instance.
+    #[test]
+    fn a_manual_start_during_backoff_cancels_the_pending_restart() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid1 = host.spawn_app();
+        let aid2 = host.spawn_app(); // the manual start's app
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.seat_source_override = Some(seats);
+        // The seat's first window crashes and schedules a restart at t=105.
+        let win1 = WindowId(1);
+        core.contents.insert(win1, WinContent::App(aid1));
+        core.app_keys.insert(win1, "sleeper".into());
+        core.step_seat_watch_at(95);
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid1.0, false);
+            st.exits.insert(aid1.0, 3);
+        }
+        core.step_seat_watch_at(100);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0),
+            Some(Some(105)),
+            "the crash scheduled a restart at t=105"
+        );
+        // The user runs `seat start` during the backoff: a NEW live window.
+        let win2 = WindowId(2);
+        core.contents.insert(win2, WinContent::App(aid2));
+        core.app_keys.insert(win2, "sleeper".into());
+        // Step before the deadline: the new run cancels the pending restart.
+        core.step_seat_watch_at(102);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_none(),
+            "a manual start during the backoff cancels the pending restart"
+        );
+        // Step past the deadline: no second instance is launched.
+        core.step_seat_watch_at(106);
+        assert_eq!(
+            ctl.lock().unwrap().next,
+            2,
+            "the manual start must not be followed by a second instance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 4) A restart whose launch FAILS must not stick
+    /// the seat with `running = true` (the watch would never retry and never
+    /// restart it). The restart stays pending on the backoff instead.
+    #[test]
+    fn a_failed_relaunch_keeps_a_restart_pending_not_running_true() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-failspawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        core.step_seat_watch_at(95);
+        // The app crashes: a restart is scheduled for t=100.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(96);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0),
+            Some(Some(101)),
+            "the crash scheduled a restart"
+        );
+        // The launch will fail from here on. The flag lives in the shared
+        // state, so set it through the handle (the host was moved into the core).
+        ctl.lock().unwrap().fail_spawn = true;
+        // The deadline fires: the relaunch fails, so the seat must NOT be
+        // recorded as running, and a restart must stay pending.
+        core.step_seat_watch_at(102);
+        assert!(
+            !core.seat_watch_running_for_test("sleeper"),
+            "a failed relaunch must not stick the seat with running = true"
+        );
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
+            "a failed relaunch keeps a restart pending on the backoff"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

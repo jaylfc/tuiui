@@ -87,6 +87,10 @@ pub fn run() -> std::io::Result<()> {
     crate::dbg_log(&format!("daemon: provisional desktop {w}x{h}"));
     let apphost = ensure_apphost()?;
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
+    // Reload the seat watch so a daemon restart does not lose the exit
+    // counts, the give-up flag, or a pending restart (tsk-cednkh round-2
+    // item 2). Only the daemon does this; in-process cores stay empty.
+    core.load_seat_watch(&dir);
     // Start the background system poller and feed its shared snapshot to the
     // session so the menubar tray reflects live host state. Keep `_poller` bound
     // for the daemon's lifetime so its thread is not detached/dropped.
