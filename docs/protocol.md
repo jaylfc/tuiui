@@ -630,9 +630,11 @@ an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 never answers, so the CLI checks the roster `proto >= 7` before sending it.
 
 Since `PROTO_VERSION` 10 (tsk-cwqmjh), the `CellBuffer` carried by
-`HostEvt::Frame.grid` has a `#[serde(default)]` `spacers` list: one `bool` per
-cell, `true` for a wide-char spacer column (the second column a wide char
-occupies, which the app never wrote and the emulator fills). A reader skips
+`HostEvt::Frame.grid` has a `#[serde(default)]` `spacers` list: the sorted flat
+cell indices (`y * width + x`, as `u32`) of the wide-char spacer columns (the
+second column a wide char occupies, which the app never wrote and the emulator
+fills). The list is sparse, and the app server leaves the key out entirely when
+it is empty, so a frame with no wide char is no bigger than before. A reader skips
 those columns instead of reading them as spaces, so a prompt's words on either
 side of a wide char still match as one row (`tuiui launch --answer`). Real
 spaces the app wrote are not spacers and stay. The field is empty (no spacers)
