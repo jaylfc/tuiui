@@ -107,7 +107,7 @@ struct ExitCodeOnce {
 
 impl ExitCodeOnce {
     /// The first reap of a child that exited by itself captures the code. A
-    /// later reap — even after [`take`](Self::take) drained the code — never
+    /// later reap, even after [`take`](Self::take) drained the code, never
     /// writes one, so a code is reported to exactly one consumer.
     fn reap(&mut self, code: u32) {
         if !self.killed && !self.closed {
@@ -735,8 +735,8 @@ mod tests {
 
     /// tsk-cednkh round-2 item 9: the exit code is captured exactly once, at
     /// the first reap. A code that was drained by `take_exit_code` is never
-    /// captured again — even if the backend yields the wait status more than
-    /// once — so a code is reported to exactly one consumer.
+    /// captured again, even if the backend yields the wait status more than
+    /// once, so a code is reported to exactly one consumer.
     #[test]
     fn exit_code_capture_is_one_shot_not_recaptured_after_drain() {
         let mut exit = ExitCodeOnce::default();

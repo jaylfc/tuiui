@@ -617,7 +617,7 @@ fn inode_of(meta: &std::fs::Metadata) -> u64 {
 
 /// The seatwatch relaunch must not dump the whole `Launch` (args AND answers)
 /// into the debug log: `fire_due_restarts` logs the relaunch itself ("seatwatch:
-/// seat NAME relaunched" / "... relaunch failed; retrying in Ns" — the restart
+/// seat NAME relaunched" / "... relaunch failed; retrying in Ns", the restart
 /// event's outcome half), and the `apply` dump would additionally print the
 /// seat's `--answer` rules (secret-ish input) on every restart. The initial
 /// `seat start` goes through the control socket and is NOT in scope here, so
@@ -665,7 +665,7 @@ fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
 ///
 /// A seat that was killed or disabled keeps its watch state, and the daemon may
 /// still have a restart scheduled for it. But `seat list` must not claim a
-/// disabled seat is restarting — a disabled seat is not coming back on its own,
+/// disabled seat is restarting, a disabled seat is not coming back on its own,
 /// so showing "restarting" (or a countdown) is wrong in both the text and the
 /// JSON output.
 #[test]

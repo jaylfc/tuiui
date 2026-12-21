@@ -4570,7 +4570,7 @@ or a remote-side error — its authorized_keys was left untouched)",
         // Drain seat exits BEFORE the windows close (tsk-cednkh round-2 item 1,
         // the sw4 flake): the daemon steps the seat watch and then reaps in the
         // same tick, and an app that dies between the two `is_alive` checks
-        // would otherwise be closed without the watch ever seeing its exit —
+        // would otherwise be closed without the watch ever seeing its exit --
         // no restart would be scheduled and the seat was lost for the session.
         let now = epoch_now();
         for id in &dead {
@@ -4664,8 +4664,8 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// checks is still handled), and `fire_due_restarts` closes a seat's dead
     /// window right before relaunching it, so the relaunched app is the only
     /// window. The apphost removes exited apps from its own list on its side.
-    /// Each exit is handled exactly once — shared with `reap_dead` via
-    /// `handle_seat_exit` — through the `handled_app` id plus the draining
+    /// Each exit is handled exactly once, shared with `reap_dead` via
+    /// `handle_seat_exit`, through the `handled_app` id plus the draining
     /// `take_exit_code`.
     pub fn step_seat_watch(&mut self) {
         self.step_seat_watch_at(epoch_now())

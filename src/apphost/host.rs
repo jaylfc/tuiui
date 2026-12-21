@@ -593,7 +593,7 @@ mod tests {
         // Exit order differs from spawn order: id 200 exits FIRST (the earliest
         // exit), then every other id 1..=CAP exits later. Fill to exactly the
         // cap (200 plus the CAP-1 other ids), so the memory holds
-        // [200, 1, 2, ..., 199, 201, ..., CAP] — id 200 is the FRONT (earliest
+        // [200, 1, 2, ..., 199, 201, ..., CAP], id 200 is the FRONT (earliest
         // exit) even though it is not id 1.
         host.remember_exit(AppId(200), 3); // the earliest exit
         for id in 1..=(EXIT_MEMORY_CAP as u64) {
