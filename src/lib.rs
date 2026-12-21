@@ -46,6 +46,7 @@ pub mod badge;
 pub mod peercred;
 pub mod rebind;
 pub mod open_mode;
+pub mod reexec;
 pub mod service;
 pub mod toolchain;
 pub mod systems;
