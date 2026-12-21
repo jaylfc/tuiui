@@ -38,6 +38,14 @@ fn service_env() -> Vec<(String, String)> {
         .collect()
 }
 
+// ---- Templates ----
+//
+// An update recognises an installed file only if it can write the same bytes
+// again. Before changing any template here (or `xml_escape`, `unit_word`,
+// `unit_env`, `agent_plist`, `sh_quote`), keep the old one next to it, as the
+// `v02_` functions do, and try it in `read_installed`. Otherwise every file that
+// an earlier release installed reads as edited.
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -111,6 +119,17 @@ pub fn systemd_unit(exe: &str, env: &[(String, String)]) -> String {
     )
 }
 
+/// The systemd unit of v0.2.0 to v0.2.19: values are not quoted or escaped.
+/// Their LaunchAgent is the same text as [`launchd_plist`] writes today.
+fn v02_systemd_unit(exe: &str, env: &[(String, String)]) -> String {
+    let lines: String = env.iter().map(|(k, v)| format!("Environment={k}={v}\n")).collect();
+    format!(
+        "[Unit]\nDescription=tuiui apphost (keeps your terminal apps alive)\nAfter=default.target\n\n\
+[Service]\nType=simple\nExecStart={exe} --apphost\nRestart=on-failure\nRestartSec=2\n{lines}\n\
+[Install]\nWantedBy=default.target\n"
+    )
+}
+
 /// systemd user unit that runs `<exe> start` once.
 ///
 /// - `After=default.target`: the apphost unit is ordered after that target, so
@@ -144,6 +163,17 @@ pub fn profile_block(exe: &str) -> String {
 # Start tuiui and your saved seats at login, in the background (no user systemd).\n\
 if [ -x {exe} ]; then\n  \
 ( trap '' HUP; {exe} start >/dev/null 2>&1 </dev/null & )\nfi\n\
+{PROFILE_END}\n"
+    )
+}
+
+/// The `~/.profile` block of v0.2.0 to v0.2.19.
+fn v02_profile_block(exe: &str, sock: &str) -> String {
+    format!(
+        "{PROFILE_START}\n\
+# Auto-start the tuiui apphost in the background (no systemd available).\n\
+if command -v {exe} >/dev/null 2>&1 && [ ! -S \"{sock}\" ]; then\n  \
+( {exe} --apphost >/dev/null 2>&1 & )\nfi\n\
 {PROFILE_END}\n"
     )
 }
@@ -569,6 +599,9 @@ pub fn status() -> io::Result<()> {
     for line in status_lines(backend, &measure(backend)?) {
         println!("  {line}");
     }
+    for path in edited_files(&installed_files()) {
+        println!("  edited, so updates leave it alone: {}; `tuiui service install` replaces it", path.display());
+    }
     if backend == Backend::Systemd {
         for unit in [SYSTEMD_UNIT, SYSTEMD_SEATS_UNIT] {
             if systemd_unit_path(unit).is_some_and(|p| p.exists()) {
@@ -608,6 +641,475 @@ fn strip_profile_block(text: &str) -> String {
         }
     }
     out
+}
+
+// ---- an update brings the installed files up to date ----
+//
+// Files are recognised by writing them again with every template a release has
+// used (see "Templates" above) and comparing the exact bytes.
+
+/// Variables `service install` stored from v0.2.0 to v0.2.19.
+const V02_ENV: [&str; 4] = ["PATH", "HOME", "SHELL", "LANG"];
+
+/// The files `service install` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    AppUnit,
+    SeatsUnit,
+    AppAgent,
+    SeatsAgent,
+    Profile,
+}
+
+/// An installed file (for `~/.profile`, our block) against this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// This build would write the same text for what the file stores.
+    Current,
+    /// An earlier release's text, untouched.
+    Older,
+    Edited,
+}
+
+/// What an installed file stores.
+struct Stored {
+    exe: String,
+    env: Vec<(String, String)>,
+    /// A unit clears the instance variables it does not set. False for one that
+    /// came from v0.2, which never did: clearing `USER` and `XDG_RUNTIME_DIR`
+    /// there would move the service to another socket directory.
+    unset: bool,
+}
+
+fn render(kind: FileKind, s: &Stored) -> String {
+    let unit = |text: String| {
+        if s.unset {
+            text
+        } else {
+            text.split_inclusive('\n').filter(|l| !l.starts_with("UnsetEnvironment=")).collect()
+        }
+    };
+    match kind {
+        FileKind::AppUnit => unit(systemd_unit(&s.exe, &s.env)),
+        FileKind::SeatsUnit => unit(systemd_seats_unit(&s.exe, &s.env)),
+        FileKind::AppAgent => launchd_plist(LAUNCHD_LABEL, &s.exe, &s.env),
+        FileKind::SeatsAgent => launchd_seats_plist(LAUNCHD_SEATS_LABEL, &s.exe, &s.env),
+        FileKind::Profile => profile_block(&s.exe),
+    }
+}
+
+/// The reverse of [`unit_word`].
+fn unit_unword(word: &str) -> String {
+    let Some(quoted) = word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) else {
+        return word.replace("%%", "%");
+    };
+    let mut out = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out.replace("%%", "%")
+}
+
+/// Program path and environment of a unit whose words `decode` reads.
+fn parse_unit(text: &str, arg: &str, decode: fn(&str) -> String) -> Stored {
+    let mut s = Stored { exe: String::new(), env: Vec::new(), unset: true };
+    for line in text.lines() {
+        if let Some(cmd) = line.strip_prefix("ExecStart=") {
+            s.exe = decode(cmd.strip_suffix(arg).unwrap_or(cmd));
+        } else if let Some(pair) = line.strip_prefix("Environment=") {
+            if let Some((k, v)) = decode(pair).split_once('=') {
+                s.env.push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    s
+}
+
+/// The reverse of [`xml_escape`].
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+fn parse_agent(text: &str) -> Stored {
+    let exe = text
+        .split_once("<array>\n    <string>")
+        .and_then(|(_, rest)| rest.split_once("</string>"))
+        .map(|(exe, _)| xml_unescape(exe))
+        .unwrap_or_default();
+    let mut env = Vec::new();
+    let mut rest = text.split_once("<key>EnvironmentVariables</key>\n  <dict>\n").map_or("", |(_, r)| r);
+    while let Some((k, tail)) = rest.strip_prefix("    <key>").and_then(|r| r.split_once("</key><string>")) {
+        let Some((v, tail)) = tail.split_once("</string>\n") else { break };
+        env.push((k.to_string(), xml_unescape(v)));
+        rest = tail;
+    }
+    Stored { exe, env, unset: true }
+}
+
+/// Program path of the line in a profile block that runs it.
+fn profile_exe<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| l.strip_prefix(before)?.strip_suffix(after))
+}
+
+/// Whether `env` holds only variables from `keys`, in the installer's order.
+fn stored_by_installer<'a>(env: &[(String, String)], mut keys: impl Iterator<Item = &'a str>) -> bool {
+    env.iter().all(|(k, _)| keys.any(|key| key == k))
+}
+
+/// The verdict on an installed file and, unless edited, what it stores.
+fn read_installed(kind: FileKind, text: &str) -> (Verdict, Option<Stored>) {
+    let now = match kind {
+        FileKind::AppUnit => Some(parse_unit(text, " --apphost", unit_unword)),
+        FileKind::SeatsUnit => Some(parse_unit(text, " start", unit_unword)),
+        FileKind::AppAgent | FileKind::SeatsAgent => Some(parse_agent(text)),
+        FileKind::Profile => profile_exe(text, "  ( trap '' HUP; '", "' start >/dev/null 2>&1 </dev/null & )")
+            .map(|exe| Stored { exe: exe.replace("'\\''", "'"), env: Vec::new(), unset: true }),
+    };
+    if let Some(mut s) = now {
+        if stored_by_installer(&s.env, V02_ENV.into_iter().chain(INSTANCE_ENV)) {
+            if render(kind, &s) == text {
+                return (Verdict::Current, Some(s));
+            }
+            // A unit refreshed from v0.2 by an earlier start.
+            s.unset = false;
+            let unit = matches!(kind, FileKind::AppUnit | FileKind::SeatsUnit);
+            if unit && !s.env.iter().any(|(k, _)| INSTANCE_ENV.contains(&k.as_str())) && render(kind, &s) == text {
+                return (Verdict::Current, Some(s));
+            }
+        }
+    }
+    let older = match kind {
+        FileKind::AppUnit => {
+            let mut s = parse_unit(text, " --apphost", str::to_string);
+            s.unset = false;
+            let same = stored_by_installer(&s.env, V02_ENV.into_iter()) && v02_systemd_unit(&s.exe, &s.env) == text;
+            same.then_some(s)
+        }
+        FileKind::Profile => profile_exe(text, "  ( ", " --apphost >/dev/null 2>&1 & )").and_then(|exe| {
+            let (_, rest) = text.split_once("[ ! -S \"")?;
+            let (sock, _) = rest.split_once("\" ]; then\n")?;
+            (v02_profile_block(exe, sock) == text).then(|| Stored { exe: exe.to_string(), env: Vec::new(), unset: true })
+        }),
+        _ => None,
+    };
+    match older {
+        Some(s) => (Verdict::Older, Some(s)),
+        None => (Verdict::Edited, None),
+    }
+}
+
+/// How an installed file's text compares with what releases have written.
+pub fn verdict(kind: FileKind, text: &str) -> Verdict {
+    read_installed(kind, text).0
+}
+
+/// Where installed files are looked for; `None` is not looked at.
+pub struct Files {
+    pub systemd_dir: Option<PathBuf>,
+    pub agents_dir: Option<PathBuf>,
+    pub profile: Option<PathBuf>,
+}
+
+/// What a refresh did with one file. A current file gets no outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Updated,
+    Created,
+    LeftEdited,
+    /// It runs another binary than this one.
+    LeftOtherBinary,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub path: PathBuf,
+    pub action: Action,
+}
+
+impl Outcome {
+    fn new(path: &Path, action: Action) -> Self {
+        Outcome { path: path.to_path_buf(), action }
+    }
+
+    fn log_line(&self) -> String {
+        let path = self.path.display();
+        match &self.action {
+            Action::Updated => format!("service: brought {path} up to date"),
+            Action::Created => format!("service: created {path}"),
+            Action::LeftEdited => format!("service: left {path} alone, it was edited or is a symlink"),
+            Action::LeftOtherBinary => format!("service: left {path} alone, it runs another binary than this one"),
+            Action::Failed(why) => format!("service: could not bring {path} up to date: {why}"),
+        }
+    }
+}
+
+/// An installed file that may be rewritten, or why not.
+type Found = Result<(Verdict, Stored, Vec<u8>), Action>;
+
+/// Read one unit or LaunchAgent; `None` when there is none.
+fn inspect(kind: FileKind, path: &Path) -> Option<Found> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(Action::Failed(e.to_string()))),
+    };
+    if !meta.is_file() {
+        return Some(Err(Action::LeftEdited));
+    }
+    Some(match std::fs::read(path) {
+        Ok(bytes) => judge(kind, &bytes).map(|(v, s)| (v, s, bytes)),
+        Err(e) => Err(Action::Failed(e.to_string())),
+    })
+}
+
+fn judge(kind: FileKind, bytes: &[u8]) -> Result<(Verdict, Stored), Action> {
+    match std::str::from_utf8(bytes).map(|text| read_installed(kind, text)) {
+        Ok((v, Some(s))) => Ok((v, s)),
+        _ => Err(Action::LeftEdited),
+    }
+}
+
+/// Our block in the bytes of a profile: `None` without one, `Some(None)` when
+/// there are two or one has no end.
+fn block_span(bytes: &[u8]) -> Option<Option<std::ops::Range<usize>>> {
+    let (mut at, mut starts, mut begin, mut end) = (0, 0, 0, None);
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if line.trim_ascii() == PROFILE_START.as_bytes() {
+            starts += 1;
+            begin = at;
+        } else if line.trim_ascii() == PROFILE_END.as_bytes() && starts == 1 && end.is_none() {
+            end = Some(at + line.len());
+        }
+        at += line.len();
+    }
+    (starts > 0).then(|| end.filter(|_| starts == 1).map(|end| begin..end))
+}
+
+/// A profile that may be rewritten: its bytes, where our block is and what the
+/// block stores.
+struct Block {
+    bytes: Vec<u8>,
+    span: std::ops::Range<usize>,
+    verdict: Verdict,
+    stored: Stored,
+}
+
+/// Read our block of the profile; `None` when there is none.
+fn inspect_profile(path: &Path) -> Option<Result<Block, Action>> {
+    let link = match std::fs::symlink_metadata(path) {
+        Ok(m) => m.file_type().is_symlink(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(Action::Failed(e.to_string()))),
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        // A link to nothing: there is an entry, and it is not ours to write.
+        Err(e) if link && e.kind() == io::ErrorKind::NotFound => return Some(Err(Action::LeftEdited)),
+        Err(e) => return Some(Err(Action::Failed(e.to_string()))),
+    };
+    let span = block_span(&bytes)?;
+    let Some(span) = span.filter(|_| !link) else { return Some(Err(Action::LeftEdited)) };
+    Some(judge(FileKind::Profile, &bytes[span.clone()]).map(|(verdict, stored)| Block { bytes, span, verdict, stored }))
+}
+
+fn same_binary(stored: &str, running: &Path) -> bool {
+    matches!((std::fs::canonicalize(stored), std::fs::canonicalize(running)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Replace `path` in one step: a temp file next to it, then a rename. An
+/// existing file keeps its mode.
+///
+/// `expected` is what `path` held when it was judged, `None` for a file we
+/// create. If it holds something else by now, nothing is written. This narrows
+/// the window for losing a change saved meanwhile, it does not close it: a save
+/// between the second read and the rename is still lost.
+fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(".tuiui-refresh-{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = (|| {
+        if let Ok(meta) = std::fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let now = match std::fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if now.as_deref() != expected {
+            return Err(io::Error::other("it changed meanwhile"));
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn written(path: &Path, bytes: &[u8], expected: Option<&[u8]>, action: Action) -> Outcome {
+    match write_atomic(path, bytes, expected) {
+        Ok(()) => Outcome::new(path, action),
+        Err(e) => Outcome::new(path, Action::Failed(e.to_string())),
+    }
+}
+
+/// The app server's file and the seats' file of one supervisor. Returns whether
+/// the seats' file was created.
+fn refresh_pair(
+    (app_kind, app): (FileKind, PathBuf),
+    (seats_kind, seats): (FileKind, PathBuf),
+    running: &Path,
+    out: &mut Vec<Outcome>,
+) -> bool {
+    // Without the app server's file nothing is installed.
+    let Some(found) = inspect(app_kind, &app) else { return false };
+    let stored = match found {
+        Ok((_, s, _)) if !same_binary(&s.exe, running) => {
+            out.push(Outcome::new(&app, Action::LeftOtherBinary));
+            return false;
+        }
+        Ok((Verdict::Older, s, read)) => {
+            let done = written(&app, render(app_kind, &s).as_bytes(), Some(&read), Action::Updated);
+            let ok = done.action == Action::Updated;
+            out.push(done);
+            if !ok {
+                return false;
+            }
+            Some(s)
+        }
+        Ok((_, s, _)) => Some(s),
+        Err(why) => {
+            out.push(Outcome::new(&app, why));
+            None
+        }
+    };
+    match (inspect(seats_kind, &seats), stored) {
+        (None, Some(s)) => {
+            let done = written(&seats, render(seats_kind, &s).as_bytes(), None, Action::Created);
+            let ok = done.action == Action::Created;
+            out.push(done);
+            return ok;
+        }
+        (Some(Err(why)), _) => out.push(Outcome::new(&seats, why)),
+        (Some(Ok((_, s, _))), _) if !same_binary(&s.exe, running) => {
+            out.push(Outcome::new(&seats, Action::LeftOtherBinary));
+        }
+        _ => {}
+    }
+    false
+}
+
+fn refresh_profile(path: &Path, running: &Path, out: &mut Vec<Outcome>) {
+    let Some(found) = inspect_profile(path) else { return };
+    match found {
+        Ok(b) if !same_binary(&b.stored.exe, running) => out.push(Outcome::new(path, Action::LeftOtherBinary)),
+        Ok(mut b) if b.verdict == Verdict::Older => {
+            let read = b.bytes.clone();
+            b.bytes.splice(b.span, render(FileKind::Profile, &b.stored).into_bytes());
+            out.push(written(path, &b.bytes, Some(&read), Action::Updated));
+        }
+        Ok(_) => {}
+        Err(why) => out.push(Outcome::new(path, why)),
+    }
+}
+
+/// Bring the installed files up to what this build writes, keeping the program
+/// path and environment they store, and only if they run `running`. Nothing is
+/// started. `run` is `systemctl --user` and says whether it succeeded.
+pub fn refresh(files: &Files, running: &Path, run: &mut dyn FnMut(&[&str]) -> bool) -> Vec<Outcome> {
+    let mut out = Vec::new();
+    if let Some(dir) = &files.systemd_dir {
+        let seats = dir.join(SYSTEMD_SEATS_UNIT);
+        let created = refresh_pair(
+            (FileKind::AppUnit, dir.join(SYSTEMD_UNIT)),
+            (FileKind::SeatsUnit, seats.clone()),
+            running,
+            &mut out,
+        );
+        if out.iter().any(|o| matches!(o.action, Action::Updated | Action::Created)) {
+            run(&["daemon-reload"]);
+            let enabled = dir.join("default.target.wants").join(SYSTEMD_UNIT).exists();
+            if created && enabled && !run(&["enable", SYSTEMD_SEATS_UNIT]) {
+                // Left in place it would read as disabled by the user for good.
+                let _ = std::fs::remove_file(&seats);
+                out.retain(|o| o.path != seats);
+                out.push(Outcome::new(&seats, Action::Failed("could not enable it, so it was removed".into())));
+            }
+        }
+    }
+    if let Some(dir) = &files.agents_dir {
+        let plist = |label: &str| dir.join(format!("{label}.plist"));
+        refresh_pair(
+            (FileKind::AppAgent, plist(LAUNCHD_LABEL)),
+            (FileKind::SeatsAgent, plist(LAUNCHD_SEATS_LABEL)),
+            running,
+            &mut out,
+        );
+    }
+    if let Some(path) = &files.profile {
+        refresh_profile(path, running, &mut out);
+    }
+    out
+}
+
+/// The installed files that updates leave alone because they were edited.
+pub fn edited_files(files: &Files) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    if let Some(dir) = &files.systemd_dir {
+        all.push((FileKind::AppUnit, dir.join(SYSTEMD_UNIT)));
+        all.push((FileKind::SeatsUnit, dir.join(SYSTEMD_SEATS_UNIT)));
+    }
+    if let Some(dir) = &files.agents_dir {
+        all.push((FileKind::AppAgent, dir.join(format!("{LAUNCHD_LABEL}.plist"))));
+        all.push((FileKind::SeatsAgent, dir.join(format!("{LAUNCHD_SEATS_LABEL}.plist"))));
+    }
+    let mut edited: Vec<PathBuf> = all
+        .into_iter()
+        .filter(|(kind, path)| matches!(inspect(*kind, path), Some(Err(Action::LeftEdited))))
+        .map(|(_, path)| path)
+        .collect();
+    edited.extend(files.profile.clone().filter(|p| matches!(inspect_profile(p), Some(Err(Action::LeftEdited)))));
+    edited
+}
+
+/// Where this platform's installed files are.
+fn installed_files() -> Files {
+    let linux = cfg!(target_os = "linux");
+    let mac = cfg!(target_os = "macos");
+    Files {
+        systemd_dir: dirs::config_dir().filter(|_| linux).map(|c| c.join("systemd/user")),
+        agents_dir: dirs::home_dir().filter(|_| mac).map(|h| h.join("Library/LaunchAgents")),
+        profile: profile_path().filter(|_| linux),
+    }
+}
+
+/// [`refresh`] for this machine. Runs at daemon startup, off the render loop,
+/// for the default instance only.
+pub fn refresh_installed() {
+    let Ok(running) = std::env::current_exe() else { return };
+    let mut files = installed_files();
+    // A unit that cannot be enabled or reloaded is better left for a later start.
+    if files.systemd_dir.as_ref().is_some_and(|d| d.join(SYSTEMD_UNIT).exists())
+        && crate::system::run_capped("systemctl", &["--user", "show", "--property=Version"], 5).is_none()
+    {
+        crate::dbg_log("service: `systemctl --user` does not answer, the units are not checked");
+        files.systemd_dir = None;
+    }
+    let mut systemctl = |args: &[&str]| {
+        let full: Vec<&str> = std::iter::once("--user").chain(args.iter().copied()).collect();
+        let ok = crate::system::run_capped("systemctl", &full, 30).is_some();
+        let result = if ok { "ok" } else { "failed" };
+        crate::dbg_log(&format!("service: `systemctl {}` {result}", full.join(" ")));
+        ok
+    };
+    for outcome in refresh(&files, &running, &mut systemctl) {
+        crate::dbg_log(&outcome.log_line());
+    }
 }
 
 #[cfg(test)]
@@ -828,6 +1330,32 @@ mod tests {
         let old = format!("{PROFILE_START}\n( /x/tuiui --apphost >/dev/null 2>&1 & )\n{PROFILE_END}\n");
         assert_eq!(profile_installed(&old), (Installed::Yes, Installed::No));
         assert_eq!(strip_profile_block(&old), "");
+    }
+
+    #[test]
+    fn a_file_that_changed_since_it_was_read_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("tuiui-write-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".profile");
+        let changed = |expected: Option<&[u8]>| {
+            let e = write_atomic(&path, b"ours", expected).expect_err("it changed meanwhile");
+            assert_eq!(e.to_string(), "it changed meanwhile");
+        };
+        // A file we create: it must still be absent.
+        write_atomic(&path, b"read", None).unwrap();
+        changed(None);
+        // A file we rewrite: it must still hold what was read.
+        std::fs::write(&path, "saved by the user").unwrap();
+        changed(Some(b"read"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved by the user");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left");
+        write_atomic(&path, b"ours", Some(b"saved by the user")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        // Removed meanwhile: it is not brought back.
+        std::fs::remove_file(&path).unwrap();
+        changed(Some(b"ours"));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
