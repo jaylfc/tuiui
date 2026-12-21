@@ -640,6 +640,16 @@ pub struct SessionCore {
     /// tick and by `serve_client` (one decision, one state). Persisted in the
     /// instance's socket directory so a reload keeps the count.
     seat_watch: SeatWatchState,
+    /// Test seam (tsk-cednkh fix round): when set, [`load_seats`](Self::load_seats)
+    /// returns this list instead of reading `seats.toml`, so a unit test can
+    /// drive the seat watch without touching the real config or socket
+    /// directories. Always `None` in the daemon.
+    seat_source_override: Option<crate::seats::Seats>,
+    /// Test seam (tsk-cednkh fix round): when set, [`persist_seat_watch`](Self::persist_seat_watch)
+    /// writes the watch state here instead of the instance's socket directory,
+    /// so a unit test never touches the live daemon's file. Always `None` in the
+    /// daemon (it persists to `socket_dir()`).
+    seat_watch_dir_override: Option<std::path::PathBuf>,
 }
 
 impl SessionCore {
@@ -720,6 +730,8 @@ impl SessionCore {
             systems,
             switch_to: None,
             seat_watch: SeatWatchState::default(),
+            seat_source_override: None,
+            seat_watch_dir_override: None,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -1354,6 +1366,29 @@ impl SessionCore {
     #[doc(hidden)]
     pub fn auto_answers_for_test(&self, id: WindowId) -> usize {
         self.auto_answers.get(&id).map_or(0, Vec::len)
+    }
+
+    /// The seat watch's decision state for `name` (for tests): the pending
+    /// restart and the exit count. `None` when the seat has no watch entry.
+    #[doc(hidden)]
+    pub fn seat_watch_for_test(&self, name: &str) -> Option<(Option<u64>, usize)> {
+        self.seat_watch.entry(name).map(|e| (e.restart_at, e.watch.exit_count()))
+    }
+
+    /// Seed the seat watch's exit history for `name` (for tests), so a test can
+    /// build up prior crashes before a healthy run and a crash.
+    #[doc(hidden)]
+    pub fn seed_seat_watch_exits_for_test(&mut self, name: &str, exits: &[u64]) {
+        self.seat_watch.entry_mut(name).watch.seed_exits_for_test(exits);
+    }
+
+    /// Drive the seat watch with the seats and the app window the test supplies
+    /// (for tests). `now` is the injected clock.
+    #[doc(hidden)]
+    pub fn step_seat_watch_for_test(&mut self, seats: crate::seats::Seats, now: u64) {
+        self.seat_source_override = Some(seats);
+        self.step_seat_watch_at(now);
+        self.seat_source_override = None;
     }
 
     /// The `--answer` rules of a window that ended without matching (for
@@ -4499,7 +4534,13 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// is still there (rule 4). Each exit is handled exactly once via the
     /// `handled_app` id plus the draining `take_exit_code` (rule 4).
     pub fn step_seat_watch(&mut self) {
-        let now = epoch_now();
+        self.step_seat_watch_at(epoch_now())
+    }
+
+    /// [`step_seat_watch`](Self::step_seat_watch) with the clock supplied by the
+    /// caller, so a test can drive the watch through a healthy run and a crash
+    /// without waiting. The daemon always uses `epoch_now()`.
+    pub fn step_seat_watch_at(&mut self, now: u64) {
         // Read the seats fresh: `seat add`/`stop`/`remove` can land any time, and
         // the daemon must not restart a seat a person just disabled.
         let seats = self.load_seats();
@@ -4692,6 +4733,9 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Load the seats file (a missing or broken file holds no seats).
     fn load_seats(&self) -> crate::seats::Seats {
+        if let Some(ref override_seats) = self.seat_source_override {
+            return override_seats.clone();
+        }
         match crate::seats::Store::open() {
             Ok(store) => store.load().unwrap_or_default(),
             Err(_) => crate::seats::Seats::default(),
@@ -4745,7 +4789,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// Write the watch state to the instance's socket directory (0600), so a
     /// reload keeps the count. A failed write is non-fatal.
     fn persist_seat_watch(&mut self) {
-        let dir = crate::protocol::socket_dir();
+        let dir = self.seat_watch_dir_override.clone().unwrap_or_else(crate::protocol::socket_dir);
         if let Err(e) = seatwatch::save(&dir, &self.seat_watch) {
             crate::dbg_log(&format!("seatwatch: could not save the watch state: {e}"));
         }
@@ -5219,6 +5263,126 @@ mod tests {
                 assert!(crate::apphost::proto::PROTO_VERSION >= crate::apphost::proto::MIN_COMPAT);
             }
         }
+    }
+
+    /// A fully controllable apphost for the seat-watch unit tests: the test
+    /// decides when an app is alive, dies, and with what code. Exit codes
+    /// survive `remove` (like the real host's bounded exit memory), and a
+    /// deliberate `kill` leaves no code (like the real host).
+    struct SeatTestHost {
+        inner: std::sync::Arc<std::sync::Mutex<SeatTestState>>,
+    }
+    struct SeatTestState {
+        next: u64,
+        alive: HashMap<u64, bool>,
+        exits: HashMap<u64, u32>,
+    }
+    impl SeatTestHost {
+        fn new() -> SeatTestHost {
+            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new() })) }
+        }
+        /// Spawn an app the test controls; returns its id (it starts alive).
+        fn spawn_app(&mut self) -> AppId {
+            let mut st = self.inner.lock().unwrap();
+            st.next += 1;
+            let id = AppId(st.next);
+            st.alive.insert(id.0, true);
+            id
+        }
+        /// A handle the test keeps to drive the app from outside the core.
+        fn ctl(&self) -> std::sync::Arc<std::sync::Mutex<SeatTestState>> {
+            self.inner.clone()
+        }
+    }
+    impl AppHost for SeatTestHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            Ok(self.spawn_app())
+        }
+        fn input(&mut self, _id: AppId, _bytes: &[u8]) {}
+        fn resize(&mut self, _id: AppId, _cols: i32, _rows: i32) {}
+        fn kill(&mut self, id: AppId) {
+            self.inner.lock().unwrap().alive.insert(id.0, false);
+        }
+        fn is_alive(&mut self, id: AppId) -> bool {
+            *self.inner.lock().unwrap().alive.get(&id.0).unwrap_or(&false)
+        }
+        fn take_exit_code(&mut self, id: AppId) -> Option<u32> {
+            self.inner.lock().unwrap().exits.remove(&id.0)
+        }
+        fn snapshot(&self, _id: AppId) -> Option<crate::buffer::CellBuffer> {
+            Some(crate::buffer::CellBuffer::new(4, 2))
+        }
+        fn placements(&self, _id: AppId) -> Vec<crate::kittygfx::Placement> { Vec::new() }
+        fn image_png(&self, _id: AppId, _image_id: u32) -> Option<Vec<u8>> { None }
+        fn list(&self) -> Vec<AppId> {
+            self.inner.lock().unwrap().alive.iter().filter(|(_, a)| **a).map(|(k, _)| AppId(*k)).collect()
+        }
+        fn set_meta(&mut self, _id: AppId, _meta: Vec<u8>) {}
+        fn meta(&self, _id: AppId) -> Option<Vec<u8>> { None }
+        fn remove(&mut self, id: AppId) {
+            // Like the real host: the exit code survives the removal (bounded
+            // memory), a deliberate kill left none.
+            self.inner.lock().unwrap().alive.remove(&id.0);
+        }
+    }
+
+    /// A seat that ran healthily for over ten minutes and then crashes is
+    /// fresh: the give-up count starts over (tsk-cednkh fix round). The seat
+    /// carries four prior exits inside the window, so the crash is the fifth:
+    /// at f0b8bea the alive branch notes the start on EVERY tick, `last_start`
+    /// ends up one second old, the ten-minute reset never fires, and this
+    /// crash gives up (count 5) instead of restarting after 5 s (count 1).
+    #[test]
+    fn a_ten_minute_healthy_run_resets_the_give_up_count() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // Hermetic: the watch persists into the private dir, the seats come
+        // from the override, never from the real config or socket dirs.
+        core.seat_watch_dir_override = Some(dir.clone());
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core.seat_source_override = Some(seats);
+        // The seat's app window, as a launch would have registered it.
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        // Four prior crashes inside the give-up window (relative to t=701:
+        // 701-100=601 s, well inside the 30 min).
+        core.seed_seat_watch_exits_for_test("sleeper", &[100, 200, 300, 400]);
+        // The app runs: step the watch every second for a full ten minutes.
+        for t in 0..=700u64 {
+            core.step_seat_watch_at(t);
+        }
+        // The app dies with code 3 after the healthy run.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(701);
+        // The healthy run reset the count: this is the FIRST exit again, so
+        // the restart comes after the first delay (5 s) and the count is 1.
+        assert_eq!(
+            core.seat_watch_for_test("sleeper"),
+            Some((Some(706), 1)),
+            "a seat that ran 700 s must be fresh: the crash restarts after 5 s with count 1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

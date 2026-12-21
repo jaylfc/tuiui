@@ -105,6 +105,15 @@ impl SeatWatch {
     pub fn exit_count(&self) -> usize {
         self.exits.len()
     }
+
+    /// Seed the exit history directly (for tests only): sets the counted exits
+    /// without running the give-up logic, so a test can build up prior crashes
+    /// before a healthy run and a crash.
+    #[doc(hidden)]
+    pub fn seed_exits_for_test(&mut self, exits: &[u64]) {
+        self.exits.clear();
+        self.exits.extend_from_slice(exits);
+    }
 }
 
 /// The daemon-side watch state for one seat: the pure rules plus what the
