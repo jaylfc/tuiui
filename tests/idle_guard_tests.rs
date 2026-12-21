@@ -134,13 +134,23 @@ fn parse_ps_time(s: &str, pid: u32) -> f64 {
     let (h, m, sec) = match parts.len() {
         2 => (
             0.0,
-            parts[0].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} minute unparsable: {e}")),
-            parts[1].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} second unparsable: {e}")),
+            parts[0]
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("ps cputime {s:?} minute unparsable: {e}")),
+            parts[1]
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("ps cputime {s:?} second unparsable: {e}")),
         ),
         3 => (
-            parts[0].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} hour unparsable: {e}")),
-            parts[1].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} minute unparsable: {e}")),
-            parts[2].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} second unparsable: {e}")),
+            parts[0]
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("ps cputime {s:?} hour unparsable: {e}")),
+            parts[1]
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("ps cputime {s:?} minute unparsable: {e}")),
+            parts[2]
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("ps cputime {s:?} second unparsable: {e}")),
         ),
         _ => panic!("ps cputime {s:?} is not [[dd-]hh:]mm:ss[.ff] (process gone?)"),
     };
