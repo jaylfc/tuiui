@@ -528,3 +528,68 @@ fn an_ordinary_app_that_exits_while_detached_is_not_relaunched() {
     std::thread::sleep(Duration::from_millis(8000));
     assert_eq!(marker_lines(&r, "plain.marker"), 1, "a non-seat app must never be relaunched");
 }
+
+// MUST FIX 2 (review 12750): the watch state is saved on every daemon tick
+// regardless of whether it changed, so while a seat lives the daemon writes and
+// fsyncs the state file once a second for as long as the seat lives. After the
+// fix the state is saved only when it changed: the file stops being replaced
+// during a healthy run (mtime and inode stay put), and the seat still restarts
+// after a crash.
+#[test]
+fn a_live_seat_stops_rewriting_the_watch_state() {
+    let r = Root::new("w2");
+    r.ok("a", &[
+        "seat", "add", "sleeper", "--cwd", &r.path("w1"), "--", "sh", "-c", "sleep 100000",
+    ]);
+    r.ok("a", &["start"]);
+    // Wait for the seat to be up, then for the first writes to land.
+    assert!(
+        wait_until(Duration::from_secs(15), || r.names("a").contains(&"sleeper".to_string())),
+        "the seat did not start"
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+
+    let state = r.dir.join("a").join("seatwatch.toml");
+    let first = std::fs::metadata(&state)
+        .unwrap_or_else(|e| panic!("seatwatch.toml must exist while the seat lives: {e}"));
+    let first_mtime = first.modified().expect("mtime");
+    let first_inode = inode_of(&first);
+
+    // The seat lives for 100 s; watch well past the old one-write-a-second rate.
+    std::thread::sleep(Duration::from_millis(6000));
+    let second = std::fs::metadata(&state).expect("seatwatch.toml still exists");
+    let second_mtime = second.modified().expect("mtime");
+    let second_inode = inode_of(&second);
+    assert_eq!(
+        first_inode, second_inode,
+        "seatwatch.toml was replaced; the state must be saved only when it changed"
+    );
+    let drift = second_mtime
+        .duration_since(first_mtime)
+        .unwrap_or_default()
+        .as_millis();
+    assert!(
+        drift <= 1500,
+        "seatwatch.toml was rewritten during the healthy run: mtime drift {drift} ms over ~6 s"
+    );
+
+    // The watch still works: a crashing seat restarts (the script writes a
+    // marker on every run, so a restart appends a line). `seat add` only saves;
+    // `seat start` launches it. The healthy seat keeps running, so the two are
+    // watched side by side.
+    r.ok("a", &[
+        "seat", "add", "crashy", "--cwd", &r.path("w1"), "--", "sh", "-c",
+        "echo run >> cr.marker; sleep 1; exit 3; sleep 300",
+    ]);
+    r.ok("a", &["seat", "start", "crashy"]);
+    assert!(
+        wait_until(Duration::from_secs(25), || marker_lines(&r, "cr.marker") >= 2),
+        "the crashed seat was not relaunched; marker has {}",
+        marker_lines(&r, "cr.marker")
+    );
+}
+
+fn inode_of(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}

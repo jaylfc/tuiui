@@ -650,6 +650,19 @@ pub struct SessionCore {
     /// so a unit test never touches the live daemon's file. Always `None` in the
     /// daemon (it persists to `socket_dir()`).
     seat_watch_dir_override: Option<std::path::PathBuf>,
+    /// The seat-watch state as it was last written to disk (tsk-cednkh fix
+    /// round, review 12750 MUST FIX 2). The daemon writes `seatwatch.toml` only
+    /// when the serialized state differs from this, so a seat that merely runs
+    /// causes no disk write. `None` until the first write (forces one).
+    last_saved_watch: Option<crate::seatwatch::SeatWatchState>,
+    /// The seats file as it was last read, with the read second (tsk-cednkh fix
+    /// round, review 12750 MUST FIX 2). The seat watch reads `seats.toml` at most
+    /// once a second, shared by [`load_seats`](Self::load_seats) and
+    /// [`seat_watch_needs_tick`](Self::seat_watch_needs_tick), instead of once
+    /// per call. `None` until the first read. A `RefCell` because the cache is
+    /// refreshed from `&self` readers (`seat_watch_needs_tick`); `SessionCore` is
+    /// never required to be `Send` (nothing moves it across a thread).
+    seats_cache: std::cell::RefCell<Option<(u64, crate::seats::Seats)>>,
 }
 
 impl SessionCore {
@@ -732,6 +745,8 @@ impl SessionCore {
             seat_watch: SeatWatchState::default(),
             seat_source_override: None,
             seat_watch_dir_override: None,
+            last_saved_watch: None,
+            seats_cache: std::cell::RefCell::new(None),
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -4541,9 +4556,10 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// caller, so a test can drive the watch through a healthy run and a crash
     /// without waiting. The daemon always uses `epoch_now()`.
     pub fn step_seat_watch_at(&mut self, now: u64) {
-        // Read the seats fresh: `seat add`/`stop`/`remove` can land any time, and
+        // Read the seats (at most once a second; a person's `seat add`/`stop`/
+        // `remove` lands within the same second, review 12750 MUST FIX 2), and
         // the daemon must not restart a seat a person just disabled.
-        let seats = self.load_seats();
+        let seats = self.seats_for_watch(now);
         let scope = crate::seats::Scope::current();
         let enabled: Vec<crate::seats::Seat> =
             seats.seats.into_iter().filter(|s| scope.owns(s) && s.enabled).collect();
@@ -4635,10 +4651,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// waiting for its time. (Rule 1, robust reading: a death between ticks must
     /// still wake the loop, so an unhandled window counts, alive or dead.)
     pub fn seat_watch_needs_tick(&self) -> bool {
-        let seats = match crate::seats::Store::open() {
-            Ok(store) => store.load().unwrap_or_default(),
-            Err(_) => crate::seats::Seats::default(),
-        };
+        let seats = self.seats_for_watch(epoch_now());
         let scope = crate::seats::Scope::current();
         // Any pending restart that is due or waiting?
         if seats.seats.iter().any(|s| {
@@ -4735,7 +4748,9 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
-    /// Load the seats file (a missing or broken file holds no seats).
+    /// Load the seats file fresh (a missing or broken file holds no seats).
+    /// Used by the non-hot callers (the kill paths) that must not act on a
+    /// stale seat list. A test override (`seat_source_override`) always wins.
     fn load_seats(&self) -> crate::seats::Seats {
         if let Some(ref override_seats) = self.seat_source_override {
             return override_seats.clone();
@@ -4744,6 +4759,31 @@ or a remote-side error — its authorized_keys was left untouched)",
             Ok(store) => store.load().unwrap_or_default(),
             Err(_) => crate::seats::Seats::default(),
         }
+    }
+
+    /// The seats file for the seat watch's hot path, read at most once a second
+    /// (tsk-cednkh fix round, review 12750 MUST FIX 2). [`step_seat_watch_at`]
+    /// and [`seat_watch_needs_tick`] both need the seats every tick; without
+    /// this they each read `seats.toml`, so a running seat cost two reads a
+    /// second. A test override always wins, uncached. The cache is a `RefCell`
+    /// so the `&self` reader (`seat_watch_needs_tick`) can refresh it; the
+    /// borrow is dropped before the fresh read and the store, so there is no
+    /// nested borrow.
+    fn seats_for_watch(&self, now: u64) -> crate::seats::Seats {
+        if let Some(ref override_seats) = self.seat_source_override {
+            return override_seats.clone();
+        }
+        {
+            let cache = self.seats_cache.borrow();
+            if let Some((at, seats)) = cache.as_ref() {
+                if now.saturating_sub(*at) < 1 {
+                    return seats.clone();
+                }
+            }
+        }
+        let seats = self.load_seats();
+        *self.seats_cache.borrow_mut() = Some((now, seats.clone()));
+        seats
     }
 
     /// Disable the saved seat an app window stands for, so a deliberate kill is
@@ -4791,12 +4831,22 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 
     /// Write the watch state to the instance's socket directory (0600), so a
-    /// reload keeps the count. A failed write is non-fatal.
+    /// reload keeps the count. A failed write is non-fatal. Saved only when the
+    /// state changed (tsk-cednkh fix round, review 12750 MUST FIX 2): while any
+    /// enabled seat runs, `step_seat_watch` ends here every tick, and writing
+    /// and fsyncing unconditionally was one disk write a second for as long as
+    /// the seat lived. The cache is updated only on a successful write, so a
+    /// failed write retries next tick.
     fn persist_seat_watch(&mut self) {
+        if self.last_saved_watch.as_ref() == Some(&self.seat_watch) {
+            return;
+        }
         let dir = self.seat_watch_dir_override.clone().unwrap_or_else(crate::protocol::socket_dir);
         if let Err(e) = seatwatch::save(&dir, &self.seat_watch) {
             crate::dbg_log(&format!("seatwatch: could not save the watch state: {e}"));
+            return;
         }
+        self.last_saved_watch = Some(self.seat_watch.clone());
     }
 
     /// The focused app's content rect IFF that app currently captures the
