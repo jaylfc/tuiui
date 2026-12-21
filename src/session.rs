@@ -1307,6 +1307,7 @@ impl SessionCore {
             }
             self.wm.rename_window(id, label);
         }
+        self.pump_respawns();
         self.pump_claude_renames();
         self.pump_auto_answers();
     }
@@ -1336,6 +1337,19 @@ impl SessionCore {
             // never lands here, so it does not count as the person typing.
             let person_typed = self.last_app_input.contains_key(&aid);
             let grid = self.apphost.snapshot(aid);
+            // Restart race guard (tsk-cwqmjh review 13185 must-fix 2): the
+            // reader thread can apply `Respawned` AND the new run's first frame
+            // between `pump_respawns()` and this pump, so the snapshot above may
+            // already show the NEW run while the old rule is still armed. Drain
+            // the respawn flag HERE, after the snapshot: the reader applies
+            // `Respawned` before that frame, so if the snapshot shows the new
+            // run the flag is already set. On true, end this window's rules (as
+            // `pump_respawns` does) and skip matching, so nothing is sent into
+            // the new program.
+            if self.apphost.take_respawned(aid) {
+                self.handle_respawn(win, aid);
+                continue;
+            }
             // A scrolled-back view shows history, not the live program: the
             // rule never matches from it (and stays reset), so a person reading
             // backscroll cannot trigger an answer for a prompt they are not on.
@@ -1368,6 +1382,70 @@ impl SessionCore {
             }
             if !finished.is_empty() {
                 self.auto_unmatched.entry(win).or_default().extend(finished);
+            }
+        }
+    }
+
+    /// End the pending `--answer` rules and note a new seat start for any window
+    /// whose app's child was replaced in place (`respawn` / `tuiui restart`)
+    /// since the last pump (tsk-cwqmjh item 1). A respawn keeps the SAME
+    /// `AppId`, so neither the seat watch's new-app-id branch nor `reap_dead`
+    /// notices the run changed; without this a rule armed for the old run could
+    /// fire into the new one. For each such window: the unfired rules move to
+    /// `answers_unmatched` (they belong to the run that is gone, listed like a
+    /// cancel or expiry so `tuiui ps` reports them) and, if the window stands for
+    /// an enabled owned seat, the seat watch notes a new start (clearing a give-up
+    /// and a pending restart, exactly as a fresh launch would). Called from the
+    /// daemon's frame loop and the client loop, BEFORE `pump_auto_answers`, so a
+    /// respawn that lands between two answer pumps still ends the rules before
+    /// the next step can match text from the new run.
+    pub fn pump_respawns(&mut self) {
+        // Windows whose app respawned: drain the host's per-app flag first.
+        let respawned: Vec<(WindowId, crate::apphost::AppId)> = self
+            .contents
+            .iter()
+            .filter_map(|(w, c)| matches!(c, WinContent::App(_)).then_some((*w, c)))
+            .filter_map(|(w, c)| match c {
+                WinContent::App(a) => Some((w, *a)),
+                _ => None,
+            })
+            .filter(|(_, aid)| self.apphost.take_respawned(*aid))
+            .collect();
+        for (win, aid) in respawned {
+            self.handle_respawn(win, aid);
+        }
+    }
+
+    /// End one window's pending `--answer` rules into `answers_unmatched` and
+    /// note a new seat start when the window stands for an enabled owned seat.
+    /// Shared by [`Self::pump_respawns`] (the periodic drain) and
+    /// [`Self::pump_auto_answers`] (the race guard: the reader can apply
+    /// `Respawned` + the new run's first frame between the two pumps, so the
+    /// answer pump re-checks the flag AFTER its snapshot and ends the rules
+    /// before it can read the new run's screen; tsk-cwqmjh review 13185).
+    fn handle_respawn(&mut self, win: WindowId, aid: crate::apphost::AppId) {
+        let now = epoch_now();
+        // End the window's pending rules into answers_unmatched.
+        if let Some(rules) = self.auto_answers.remove(&win) {
+            let texts: Vec<String> = rules.iter().filter(|r| !r.fired()).map(|r| r.text().to_string()).collect();
+            if !texts.is_empty() {
+                crate::dbg_log(&format!("autoanswer: respawn ended {} pending rule(s) for window {win:?}: {texts:?}", texts.len()));
+                self.auto_unmatched.entry(win).or_default().extend(texts);
+            }
+        }
+        // Note a new start if the window stands for an enabled owned seat.
+        let seat_name = self.app_keys.get(&win).cloned();
+        if let Some(name) = seat_name {
+            let seats = self.seats_for_watch();
+            let scope = crate::seats::Scope::current();
+            if seats.seats.iter().any(|s| s.name == name && s.enabled && scope.owns(s)) {
+                let entry = self.seat_watch.entry_mut(&name);
+                entry.watch.note_start(now);
+                entry.clear_restart();
+                entry.running = true;
+                entry.running_app = Some(aid.0);
+                entry.handled_app = None;
+                self.persist_seat_watch();
             }
         }
     }
@@ -6600,6 +6678,10 @@ mod tests {
         scroll: HashMap<AppId, u32>,
         /// Bytes sent to each app (the keys a fired rule would type).
         sent: HashMap<AppId, Vec<u8>>,
+        /// Whether each app's child was replaced in place since the last drain
+        /// (tsk-cwqmjh review 13185: the answer pump must see this AFTER the
+        /// snapshot, so a respawn racing the pump cannot fire a stale rule).
+        respawned: HashMap<AppId, bool>,
     }
 
     /// A fake `AppHost` whose screen and scroll offset the test controls.
@@ -6644,6 +6726,18 @@ mod tests {
         fn meta(&self, id: AppId) -> Option<Vec<u8>> { self.meta.get(&id).cloned() }
         fn remove(&mut self, id: AppId) { self.apps.retain(|a| *a != id); }
         fn scroll_offset(&self, id: AppId) -> u32 { *self.state.lock().unwrap().scroll.get(&id).unwrap_or(&0) }
+        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>) -> std::io::Result<Option<u32>> {
+            // Same AppId, new child: remember the swap so the answer pump can
+            // see it (tsk-cwqmjh review 13185).
+            self.state.lock().unwrap().respawned.insert(id, true);
+            Ok(Some(4242))
+        }
+        fn take_respawned(&mut self, id: AppId) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let was = st.respawned.get(&id).copied().unwrap_or(false);
+            st.respawned.insert(id, false);
+            was
+        }
     }
 
     /// A 3-row screen whose last row is `text` (the prompt line).
@@ -6691,6 +6785,49 @@ mod tests {
         std::thread::sleep(crate::autoanswer::MIN_STABLE);
         core.pump_auto_answers();
         assert!(!state.lock().unwrap().sent.is_empty(), "after scrolling back to live, two stable reads must fire");
+    }
+
+    /// tsk-cwqmjh review 13185 must-fix 2 (RED): the restart race. The remote
+    /// reader can apply `Respawned` AND the new run's first `Frame` between
+    /// `pump_respawns()` and `pump_auto_answers()`, so the answer pump reads the
+    /// NEW run's screen while the OLD rule is still armed. If the new run shows
+    /// the same prompt (seen >= MIN_STABLE earlier), the old rule fires into the
+    /// new program. Fix: inside `pump_auto_answers`, per app, take the snapshot
+    /// FIRST and THEN check `take_respawned`; on true, end that window's rules
+    /// (as `pump_respawns` does) and send nothing. On 3411e67 the rule fires.
+    #[test]
+    fn a_respawn_racing_the_answer_pump_ends_the_rule_and_sends_nothing() {
+        let (state, mut fake) = FakeAppHost::new();
+        let id = fake.add();
+        fake_screen(&state, id, "Proceed? Yes");
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(fake));
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(id));
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+
+        // t0: the rule sees the prompt for the first time (seen = now).
+        core.pump_auto_answers();
+        assert!(state.lock().unwrap().sent.is_empty(), "one read alone must not fire");
+        std::thread::sleep(crate::autoanswer::MIN_STABLE);
+
+        // Between pumps the app respawns AND the new run shows the SAME prompt.
+        // The reader applied Respawned before this Frame, so the flag is set and
+        // the snapshot is the new run's screen.
+        assert!(core.apphost.respawn(id, None, None, None).is_ok());
+        fake_screen(&state, id, "Proceed? Yes");
+
+        // One pump step: snapshot first, then take_respawned. The old rule must
+        // end (listed unmatched) and NOTHING may be sent into the new run.
+        core.pump_auto_answers();
+        assert_eq!(core.auto_answers_for_test(win), 0, "the respawn must end the window's pending rule");
+        assert_eq!(core.auto_unmatched_for_test(win), &["Yes".to_string()], "the ended rule is listed as unmatched");
+        assert!(state.lock().unwrap().sent.is_empty(), "a respawned run must not receive the old run's answer");
     }
 
     /// Item 2: a CLICK on an app's content area is the person taking over, so
@@ -6742,6 +6879,130 @@ mod tests {
         core.apply(ClientMsg::MouseDown(Point::new(10, 2)));
         core.pump_auto_answers();
         assert!(core.auto_answers_for_test(win) > 0, "a titlebar click must not end the rule");
+    }
+
+    /// A fake app host whose respawn the test drives, like the real apphost: the
+    /// child is swapped under the SAME `AppId`, and the host remembers that the
+    /// app respawned (the daemon drains it via `take_respawned`, tsk-cwqmjh).
+    struct RespawnTestHost {
+        state: std::sync::Arc<std::sync::Mutex<RespawnTestState>>,
+        next: u64,
+    }
+    #[derive(Default)]
+    struct RespawnTestState {
+        alive: HashMap<u64, bool>,
+        respawned: HashMap<u64, bool>,
+    }
+    impl RespawnTestHost {
+        fn spawn_app(&mut self) -> AppId {
+            let id = AppId(self.next);
+            self.next += 1;
+            self.state.lock().unwrap().alive.insert(id.0, true);
+            id
+        }
+        /// The handle the test keeps to drive the app from outside the core.
+        fn ctl(&self) -> std::sync::Arc<std::sync::Mutex<RespawnTestState>> {
+            std::sync::Arc::clone(&self.state)
+        }
+    }
+    impl AppHost for RespawnTestHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            Ok(self.spawn_app())
+        }
+        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>) -> std::io::Result<Option<u32>> {
+            // Same AppId, new child: remember the swap so the daemon can drain it.
+            self.state.lock().unwrap().respawned.insert(id.0, true);
+            Ok(Some(4242))
+        }
+        fn take_respawned(&mut self, id: AppId) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let was = st.respawned.get(&id.0).copied().unwrap_or(false);
+            st.respawned.insert(id.0, false);
+            was
+        }
+        fn input(&mut self, _id: AppId, _bytes: &[u8]) {}
+        fn resize(&mut self, _id: AppId, _cols: i32, _rows: i32) {}
+        fn kill(&mut self, id: AppId) {
+            self.state.lock().unwrap().alive.insert(id.0, false);
+        }
+        fn is_alive(&mut self, id: AppId) -> bool {
+            *self.state.lock().unwrap().alive.get(&id.0).unwrap_or(&false)
+        }
+        fn snapshot(&self, _id: AppId) -> Option<crate::buffer::CellBuffer> {
+            Some(crate::buffer::CellBuffer::new(4, 2))
+        }
+        fn placements(&self, _id: AppId) -> Vec<crate::kittygfx::Placement> {
+            Vec::new()
+        }
+        fn image_png(&self, _id: AppId, _image_id: u32) -> Option<Vec<u8>> {
+            None
+        }
+        fn list(&self) -> Vec<AppId> {
+            self.state.lock().unwrap().alive.iter().filter(|(_, a)| **a).map(|(k, _)| AppId(*k)).collect()
+        }
+        fn set_meta(&mut self, _id: AppId, _meta: Vec<u8>) {}
+        fn meta(&self, _id: AppId) -> Option<Vec<u8>> {
+            None
+        }
+        fn remove(&mut self, id: AppId) {
+            self.state.lock().unwrap().alive.remove(&id.0);
+        }
+    }
+
+    /// tsk-cwqmjh item 1 (daemon side, RED): when the app the window stands for
+    /// respawns, the daemon ends that window's pending `--answer` rules into
+    /// `answers_unmatched` (they belong to the run that is gone) and notes a new
+    /// start in the seat watch, so a stale answer cannot fire into the new run.
+    /// On the old head the rules stay pending (the daemon never sees the swap).
+    #[test]
+    fn a_respawn_ends_the_pending_rules_and_notes_a_seat_start() {
+        let mut host = RespawnTestHost { state: std::sync::Arc::new(std::sync::Mutex::new(RespawnTestState::default())), next: 1 };
+        let id = host.spawn_app();
+        let ctl = host.ctl();
+        let dir = std::env::temp_dir().join(format!("cwqmjh-respawn-{}-{}", std::process::id(), id.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "bot".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(id));
+        core.app_keys.insert(win, "bot".into());
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+
+        // The apphost swaps the child under the same AppId.
+        assert!(core.apphost.respawn(id, None, None, None).is_ok(), "the fake host must accept the respawn");
+        assert!(ctl.lock().unwrap().respawned[&id.0]);
+
+        // The daemon pumps the swap. On the old head this does nothing: the rule
+        // stays pending (the assertion below fails). With the fix the rule ends
+        // into answers_unmatched and the seat watch notes a new start.
+        core.pump_respawns();
+        assert_eq!(core.auto_answers_for_test(win), 0, "a respawn must end the window's pending answer rules");
+        assert_eq!(core.auto_unmatched_for_test(win), &["Yes".to_string()], "the ended rule is listed as unmatched");
+        assert!(
+            core.seat_watch_running_for_test("bot"),
+            "a respawn notes a new start in the seat watch (the 4596 item)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Item 6: after a reload, `restore_windows_from_host` restores each app's

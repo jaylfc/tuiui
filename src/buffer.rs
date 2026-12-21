@@ -1,12 +1,30 @@
 use crate::cell::{Cell, Rgba};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct CellBuffer { w: i32, h: i32, cells: Vec<Cell> }
+pub struct CellBuffer {
+    w: i32,
+    h: i32,
+    cells: Vec<Cell>,
+    /// Cell indices of wide-char SPACER columns (the second column of a wide
+    /// char, which the app never wrote and the emulator fills). Apphost proto
+    /// v10 (tsk-cwqmjh item 2): the app server marks them so a reader can skip
+    /// them instead of reading them as spaces (a CJK prompt's words then match
+    /// as one row). Sparse and sorted (review 13185): a dense Vec<bool> of
+    /// w*h added ~6 bytes per cell to EVERY frame; this is `#[serde(default,
+    /// skip_serializing_if = "Vec::is_empty")]`, so a frame with no wide char
+    /// carries no key at all and an older apphost omitting it reads as "no
+    /// spacers" (every column is text), the old behaviour. Indices stay sorted
+    /// so `is_spacer` is a binary search; `mark_spacer` keeps the order and
+    /// drops duplicates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spacers: Vec<u32>,
+}
 
 impl CellBuffer {
     pub fn new(w: i32, h: i32) -> Self {
         let (w, h) = (w.max(0), h.max(0));
-        Self { w, h, cells: vec![Cell::default(); (w * h) as usize] }
+        let n = (w * h) as usize;
+        Self { w, h, cells: vec![Cell::default(); n], spacers: Vec::new() }
     }
     pub fn width(&self) -> i32 { self.w }
     pub fn height(&self) -> i32 { self.h }
@@ -21,5 +39,23 @@ impl CellBuffer {
         for (i, ch) in s.chars().enumerate() {
             self.set(x + i as i32, y, Cell { ch, fg, bg, attrs: Default::default() });
         }
+    }
+    /// Mark column `x` of row `y` a wide-char spacer (the app never wrote it).
+    /// Out-of-range marks are ignored. Keeps `spacers` sorted and duplicate-free
+    /// so `is_spacer` can binary-search.
+    pub fn mark_spacer(&mut self, x: i32, y: i32) {
+        if let Some(i) = self.idx(x, y) {
+            let i = i as u32;
+            match self.spacers.binary_search(&i) {
+                Ok(_) => {}
+                Err(pos) => self.spacers.insert(pos, i),
+            }
+        }
+    }
+    /// Whether column `x` of row `y` is a wide-char spacer (out of range: no).
+    /// Binary search over the sorted sparse marks.
+    pub fn is_spacer(&self, x: i32, y: i32) -> bool {
+        self.idx(x, y)
+            .is_some_and(|i| self.spacers.binary_search(&(i as u32)).is_ok())
     }
 }

@@ -39,12 +39,19 @@ pub struct LocalAppHost {
     /// code (see [`EXIT_MEMORY_CAP`]). Deliberate stops (`kill`) store nothing.
     /// Insertion order is the exit order; the front is the earliest exit.
     exits: VecDeque<(AppId, u32)>,
+    /// How many times each app's child was replaced in place (`respawn`), so
+    /// the server can broadcast a `Respawned` to every connection and each
+    /// connection can tell whether it has seen the latest run (tsk-cwqmjh
+    /// item 1). Monotonic per app, like the bell / clipboard counters; reset
+    /// only when the app's entry is dropped. A `respawn` keeps the `AppId`, so
+    /// this is how the daemon learns the run behind a window changed.
+    respawns: HashMap<AppId, u64>,
     next: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), next: 1 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
@@ -84,6 +91,14 @@ impl LocalAppHost {
     /// Total bell rings since spawn (monotonic; for per-frontend bookkeeping).
     pub fn bell_total(&self, id: AppId) -> u64 {
         self.apps.get(&id).map(|a| a.bell_total()).unwrap_or(0)
+    }
+
+    /// How many times the app's child was replaced in place (`respawn`), since
+    /// the app was spawned (monotonic; for per-frontend bookkeeping, tsk-cwqmjh
+    /// item 1). The server broadcasts a `Respawned` when this rises; 0 for an
+    /// app that never respawned or is unknown.
+    pub fn respawn_total(&self, id: AppId) -> u64 {
+        self.respawns.get(&id).copied().unwrap_or(0)
     }
 
     /// Latest OSC-52 store + its sequence number (monotonic, never drained).
@@ -154,6 +169,12 @@ impl AppHost for LocalAppHost {
         // touched, so the daemon's window survives.
         let old = self.apps.insert(id, new_app);
         self.cmds.insert(id, (cmd, args));
+        // Note the run change so the server broadcasts a `Respawned` to every
+        // connection and each frontend can end its pending `--answer` rules
+        // (tsk-cwqmjh item 1). Monotonic per app, like the bell / clipboard
+        // counters; only bumped on a SUCCESSFUL swap (this runs after the new
+        // child spawned, so a failed respawn never bumps it).
+        *self.respawns.entry(id).or_insert(0) += 1;
         let eff = cwd.or_else(dirs::home_dir);
         if let Some(d) = eff {
             self.cwds.insert(id, d.to_string_lossy().into_owned());
@@ -266,6 +287,7 @@ impl AppHost for LocalAppHost {
         self.meta.remove(&id);
         self.cmds.remove(&id);
         self.cwds.remove(&id);
+        self.respawns.remove(&id);
     }
 
     fn pid(&self, id: AppId) -> Option<u32> {

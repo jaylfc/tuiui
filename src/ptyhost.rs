@@ -356,6 +356,13 @@ impl AppInstance {
                         },
                     },
                 );
+                // tsk-cwqmjh item 2: mark the wide-char spacer cells (the second
+                // column of a wide char, which the app never wrote) so a reader
+                // skips them instead of reading them as spaces. The same flag
+                // pair `read_text` skips; a real char cell never carries it.
+                if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    buf.mark_spacer(x as i32, y);
+                }
             }
         }
         buf
