@@ -291,9 +291,13 @@ Per platform (chosen automatically):
 
 - **Linux / WSL with systemd** → two `systemctl --user` units: `tuiui-apphost.service`
   and `tuiui-seats.service`, which runs `tuiui start` once. They start **at boot** when
-  lingering is on for your user; `service install` and `service status` check that and
-  name the missing step, `loginctl enable-linger <user>`. tuiui never runs it for you.
-  Without lingering they start at your first login and end at your last logout.
+  lingering is on for your user, and `service install` turns it on if it is off
+  (`loginctl --no-ask-password enable-linger <uid>`, never with sudo). Lingering keeps your
+  user services, not only tuiui's, running after you log out. `service uninstall` turns
+  it off only if tuiui turned it on. If the system refuses, the install still succeeds
+  and prints the command to run, `loginctl enable-linger <user>`; `service status` shows
+  where you stand. An update never turns lingering on. Without lingering the units start
+  at your first login and end at your last logout.
 - **macOS** → two launchd **LaunchAgents** in `~/Library/LaunchAgents`
   (`co.uk.janlabs.tuiui-apphost` and `co.uk.janlabs.tuiui-seats`). They start **when you
   log in**, not at boot. Because they run inside your GUI login session, the apphost gets
