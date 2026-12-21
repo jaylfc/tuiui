@@ -4974,9 +4974,18 @@ or a remote-side error — its authorized_keys was left untouched)",
                 }
             }
         }
-        let seats = self.load_seats();
-        *self.seats_cache.borrow_mut() = Some((stat, seats.clone()));
-        seats
+        match self.load_seats_checked() {
+            // A read that FAILED (a stat that succeeded but a read, open or
+            // parse error) is answered empty for this tick but NOT cached:
+            // caching it froze the watch on "no seats" for as long as the
+            // file kept that stat (tsk-cednkh final review item C). A
+            // missing file is `Ok(empty)` and caches as before (item 6).
+            Ok(seats) => {
+                *self.seats_cache.borrow_mut() = Some((stat, seats.clone()));
+                seats
+            }
+            Err(_) => crate::seats::Seats::default(),
+        }
     }
 
     /// Disable the saved seat an app window stands for, so a deliberate kill is
@@ -6366,6 +6375,52 @@ mod tests {
             core.seats_for_watch().seats.len(),
             2,
             "a change within the same second must be picked up, not served stale"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item C) A seats read that FAILS must not be
+    /// cached as an empty list. Pre-fix, `seats_for_watch` cached whatever
+    /// `load_seats` returned, and `load_seats` swallowed a read or parse error
+    /// into an empty list, so one transient failure (a file being replaced, a
+    /// momentary EACCES) froze the watch on "no seats" until the file's stat
+    /// changed again: an enabled seat would look disabled and never restart.
+    /// The watch must tell "no file" (empty, cacheable) from "could not read"
+    /// (an error, NOT cached, retried next tick).
+    #[test]
+    fn a_failed_seats_read_is_not_cached_as_empty() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-readfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        let good = "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n";
+        std::fs::write(&seats_file, good).unwrap();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+        // A healthy read populates the cache with the one seat.
+        assert_eq!(core.seats_for_watch().seats.len(), 1);
+        // A read that fails (a corrupt file) answers empty for THIS tick ...
+        std::fs::write(&seats_file, "not toml at all {{{").unwrap();
+        assert!(core.seats_for_watch().seats.is_empty());
+        // ... but it must NOT replace the cache with an empty list. Pre-fix,
+        // `seats_for_watch` cached whatever `load_seats` returned, and
+        // `load_seats` swallowed the parse error into an empty list, so the
+        // watch froze on "no seats" for as long as the file kept that stat.
+        {
+            let cache = core.seats_cache.borrow();
+            if let Some((_, cached)) = cache.as_ref() {
+                assert!(
+                    !cached.seats.is_empty(),
+                    "a failed read must not cache an empty seat list"
+                );
+            }
+        }
+        // The file is repaired; the watch must see the seat again.
+        std::fs::write(&seats_file, good).unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            1,
+            "a failed read must not be cached: the repaired file must be seen again"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
