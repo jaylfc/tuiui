@@ -67,32 +67,82 @@ impl Drop for Servers {
     }
 }
 
-/// Cumulative CPU time of `pid` in seconds, read with `ps -o time=` so it works
-/// on Linux and macOS alike (no `/proc`, no silent skip on macOS).
+/// Cumulative CPU time of `pid` in seconds.
+///
+/// On Linux this reads `utime` + `stime` from `/proc/<pid>/stat` (fields 14 and
+/// 15, after the last `)` of the comm field) and divides by the clock tick, so
+/// the 3 s window has millisecond resolution. procps `ps -o time=` prints whole
+/// seconds there, which would make the window flaky (a server crossing a second
+/// boundary reads 33%, a 30% spin can read 0%). On macOS, which has no `/proc`,
+/// it falls back to `ps -o time=`, which prints fractions there. An empty or
+/// unparsable reading panics (the process is gone), never returns 0 (tuiui-dev
+/// 13149).
 fn cpu_seconds(pid: u32) -> f64 {
-    let out = Command::new("ps")
-        .args(["-o", "time=", "-p", &pid.to_string()])
-        .output()
-        .unwrap_or_else(|e| panic!("ps -o time= -p {pid}: {e}"));
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    parse_ps_time(&s)
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_else(|e| panic!("cannot read /proc/{pid}/stat (process gone?): {e}"));
+        proc_stat_cpu_seconds(&stat, pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "time=", "-p", &pid.to_string()])
+            .output()
+            .unwrap_or_else(|e| panic!("ps -o time= -p {pid}: {e}"));
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        parse_ps_time(&s, pid)
+    }
 }
 
-/// Parse a `ps` cputime field: `[[dd-]hh:]mm:ss[.ff]`. Returns seconds.
-fn parse_ps_time(s: &str) -> f64 {
+/// `utime` + `stime` (fields 14 and 15) from a `/proc/<pid>/stat` line, in
+/// seconds. The comm field (field 2) can contain spaces and parentheses, so the
+/// split is anchored at the LAST `)`. Panics on anything unparsable.
+#[cfg(target_os = "linux")]
+fn proc_stat_cpu_seconds(stat: &str, pid: u32) -> f64 {
+    let close = stat.rfind(')').unwrap_or_else(|| panic!("/proc/{pid}/stat has no ')': {stat:?}"));
+    // Fields after comm start at token 0 = field 3 (state). utime is field 14,
+    // stime field 15, i.e. tokens 11 and 12.
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    let utime: i64 = rest
+        .get(11)
+        .unwrap_or_else(|| panic!("/proc/{pid}/stat has no utime field: {stat:?}"))
+        .parse()
+        .unwrap_or_else(|e| panic!("/proc/{pid}/stat utime unparsable: {e}"));
+    let stime: i64 = rest
+        .get(12)
+        .unwrap_or_else(|| panic!("/proc/{pid}/stat has no stime field: {stat:?}"))
+        .parse()
+        .unwrap_or_else(|e| panic!("/proc/{pid}/stat stime unparsable: {e}"));
+    // SAFETY: sysconf(_SC_CLK_TCK) has no preconditions and cannot fail here.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    assert!(hz > 0, "sysconf(_SC_CLK_TCK) returned {hz}; cannot convert ticks to seconds");
+    (utime + stime) as f64 / hz as f64
+}
+
+/// Parse a `ps` cputime field: `[[dd-]hh:]mm:ss[.ff]`. Returns seconds. An empty
+/// or unparsable field panics (the process is gone), never returns 0.
+#[cfg(not(target_os = "linux"))]
+fn parse_ps_time(s: &str, pid: u32) -> f64 {
     let s = s.trim();
-    if s.is_empty() {
-        return 0.0;
-    }
+    assert!(!s.is_empty(), "ps -o time= -p {pid} returned an empty reading (process gone?)");
     let (days, rest) = match s.split_once('-') {
-        Some((d, r)) => (d.parse::<f64>().unwrap_or(0.0), r),
+        Some((d, r)) => (d.parse::<f64>().unwrap_or_else(|e| panic!("ps cputime day field {d:?} unparsable: {e}")), r),
         None => (0.0, s),
     };
     let parts: Vec<&str> = rest.split(':').collect();
     let (h, m, sec) = match parts.len() {
-        2 => (0.0, parts[0].parse().unwrap_or(0.0), parts[1].parse().unwrap_or(0.0)),
-        3 => (parts[0].parse().unwrap_or(0.0), parts[1].parse().unwrap_or(0.0), parts[2].parse().unwrap_or(0.0)),
-        _ => (0.0, 0.0, 0.0),
+        2 => (
+            0.0,
+            parts[0].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} minute unparsable: {e}")),
+            parts[1].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} second unparsable: {e}")),
+        ),
+        3 => (
+            parts[0].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} hour unparsable: {e}")),
+            parts[1].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} minute unparsable: {e}")),
+            parts[2].parse().unwrap_or_else(|e| panic!("ps cputime {s:?} second unparsable: {e}")),
+        ),
+        _ => panic!("ps cputime {s:?} is not [[dd-]hh:]mm:ss[.ff] (process gone?)"),
     };
     days * 86400.0 + h * 3600.0 + m * 60.0 + sec
 }
