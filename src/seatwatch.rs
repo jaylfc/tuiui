@@ -130,6 +130,13 @@ pub struct SeatWatchEntry {
     /// attach right after it) never counts or restarts the same exit twice.
     /// `None` until an exit is seen.
     pub handled_app: Option<u64>,
+    /// The app id the seat's app is known to be running as (set when the seat
+    /// watch first sees it alive). The start is noted only when this is a NEW
+    /// app id, so a seat that runs for ten minutes keeps its `last_start` and
+    /// the give-up count resets (review 12750 MUST FIX 1). Kept apart from
+    /// `handled_app`: that one is the exit already drained; this one is the
+    /// live program. `None` when no app is known to be running.
+    pub running_app: Option<u64>,
     /// Whether the seat's app is known to be running (set when the seat watch
     /// first sees it, so a dead-but-unhandled exit is distinguishable from a
     /// seat that was never started).

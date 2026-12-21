@@ -4568,15 +4568,19 @@ or a remote-side error — its authorized_keys was left untouched)",
                 let entry = self.seat_watch.entry_mut(&seat.name);
                 let alive = self.apphost.is_alive(aid);
                 if alive {
-                    // A new app id for this seat: it was started (by hand or by a
-                    // restart). Note it so a later give-up is cleared, and so the
-                    // dead app's exit is not confused with this one.
-                    if entry.running && entry.handled_app != Some(aid.0) {
-                        // A different app replaced the old one without an exit we
-                        // saw (e.g. `seat start` while one ran): just track it.
+                    // Note the start only when this is a NEW app id for the
+                    // seat (a start, or a restart): that clears a give-up and
+                    // records the start for the ten-minute reset. A seat that
+                    // simply keeps running is NOT re-noted, or `last_start`
+                    // would stay one tick old and the reset would never fire
+                    // (review 12750 MUST FIX 1). The app id is tracked apart
+                    // from `handled_app` (the drained exit), so the same app
+                    // stepping every tick is seen as one run.
+                    if entry.running_app != Some(aid.0) {
+                        entry.watch.note_start(now);
                     }
-                    entry.watch.note_start(now);
                     entry.running = true;
+                    entry.running_app = Some(aid.0);
                     entry.handled_app = None;
                     continue;
                 }
