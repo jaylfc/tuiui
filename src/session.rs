@@ -645,12 +645,12 @@ pub struct SessionCore {
     /// tick and by `serve_client` (one decision, one state). Persisted in the
     /// instance's socket directory so a reload keeps the count.
     seat_watch: SeatWatchState,
-    /// Test seam (tsk-cednkh fix round): when set, [`load_seats`](Self::load_seats)
+    /// Test seam (tsk-cednkh fix round): when set, [`load_seats_checked`](Self::load_seats_checked)
     /// returns this list instead of reading `seats.toml`, so a unit test can
     /// drive the seat watch without touching the real config or socket
     /// directories. Always `None` in the daemon.
     seat_source_override: Option<crate::seats::Seats>,
-    /// Test seam (tsk-cednkh round-2 item 6): when set, [`load_seats`](Self::load_seats)
+    /// Test seam (tsk-cednkh round-2 item 6): when set, [`load_seats_checked`](Self::load_seats_checked)
     /// reads and parses THIS file instead of the instance's `seats.toml`, and the
     /// freshness cache stats this file, so a unit test can drive the real
     /// read/stat path against a private file without touching the real config
@@ -675,7 +675,7 @@ pub struct SessionCore {
     /// The seats file as it was last read, with the file's stat when it was
     /// read (tsk-cednkh round-2 item 6). The seat watch re-reads `seats.toml`
     /// only when its stat (mtime, length, inode) changed, shared by
-    /// [`load_seats`](Self::load_seats) and [`seat_watch_needs_tick`](Self::seat_watch_needs_tick),
+    /// [`load_seats_checked`](Self::load_seats_checked) and [`seat_watch_needs_tick`](Self::seat_watch_needs_tick),
     /// instead of once per call. This replaces the old one-second time cache:
     /// a healthy run still costs one `stat` per tick instead of a read, but a
     /// clock that jumps backwards or forwards can no longer make the watch
@@ -4916,24 +4916,15 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
-    /// Load the seats file fresh (a missing or broken file holds no seats).
-    /// Used by the non-hot callers (the kill paths) that must not act on a
-    /// stale seat list. A test override (`seat_source_override`) always wins;
-    /// a test file (`seats_file_override`) is read and parsed like the real one.
-    fn load_seats(&self) -> crate::seats::Seats {
-        match self.load_seats_checked() {
-            Ok(seats) => seats,
-            Err(_) => crate::seats::Seats::default(),
-        }
-    }
-
-    /// [`load_seats`](Self::load_seats), but telling "no file" from "could not
-    /// read" (tsk-cednkh final review items B, C and E): a MISSING seats file
+    /// Load the seats file fresh, telling "no file" from "could not read"
+    /// (tsk-cednkh final review items B, C and E): a MISSING seats file
     /// holds no seats and is `Ok(empty)`; a file that cannot be read, statted,
     /// opened or parsed is an `Err`. The kill path must fail closed on the
     /// error (item E, like `tuiui kill-app`), the seat-watch fresh read must
     /// keep its pending restart on the error (item B), and the hot-path cache
-    /// must not cache the error (item C).
+    /// must not cache the error (item C). A test override (`seat_source_override`)
+    /// always wins; a test file (`seats_file_override`) is read and parsed
+    /// like the real one.
     fn load_seats_checked(&self) -> Result<crate::seats::Seats, String> {
         if let Some(ref override_seats) = self.seat_source_override {
             return Ok(override_seats.clone());
@@ -6483,7 +6474,7 @@ mod tests {
             enabled: true,
             instance: None,
         };
-        core.fire_due_restarts(&[seat.clone()], 100);
+        core.fire_due_restarts(std::slice::from_ref(&seat), 100);
         assert_eq!(
             core.seat_watch_for_test("sleeper").unwrap().0,
             Some(100),
