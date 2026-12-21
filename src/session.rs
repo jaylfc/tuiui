@@ -4844,8 +4844,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                         answers: la.answers.clone(),
                         answer_timeout: la.answer_timeout,
                     };
-                    crate::dbg_log(&format!("seatwatch: relaunching seat {}", seat.name));
-                    // Quiet: the seat is logged by name above; the `apply`
+                    // Quiet: the seat is logged by name below; the `apply`
                     // dump would additionally print args and `--answer` rules
                     // on every restart (tsk-cednkh round-2 item 5).
                     self.quiet_apply = true;
@@ -4861,6 +4860,17 @@ or a remote-side error — its authorized_keys was left untouched)",
                         .any(|(w, c)| matches!(c, WinContent::App(aid)
                             if self.app_keys.get(w).map(String::as_str) == Some(seat.name.as_str())
                                 && self.apphost.is_alive(*aid)));
+                    // The same restart event's second half (tsk-cednkh
+                    // round-2 item 14): outcome only, no duplicate wording.
+                    if launched {
+                        crate::dbg_log(&format!("seatwatch: seat {} relaunched", seat.name));
+                    } else {
+                        crate::dbg_log(&format!(
+                            "seatwatch: seat {} relaunch failed; retrying in {}s",
+                            seat.name,
+                            crate::seatwatch::FIRST_DELAY_S
+                        ));
+                    }
                     let entry = self.seat_watch.entry_mut(&name);
                     if launched {
                         entry.watch.note_start(now);

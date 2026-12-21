@@ -616,12 +616,13 @@ fn inode_of(meta: &std::fs::Metadata) -> u64 {
 }
 
 /// The seatwatch relaunch must not dump the whole `Launch` (args AND answers)
-/// into the debug log: `fire_due_restarts` logs "seatwatch: relaunching seat
-/// NAME" itself, and the `apply` dump would additionally print the seat's
-/// `--answer` rules (secret-ish input) on every restart. The initial `seat
-/// start` goes through the control socket and is NOT in scope here, so the
-/// check is scoped to the restart: the `apply Launch` dump must not appear
-/// after the "relaunching seat" line.
+/// into the debug log: `fire_due_restarts` logs the relaunch itself ("seatwatch:
+/// seat NAME relaunched" / "... relaunch failed; retrying in Ns" — the restart
+/// event's outcome half), and the `apply` dump would additionally print the
+/// seat's `--answer` rules (secret-ish input) on every restart. The initial
+/// `seat start` goes through the control socket and is NOT in scope here, so
+/// the check is scoped to the restart: the `apply Launch` dump must not appear
+/// after the outcome line.
 #[test]
 fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
     let r = Root::new("sl");
@@ -639,18 +640,18 @@ fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
         marker_lines(&r, "rel.marker")
     );
     let log = std::fs::read_to_string(r.dir.join("home/tuiui-debug.log")).unwrap_or_default();
-    // The relaunch is logged (by name only)...
+    // The relaunch is logged with its outcome (by name only)...
     assert!(
-        log.contains("seatwatch: relaunching seat secret"),
+        log.contains("seatwatch: seat secret relaunched"),
         "the relaunch must still be logged; log tail:\n{}",
         r.debug_tail("a", 30)
     );
     // ...and the restart path must not dump the whole Launch via `apply`. The
     // initial start (control socket) also dumps it; scope to AFTER the
-    // relaunch. (`autoanswer: pending` is a separate pre-existing log that
+    // outcome line. (`autoanswer: pending` is a separate pre-existing log that
     // fires on every launch, initial and restart; not this item.)
     let after = log
-        .split_once("seatwatch: relaunching seat secret")
+        .split_once("seatwatch: seat secret relaunched")
         .map(|(_, rest)| rest)
         .unwrap_or("");
     assert!(
