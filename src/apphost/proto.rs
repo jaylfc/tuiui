@@ -439,6 +439,52 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_with_no_wide_chars_serializes_without_a_spacers_key() {
+        // tsk-cwqmjh review 13185 must-fix 1: the spacer marks must be sparse and
+        // omitted when empty. A dense Vec<bool> of w*h serialized ~6 bytes per
+        // cell on EVERY frame of EVERY app ("false,"), e.g. +70 KB for a 200x60
+        // screen, even with no wide char on screen. RED on 3411e67: the key is
+        // present with 12000 "false" entries.
+        let grid = crate::buffer::CellBuffer::new(200, 60);
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &HostEvt::Frame {
+            app: 1, grid, placements: vec![], images: vec![], alive: true,
+            mouse: Default::default(), bells: 0, clip: None, title: None,
+            cursor: None, bracketed_paste: false, scroll_offset: 0,
+        }).unwrap();
+        let s = String::from_utf8(buf).unwrap();
+        assert!(!s.contains("spacers"), "a frame with no wide chars must not carry a spacers key");
+    }
+
+    #[test]
+    fn spacer_marks_round_trip_and_an_old_server_buffer_still_equals() {
+        // Sparse marks survive the wire; a buffer deserialized from an old app
+        // server (no key) equals a freshly built one (PartialEq must not care).
+        let mut grid = crate::buffer::CellBuffer::new(8, 2);
+        grid.mark_spacer(1, 0);
+        grid.mark_spacer(3, 1);
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &grid).unwrap();
+        let back: crate::buffer::CellBuffer = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(back, grid, "marks must round-trip");
+        assert!(back.is_spacer(1, 0));
+        assert!(back.is_spacer(3, 1));
+        assert!(!back.is_spacer(0, 0));
+        assert!(!back.is_spacer(2, 0));
+        // An old app server omits the key entirely: serialize a fresh buffer
+        // (empty marks are skipped), strip the key back out defensively, and
+        // deserialize. It must equal the fresh buffer (PartialEq must not care).
+        let fresh = crate::buffer::CellBuffer::new(8, 2);
+        let mut legacy_buf: Vec<u8> = Vec::new();
+        send(&mut legacy_buf, &fresh).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy_buf).contains("spacers"));
+        let mut v: serde_json::Value = serde_json::from_slice(&legacy_buf).unwrap();
+        v.as_object_mut().unwrap().remove("spacers");
+        let old: crate::buffer::CellBuffer = serde_json::from_value(v).unwrap();
+        assert_eq!(old, fresh, "a buffer with no spacers must equal an old-server deserialize");
+    }
+
+    #[test]
     fn frame_round_trips_with_grid() {
         let mut grid = CellBuffer::new(4, 2);
         grid.set(1, 0, Cell { ch: 'X', ..Default::default() });
