@@ -436,11 +436,11 @@ pub fn install(end_daemon: fn()) -> io::Result<()> {
             // A start at boot needs lingering. The line printed below measures
             // it once more and names the command if it is still off.
             let record = linger_record();
-            let done = turn_linger_on(measure_linger(), record.as_deref(), &mut loginctl, &mut measure_linger);
+            let done = turn_linger_on(linger_uid(), measure_linger(), record.as_deref(), &mut loginctl, &mut measure_linger);
             if done != LingerOn::Left {
                 crate::dbg_log(&format!("service: turning lingering on: {done:?}"));
             }
-            for line in done.lines() {
+            for line in done.lines(&user_name()) {
                 println!("tuiui: {line}");
             }
         }
@@ -502,11 +502,11 @@ pub fn uninstall(end_daemon: fn()) -> io::Result<()> {
             end_daemon_without_apphost(end_daemon);
             remove_profile_block()?;
             println!("tuiui: service removed (systemd --user).");
-            let done = turn_linger_off(linger_record().as_deref(), &mut loginctl);
+            let done = turn_linger_off(linger_uid(), linger_record().as_deref(), &mut loginctl);
             if done != LingerOff::Left {
                 crate::dbg_log(&format!("service: turning lingering off: {done:?}"));
             }
-            for line in done.lines() {
+            for line in done.lines(&user_name()) {
                 println!("tuiui: {line}");
             }
         }
@@ -565,7 +565,6 @@ pub fn ensure_started() -> bool {
 
 /// Look at what is installed and running.
 fn measure(backend: Backend) -> io::Result<Facts> {
-    let uid = unsafe { libc::getuid() }.to_string();
     let on_disk = |path: Option<PathBuf>| if path.is_some_and(|p| p.exists()) { Installed::Yes } else { Installed::No };
     let unit = |name: &str| match systemd_unit_path(name) {
         Some(p) if p.exists() => {
@@ -583,7 +582,7 @@ fn measure(backend: Backend) -> io::Result<Facts> {
     };
     Ok(Facts {
         exe: current_exe()?,
-        user: std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| uid.clone()),
+        user: user_name(),
         socket_dir: crate::protocol::socket_dir().display().to_string(),
         running: apphost_answers(),
         apphost,
@@ -659,10 +658,20 @@ fn strip_profile_block(text: &str) -> String {
 
 // ---- lingering, which a start at boot on systemd needs ----
 
-/// `loginctl` without a user name acts on the caller. It never asks for a
+/// The user is always named: without one logind takes the owner of the caller's
+/// session, which under su can be someone else. `loginctl` never asks for a
 /// password here: a refusal is reported with the command to run.
 const LINGER_ON: [&str; 2] = ["--no-ask-password", "enable-linger"];
 const LINGER_OFF: [&str; 2] = ["--no-ask-password", "disable-linger"];
+
+/// Run one of the two commands above for `uid`.
+fn linger_command(
+    [flag, verb]: [&str; 2],
+    uid: u32,
+    run: &mut dyn FnMut(&[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    run(&[flag, verb, &uid.to_string()])
+}
 
 /// What `install` did about lingering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -692,8 +701,9 @@ pub enum LingerOff {
 }
 
 impl LingerOn {
-    /// What `install` prints, before the "starts at boot" line.
-    pub fn lines(&self) -> Vec<String> {
+    /// What `install` prints, before the "starts at boot" line. `user` is named
+    /// in the commands to run.
+    pub fn lines(&self, user: &str) -> Vec<String> {
         const KEEPS: &str = "with lingering your user services keep running after you log out";
         const ONLY: &str = "`tuiui service uninstall` turns lingering off only if tuiui turned it on";
         match self {
@@ -703,12 +713,12 @@ impl LingerOn {
                 format!("turned lingering on: {KEEPS}."),
                 format!(
                     "could not record that ({why}), so `tuiui service uninstall` will leave it on; \
-`loginctl disable-linger` turns it off"
+`loginctl disable-linger {user}` turns it off"
                 ),
             ],
             LingerOn::StillOff(Some(why)) => vec![format!("could not turn lingering on: {why}")],
             LingerOn::StillOff(None) => {
-                vec!["`loginctl enable-linger` reported success, but lingering still measures off.".to_string()]
+                vec![format!("`loginctl enable-linger {user}` reported success, but lingering still measures off.")]
             }
             LingerOn::Unmeasured(why) => vec![format!(
                 "tried to turn lingering on{}; it could not be read afterwards, so `tuiui service uninstall` \
@@ -720,13 +730,13 @@ will leave it as it is.",
 }
 
 impl LingerOff {
-    /// What `uninstall` prints.
-    pub fn lines(&self) -> Vec<String> {
+    /// What `uninstall` prints. `user` as for [`LingerOn::lines`].
+    pub fn lines(&self, user: &str) -> Vec<String> {
         match self {
             LingerOff::Left => Vec::new(),
             LingerOff::TurnedOff => vec!["lingering turned off again (tuiui had turned it on).".to_string()],
             LingerOff::Failed(why) => {
-                vec![format!("could not turn lingering off: {why}; to do it yourself: `loginctl disable-linger`")]
+                vec![format!("could not turn lingering off: {why}; to do it yourself: `loginctl disable-linger {user}`")]
             }
             LingerOff::RecordKept(why) => {
                 vec![format!("lingering turned off, but its record could not be removed: {why}")]
@@ -743,9 +753,10 @@ fn forget_linger(record: &Path) -> io::Result<()> {
     }
 }
 
-/// Turn lingering on if it was measured off, and `record` that tuiui did once a
-/// second measurement says on. `run` is `loginctl`.
+/// Turn lingering on for `uid` if it was measured off, and `record` that tuiui
+/// did once a second measurement says on. `run` is `loginctl`.
 pub fn turn_linger_on(
+    uid: u32,
     before: Option<bool>,
     record: Option<&Path>,
     run: &mut dyn FnMut(&[&str]) -> Result<(), String>,
@@ -757,7 +768,7 @@ pub fn turn_linger_on(
     // Off now, so a record from an earlier install no longer says who turned it on.
     // Best effort: nothing here can do better than try.
     let _ = record.map(forget_linger);
-    let refused = run(&LINGER_ON).err();
+    let refused = linger_command(LINGER_ON, uid, run).err();
     match measure() {
         Some(true) => {
             let written = record
@@ -773,10 +784,10 @@ pub fn turn_linger_on(
     }
 }
 
-/// Turn lingering off if `record` says that tuiui turned it on.
-pub fn turn_linger_off(record: Option<&Path>, run: &mut dyn FnMut(&[&str]) -> Result<(), String>) -> LingerOff {
+/// Turn lingering off for `uid` if `record` says that tuiui turned it on.
+pub fn turn_linger_off(uid: u32, record: Option<&Path>, run: &mut dyn FnMut(&[&str]) -> Result<(), String>) -> LingerOff {
     let Some(record) = record.filter(|p| p.exists()) else { return LingerOff::Left };
-    if let Err(why) = run(&LINGER_OFF) {
+    if let Err(why) = linger_command(LINGER_OFF, uid, run) {
         return LingerOff::Failed(why);
     }
     match forget_linger(record) {
@@ -798,9 +809,19 @@ fn loginctl(args: &[&str]) -> Result<(), String> {
     done.map(drop).ok_or_else(|| format!("`{command}` failed or did not answer"))
 }
 
+/// The user that lingering is measured and set for.
+fn linger_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// Login name for the printed `loginctl` commands, or the uid.
+fn user_name() -> String {
+    std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| linger_uid().to_string())
+}
+
 /// Whether lingering is on for this user; `None` when it could not be read.
 fn measure_linger() -> Option<bool> {
-    let uid = unsafe { libc::getuid() }.to_string();
+    let uid = linger_uid().to_string();
     crate::system::run_capped("loginctl", &["show-user", &uid, "-p", "Linger"], 5).and_then(|out| parse_linger(&out))
 }
 
