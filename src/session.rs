@@ -39,6 +39,11 @@ fn epoch_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// The seats file's stat used as the freshness cache key: `(mtime, length,
+/// inode)` (tsk-cednkh round-2 item 6). Aliased so the cache field stays
+/// readable (clippy `type_complexity`).
+type SeatsFileStat = (std::time::SystemTime, u64, u64);
+
 /// Opaque per-app window state the frontend stashes in the apphost so a fresh
 /// frontend (after `reload` or a crash) can rebuild the window in place.
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
@@ -645,6 +650,12 @@ pub struct SessionCore {
     /// drive the seat watch without touching the real config or socket
     /// directories. Always `None` in the daemon.
     seat_source_override: Option<crate::seats::Seats>,
+    /// Test seam (tsk-cednkh round-2 item 6): when set, [`load_seats`](Self::load_seats)
+    /// reads and parses THIS file instead of the instance's `seats.toml`, and the
+    /// freshness cache stats this file, so a unit test can drive the real
+    /// read/stat path against a private file without touching the real config
+    /// directory. Always `None` in the daemon.
+    seats_file_override: Option<std::path::PathBuf>,
     /// Test seam (tsk-cednkh fix round): when set, [`persist_seat_watch`](Self::persist_seat_watch)
     /// writes the watch state here instead of the instance's socket directory,
     /// so a unit test never touches the live daemon's file. Always `None` in the
@@ -655,14 +666,22 @@ pub struct SessionCore {
     /// when the serialized state differs from this, so a seat that merely runs
     /// causes no disk write. `None` until the first write (forces one).
     last_saved_watch: Option<crate::seatwatch::SeatWatchState>,
-    /// The seats file as it was last read, with the read second (tsk-cednkh fix
-    /// round, review 12750 MUST FIX 2). The seat watch reads `seats.toml` at most
-    /// once a second, shared by [`load_seats`](Self::load_seats) and
-    /// [`seat_watch_needs_tick`](Self::seat_watch_needs_tick), instead of once
-    /// per call. `None` until the first read. A `RefCell` because the cache is
-    /// refreshed from `&self` readers (`seat_watch_needs_tick`); `SessionCore` is
-    /// never required to be `Send` (nothing moves it across a thread).
-    seats_cache: std::cell::RefCell<Option<(u64, crate::seats::Seats)>>,
+    /// The seats file as it was last read, with the file's stat when it was
+    /// read (tsk-cednkh round-2 item 6). The seat watch re-reads `seats.toml`
+    /// only when its stat (mtime, length, inode) changed, shared by
+    /// [`load_seats`](Self::load_seats) and [`seat_watch_needs_tick`](Self::seat_watch_needs_tick),
+    /// instead of once per call. This replaces the old one-second time cache:
+    /// a healthy run still costs one `stat` per tick instead of a read, but a
+    /// clock that jumps backwards or forwards can no longer make the watch
+    /// serve a stale list for up to a second, and a change within the same
+    /// second is picked up on the next tick. `None` until the first read. A
+    /// `RefCell` because the cache is refreshed from `&self` readers
+    /// (`seat_watch_needs_tick`); `SessionCore` is never required to be `Send`.
+    /// The stat is an `Option` so a file that is missing (no stat) caches as
+    /// `None` and is re-read the moment it appears.
+    /// The stat key of the seats freshness cache: `(mtime, length, inode)`, or
+    /// `None` when the file is missing or cannot be statted.
+    seats_cache: std::cell::RefCell<Option<(Option<SeatsFileStat>, crate::seats::Seats)>>,
     /// Suppresses the `apply {:?}` debug dump for one internal `apply` call
     /// (tsk-cednkh round-2 item 5). The seatwatch relaunch path logs the seat
     /// by name itself, and must not additionally dump the whole `Launch` (args
@@ -750,6 +769,7 @@ impl SessionCore {
             switch_to: None,
             seat_watch: SeatWatchState::default(),
             seat_source_override: None,
+            seats_file_override: None,
             seat_watch_dir_override: None,
             last_saved_watch: None,
             seats_cache: std::cell::RefCell::new(None),
@@ -4571,7 +4591,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             _ => return,
         };
         let Some(name) = self.app_keys.get(&win).cloned() else { return };
-        let seats = self.seats_for_watch(now);
+        let seats = self.seats_for_watch();
         let scope = crate::seats::Scope::current();
         if !seats.seats.iter().any(|s| scope.owns(s) && s.enabled && s.name == name) {
             return;
@@ -4643,10 +4663,9 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// caller, so a test can drive the watch through a healthy run and a crash
     /// without waiting. The daemon always uses `epoch_now()`.
     pub fn step_seat_watch_at(&mut self, now: u64) {
-        // Read the seats (at most once a second; a person's `seat add`/`stop`/
-        // `remove` lands within the same second, review 12750 MUST FIX 2), and
+        // The seats are re-read only when the file changed (a stat check), and
         // the daemon must not restart a seat a person just disabled.
-        let seats = self.seats_for_watch(now);
+        let seats = self.seats_for_watch();
         let scope = crate::seats::Scope::current();
         let enabled: Vec<crate::seats::Seat> =
             seats.seats.into_iter().filter(|s| scope.owns(s) && s.enabled).collect();
@@ -4708,7 +4727,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// waiting for its time. (Rule 1, robust reading: a death between ticks must
     /// still wake the loop, so an unhandled window counts, alive or dead.)
     pub fn seat_watch_needs_tick(&self) -> bool {
-        let seats = self.seats_for_watch(epoch_now());
+        let seats = self.seats_for_watch();
         let scope = crate::seats::Scope::current();
         // Any pending restart that is due or waiting?
         if seats.seats.iter().any(|s| {
@@ -4790,7 +4809,18 @@ or a remote-side error — its authorized_keys was left untouched)",
                 entry.clear_restart();
                 entry.handled_app = None;
             }
-            let Some(seat) = enabled.iter().find(|s| s.name == name) else { continue };
+            // Re-read the seats fresh right before launching (tsk-cednkh
+            // round-2 item 6): `enabled` is the snapshot from the start of the
+            // tick, and a person may have disabled, removed or edited the seat
+            // in between. Confirm against a fresh read; a seat that is no
+            // longer an enabled seat of this instance is not relaunched.
+            let scope = crate::seats::Scope::current();
+            let fresh = self.load_seats();
+            let Some(seat) =
+                fresh.seats.iter().find(|s| scope.owns(s) && s.enabled && s.name == name)
+            else {
+                continue;
+            };
             match seat.launch_args() {
                 Ok(la) => {
                     let msg = ClientMsg::Launch {
@@ -4837,10 +4867,17 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Load the seats file fresh (a missing or broken file holds no seats).
     /// Used by the non-hot callers (the kill paths) that must not act on a
-    /// stale seat list. A test override (`seat_source_override`) always wins.
+    /// stale seat list. A test override (`seat_source_override`) always wins;
+    /// a test file (`seats_file_override`) is read and parsed like the real one.
     fn load_seats(&self) -> crate::seats::Seats {
         if let Some(ref override_seats) = self.seat_source_override {
             return override_seats.clone();
+        }
+        if let Some(ref path) = self.seats_file_override {
+            return match std::fs::read_to_string(path) {
+                Ok(text) => crate::seats::Seats::parse(&text).unwrap_or_default(),
+                Err(_) => crate::seats::Seats::default(),
+            };
         }
         match crate::seats::Store::open() {
             Ok(store) => store.load().unwrap_or_default(),
@@ -4848,28 +4885,47 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
-    /// The seats file for the seat watch's hot path, read at most once a second
-    /// (tsk-cednkh fix round, review 12750 MUST FIX 2). [`step_seat_watch_at`]
-    /// and [`seat_watch_needs_tick`] both need the seats every tick; without
-    /// this they each read `seats.toml`, so a running seat cost two reads a
-    /// second. A test override always wins, uncached. The cache is a `RefCell`
-    /// so the `&self` reader (`seat_watch_needs_tick`) can refresh it; the
-    /// borrow is dropped before the fresh read and the store, so there is no
-    /// nested borrow.
-    fn seats_for_watch(&self, now: u64) -> crate::seats::Seats {
+    /// The seats file's stat for the freshness cache: `(mtime, length, inode)`,
+    /// or `None` when the file is missing or cannot be statted. The override
+    /// file is statted like the real one, so a test drives the real path.
+    fn seats_file_stat(&self) -> Option<SeatsFileStat> {
+        if let Some(ref path) = self.seats_file_override {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            let mtime = meta.modified().ok()?;
+            return Some((mtime, meta.len(), meta.ino()));
+        }
+        crate::seats::Store::open().ok()?.stat()
+    }
+
+    /// The seats file for the seat watch's hot path, re-read only when the file
+    /// changed (tsk-cednkh round-2 item 6, replacing the old one-second time
+    /// cache; fix round review 12750 MUST FIX 2). [`step_seat_watch_at`] and
+    /// [`seat_watch_needs_tick`] both need the seats every tick; without this
+    /// they each read `seats.toml`, so a running seat cost two reads a second.
+    /// The cache is keyed on the file's stat (mtime, length, inode), so a
+    /// healthy run costs one `stat` per tick instead of a read, and a change
+    /// within the same second is picked up on the next tick. A clock that jumps
+    /// backwards or forwards cannot make the watch serve a stale list (the old
+    /// time cache could). A test override (`seat_source_override`) always wins,
+    /// uncached. The cache is a `RefCell` so the `&self` reader
+    /// (`seat_watch_needs_tick`) can refresh it; the borrow is dropped before
+    /// the fresh read, so there is no nested borrow.
+    fn seats_for_watch(&self) -> crate::seats::Seats {
         if let Some(ref override_seats) = self.seat_source_override {
             return override_seats.clone();
         }
+        let stat = self.seats_file_stat();
         {
             let cache = self.seats_cache.borrow();
-            if let Some((at, seats)) = cache.as_ref() {
-                if now.saturating_sub(*at) < 1 {
+            if let Some((cached_stat, seats)) = cache.as_ref() {
+                if *cached_stat == stat {
                     return seats.clone();
                 }
             }
         }
         let seats = self.load_seats();
-        *self.seats_cache.borrow_mut() = Some((now, seats.clone()));
+        *self.seats_cache.borrow_mut() = Some((stat, seats.clone()));
         seats
     }
 
@@ -5452,7 +5508,7 @@ mod tests {
     impl AppHost for SeatTestHost {
         fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
             if self.inner.lock().unwrap().fail_spawn {
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, "seat test: spawn disabled"));
+                return Err(std::io::Error::other("seat test: spawn disabled"));
             }
             Ok(self.spawn_app())
         }
@@ -5963,6 +6019,72 @@ mod tests {
         assert!(
             core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
             "a failed relaunch keeps a restart pending on the backoff"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 6) The seats cache is keyed on the file's stat
+    /// (mtime, length, inode), not the wall clock, so a change within the same
+    /// second is picked up on the next tick. The old one-second time cache
+    /// served a stale list for up to a second after a `seat add`/`remove`.
+    #[test]
+    fn seats_file_cache_re_reads_on_stat_change() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-filecache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        std::fs::write(&seats_file, "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+
+        // First read populates the cache.
+        assert_eq!(core.seats_for_watch().seats.len(), 1);
+        // Unchanged file: still cached (one entry, no re-read needed to answer).
+        assert_eq!(core.seats_for_watch().seats.len(), 1);
+
+        // A same-second change (a different length) must be picked up.
+        std::fs::write(&seats_file, "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n\n[[seat]]\nname = \"beta\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            2,
+            "a change within the same second must be picked up, not served stale"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 6) A missing seats file caches as `None` (no
+    /// stat) and is re-read the moment the file appears; a file that reappears
+    /// with a DIFFERENT inode (a rename-over, which `Store::save` does) is also
+    /// picked up.
+    #[test]
+    fn seats_file_cache_handles_missing_then_present_file() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-filemissing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+
+        // Missing file: no seats, cached as None.
+        assert!(core.seats_for_watch().seats.is_empty());
+        // The file appears: the next read must see it.
+        std::fs::write(&seats_file, "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            1,
+            "a file that appears after a cached miss must be read"
+        );
+        // A rename-over (new inode) with the same content length must also be
+        // picked up, because the cache keys on the inode, not just mtime/len.
+        let other = dir.join("seats-rename.toml");
+        std::fs::write(&other, "[[seat]]\nname = \"beta\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n\n[[seat]]\nname = \"gamma\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        std::fs::rename(&other, &seats_file).unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            2,
+            "a rename-over changes the inode and must be re-read"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

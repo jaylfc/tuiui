@@ -161,6 +161,20 @@ impl Store {
         Ok(Store { path: config.with_file_name("seats.toml") })
     }
 
+    /// The seats file's stat for the seat watch's freshness cache (tsk-cednkh
+    /// round-2 item 6): when it was last modified, its length and its inode, or
+    /// `None` when the file is missing or cannot be statted. The watch re-reads
+    /// only when this changes, so a healthy run costs one `stat` instead of a
+    /// read, and a clock that jumps backwards or forwards cannot make it serve
+    /// a stale list (the old one-second time cache could). `Store::save`
+    /// replaces the file with a rename, so every save changes the inode.
+    pub fn stat(&self) -> Option<(std::time::SystemTime, u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&self.path).ok()?;
+        let mtime = meta.modified().ok()?;
+        Some((mtime, meta.len(), meta.ino()))
+    }
+
     /// Every error names the file. A missing file holds no seats.
     pub fn load(&self) -> Result<Seats, String> {
         match std::fs::read_to_string(&self.path) {
