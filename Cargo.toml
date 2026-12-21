@@ -21,6 +21,9 @@ base64 = "0.22"
 flate2 = "1"
 libc = "0.2"
 
+[dev-dependencies]
+libc = "0.2"
+
 [lib]
 name = "tuiui"
 path = "src/lib.rs"

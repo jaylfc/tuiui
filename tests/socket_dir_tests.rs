@@ -46,9 +46,28 @@ mod private_dir {
 
     fn fresh(name: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&root);
+        force_remove(&root);
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+    /// Remove a path and everything under it, even a directory a failed run
+    /// left without a read bit (chmod it back first, as its owner we may).
+    fn force_remove(p: &Path) {
+        let md = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if md.is_dir() {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    force_remove(&e.path());
+                }
+            }
+            let _ = std::fs::remove_dir(p);
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
     }
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
@@ -135,5 +154,56 @@ mod private_dir {
         assert!(private_dir_verdict(false, false, 1, 1, 0o700).is_err());
         assert_eq!(private_dir_verdict(false, true, 1, 1, 0o700), Ok(false));
         assert_eq!(private_dir_verdict(false, true, 1, 1, 0o755), Ok(true));
+    }
+
+    // --- tsk-w4xkem: repair our own unreadable socket dir ---
+    //
+    // A directory we own but cannot read (no read bit) used to be refused, and
+    // the user had to run `chmod 700 DIR`. These run as the real user and skip
+    // as root, which would hide the failure (root ignores the permission bits).
+
+    fn skip_if_root() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: running as root, permission checks would not bite");
+        }
+    }
+
+    #[test]
+    fn repairs_our_own_dir_with_no_read_bit_to_0700() {
+        skip_if_root();
+        for start in [0o000u32, 0o300] {
+            let root = fresh(&format!("ens-repair-{start:o}"));
+            let d = root.join("tuiui-x");
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(start)).unwrap();
+            assert_eq!(mode(&d), start);
+            ensure_private_dir(&d).unwrap_or_else(|e| panic!("mode {start:o} must be repaired: {e}"));
+            assert_eq!(mode(&d), 0o700, "mode {start:o} must become 0700");
+            assert_eq!(uid_of(&d), uid_of(&root), "owner must not change");
+        }
+    }
+
+    #[test]
+    fn refuses_a_symlink_to_our_own_unreadable_dir_and_leaves_it() {
+        skip_if_root();
+        let root = fresh("ens-repair-symlink");
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let link = root.join("tuiui-x");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // The link is refused and the target's mode is untouched (still 0000).
+        assert_eq!(mode(&target), 0o000, "the symlink target must not be chmodded");
+    }
+
+    #[test]
+    fn an_other_owned_dir_is_refused_without_a_chmod() {
+        // Pure decision: a directory we do not own is refused, never repaired.
+        // (uid 2 is not us; the verdict must be an error, not Ok(true).)
+        assert!(tuiui::protocol::private_dir_verdict(false, true, 2, 1, 0o000).is_err());
+        assert!(tuiui::protocol::private_dir_verdict(false, true, 2, 1, 0o300).is_err());
     }
 }
