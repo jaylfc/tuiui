@@ -186,9 +186,9 @@ impl RebindListener {
     /// Next connection, or `None` once `keep_going` says stop (asked at least
     /// once per tick, so a stop never depends on the path being reachable).
     pub fn accept(&self, keep_going: impl Fn() -> bool) -> Option<UnixStream> {
-        match self.accept_tick(keep_going, || 0) {
+        match self.accept_tick(keep_going, || None) {
             AcceptOutcome::Client(s) => Some(s),
-            // With `tick_interval_ms` always 0 the loop never yields these.
+            // With `tick_interval_ms` always None the loop never yields these.
             AcceptOutcome::Tick | AcceptOutcome::Stop => None,
         }
     }
@@ -196,29 +196,32 @@ impl RebindListener {
     /// Next connection, a tick wake-up, or a stop.
     ///
     /// Like [`accept`](Self::accept), but a poll timeout returns
-    /// [`AcceptOutcome::Tick`] when `tick_interval_ms` says a tick is wanted
-    /// (it returns the poll wait in ms: `ACCEPT_TICK_PENDING_MS` while `--answer`
-    /// rules are pending, `ACCEPT_TICK_MS` otherwise), instead of continuing to
-    /// wait. The daemon's idle loop uses this to step pending `--answer` rules
-    /// while nobody is attached; with `tick_interval_ms` returning 0 (the default
-    /// everywhere else) behaviour is exactly `accept`. A tick is a wake-up, never
-    /// a stop: only `keep_going` false stops. The 300 ms wait is for pending
-    /// answers ONLY (tsk-4v3kbc review B): a seat-watch-only daemon stays on the
-    /// 1 s tick.
+    /// [`AcceptOutcome::Tick`] when `tick_interval_ms` says a tick is wanted.
+    /// The closure returns the poll wait in ms: `Some(ACCEPT_TICK_PENDING_MS)`
+    /// while `--answer` rules are pending, `Some(ACCEPT_TICK_MS)` for the seat
+    /// watch, or `None` to poll `ACCEPT_TICK_MS` and continue without a Tick
+    /// (exactly the old `accept()` behaviour). The daemon's idle loop uses this
+    /// to step pending `--answer` rules while nobody is attached; `None`
+    /// everywhere else. A tick is a wake-up, never a stop: only `keep_going`
+    /// false stops. The 300 ms wait is for pending answers ONLY (tsk-4v3kbc
+    /// review B): a seat-watch-only daemon stays on the 1 s tick.
     pub fn accept_tick(
         &self,
         keep_going: impl Fn() -> bool,
-        tick_interval_ms: impl Fn() -> i32,
+        tick_interval_ms: impl Fn() -> Option<i32>,
     ) -> AcceptOutcome {
         while keep_going() {
             let listener = Arc::clone(&self.state().listener);
             let mut fd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // The caller decides the poll wait: 300 ms while answers are pending,
-            // the 1 s tick otherwise (tsk-4v3kbc review B). 0 means "no tick".
-            let tick_ms = tick_interval_ms();
+            // 1 s for the seat watch, None to poll 1 s and continue without a
+            // Tick (the old accept() behaviour). Never 0: a 0 timeout would
+            // return at once and spin (tuiui-dev 13139).
+            let want = tick_interval_ms();
+            let tick_ms = want.unwrap_or(ACCEPT_TICK_MS);
             // SAFETY: one valid pollfd, and `listener` keeps its fd open.
             if unsafe { libc::poll(&mut fd, 1, tick_ms) } <= 0 {
-                if tick_ms > 0 {
+                if want.is_some() {
                     return AcceptOutcome::Tick;
                 }
                 continue;
@@ -304,7 +307,7 @@ mod tests {
         let s = Scratch::new("tick");
         let l = RebindListener::bind(&s.sock(), "test").unwrap();
         let start = std::time::Instant::now();
-        match l.accept_tick(|| true, || ACCEPT_TICK_PENDING_MS) {
+        match l.accept_tick(|| true, || Some(ACCEPT_TICK_PENDING_MS)) {
             AcceptOutcome::Tick => {
                 let waited = start.elapsed();
                 assert!(
@@ -331,7 +334,7 @@ mod tests {
         let start = std::time::Instant::now();
         // No answers pending, only the seat watch wants a tick: the interval is
         // the 1 s tick, so the first Tick must not arrive before ~1 s.
-        match l.accept_tick(|| true, || ACCEPT_TICK_MS) {
+        match l.accept_tick(|| true, || Some(ACCEPT_TICK_MS)) {
             AcceptOutcome::Tick => {
                 let waited = start.elapsed();
                 assert!(
@@ -341,6 +344,29 @@ mod tests {
             }
             other => panic!("expected a tick for the seat watch, got {other:?}"),
         }
+    }
+
+    /// B fix round 2 (tuiui-dev 13139, lead 13141): `accept()` with no client
+    /// must never busy-loop. On c8bf93e it polls with timeout 0 and `continue`s
+    /// with no wait, spinning a core. This test counts `keep_going` calls over
+    /// ~1.2 s; on c8bf93e it is in the millions, after the fix it is <= 3.
+    #[test]
+    fn accept_does_not_busy_loop_when_idle() {
+        let s = Scratch::new("idle-loop");
+        let l = RebindListener::bind(&s.sock(), "test").unwrap();
+        let passes = std::cell::Cell::new(0u64);
+        let start = std::time::Instant::now();
+        // keep_going flips false after ~1.2 s, so accept() returns on its own.
+        // On c8bf93e it polls with timeout 0 and spins, counting millions here.
+        l.accept(|| {
+            passes.set(passes.get() + 1);
+            start.elapsed() < Duration::from_millis(1200)
+        });
+        let n = passes.get();
+        assert!(
+            n <= 3,
+            "accept() busy-looped: {n} keep_going passes in ~1.2 s (must be <= 3)"
+        );
     }
 
     #[test]

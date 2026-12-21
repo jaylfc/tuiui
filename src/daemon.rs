@@ -151,13 +151,16 @@ pub fn run() -> std::io::Result<()> {
     loop {
         let stream = match listener.accept_tick(|| true, || {
             // The 300 ms tick is for pending `--answer` rules ONLY (tsk-4v3kbc
-            // review B): a seat-watch-only daemon stays on the 1 s tick, so a
-            // default install with saved seats running does not wake every
-            // 300 ms forever. The seat watch still gets its 1 s tick.
+            // review B). The seat watch (tsk-cednkh) keeps its 1 s tick. With
+            // neither wanting one, `None` polls 1 s and continues without a
+            // Tick, exactly the old `accept()` behaviour: an idle daemon with
+            // no seats and no answers stays untouched (tuiui-dev 13139).
             if core.has_pending_answers() {
-                crate::rebind::ACCEPT_TICK_PENDING_MS
+                Some(crate::rebind::ACCEPT_TICK_PENDING_MS)
+            } else if core.seat_watch_needs_tick() {
+                Some(crate::rebind::ACCEPT_TICK_MS)
             } else {
-                crate::rebind::ACCEPT_TICK_MS
+                None
             }
         }) {
             crate::rebind::AcceptOutcome::Client(s) => s,
