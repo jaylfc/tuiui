@@ -105,7 +105,26 @@ pub struct ImgBlob {
 /// scrolled back into history (0 = live), so the daemon's keyboard scrollback
 /// decides from the apphost's real, clamped offset instead of an estimate.
 /// Additive, MIN_COMPAT unchanged (an old apphost reads as 0: live).
-pub const PROTO_VERSION: u32 = 8;
+///
+/// v9: `HostEvt::Gone` carries `exit: Option<u32>`, the child's exit code when
+/// the apphost knows it (`Some(code)` for a child that exited by itself; a
+/// signal death reads as non-zero). `None` for an app the app server was told
+/// to kill, an app that exited before the code could be read, or an apphost
+/// older than v9 (it omits the field). Purely additive, MIN_COMPAT unchanged:
+/// an old frontend ignores the unknown field and an old apphost omits it.
+///
+/// v10 (tsk-cwqmjh, the answer-v10 release): (1) a successful `Respawn` is
+/// broadcast as `HostEvt::Respawned { req_id: 0, .. }` to EVERY connection
+/// BEFORE the new run's first frame, so a frontend that did not ask for the
+/// respawn still learns the app's run changed (and can end its pending
+/// `--answer` rules); `req_id: 0` marks an unsolicited broadcast (a request's
+/// `req_id` is never 0). (2) `CellBuffer` carries a `#[serde(default)]`
+/// `spacers` list marking the wide-char spacer columns (the second column of
+/// a wide char), so a reader can skip them instead of reading them as spaces.
+/// Both additive, MIN_COMPAT unchanged: an old frontend ignores the broadcast
+/// (it completes no request whose `req_id` is 0) and reads no spacers, and an
+/// old apphost omits the field.
+pub const PROTO_VERSION: u32 = 10;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -182,8 +201,17 @@ pub enum HostEvt {
         #[serde(default)]
         scroll_offset: u32,
     },
-    /// The app's child exited.
-    Gone { app: u64 },
+    /// The app's child exited. `exit` (v9+) carries the child's exit code when
+    /// the apphost knows it: `Some(code)` for a child that exited by itself
+    /// (a signal death reads as non-zero), `None` for an app the app server was
+    /// told to kill, an app that exited before the code could be read, or an
+    /// apphost older than v9. Additive: an old apphost omits the field and a
+    /// new one reads it as `None`.
+    Gone {
+        app: u64,
+        #[serde(default)]
+        exit: Option<u32>,
+    },
     /// Sent right after a frontend connects so it can rebuild its window list.
     Roster {
         apps: Vec<RosterEntry>,
@@ -281,7 +309,7 @@ mod tests {
         let stream = b"not json at all\n\n{\"Gone\":{\"app\":7}}\n";
         let mut r = std::io::BufReader::new(&stream[..]);
         match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
-            HostEvt::Gone { app } => assert_eq!(app, 7, "recovered the next valid frame"),
+            HostEvt::Gone { app, .. } => assert_eq!(app, 7, "recovered the next valid frame"),
             other => panic!("expected Gone after skipping junk, got {other:?}"),
         }
         // Then clean EOF.
@@ -399,6 +427,61 @@ mod tests {
             HostEvt::Respawned { pid, .. } => assert_eq!(pid, None),
             other => panic!("wrong variant {other:?}"),
         }
+    }
+
+    /// tsk-cwqmjh item 3: this release adds the Respawned broadcast (item 1) and the
+    /// per-row wide-char spacer columns (item 2); both are additive on protocol v10.
+    /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
+    #[test]
+    fn proto_version_is_ten_with_compat_unchanged() {
+        assert_eq!(PROTO_VERSION, 10, "the answer-v10 release must declare protocol 10");
+        assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
+    }
+
+    #[test]
+    fn a_frame_with_no_wide_chars_serializes_without_a_spacers_key() {
+        // tsk-cwqmjh review 13185 must-fix 1: the spacer marks must be sparse and
+        // omitted when empty. A dense Vec<bool> of w*h serialized ~6 bytes per
+        // cell on EVERY frame of EVERY app ("false,"), e.g. +70 KB for a 200x60
+        // screen, even with no wide char on screen. RED on 3411e67: the key is
+        // present with 12000 "false" entries.
+        let grid = crate::buffer::CellBuffer::new(200, 60);
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &HostEvt::Frame {
+            app: 1, grid, placements: vec![], images: vec![], alive: true,
+            mouse: Default::default(), bells: 0, clip: None, title: None,
+            cursor: None, bracketed_paste: false, scroll_offset: 0,
+        }).unwrap();
+        let s = String::from_utf8(buf).unwrap();
+        assert!(!s.contains("spacers"), "a frame with no wide chars must not carry a spacers key");
+    }
+
+    #[test]
+    fn spacer_marks_round_trip_and_an_old_server_buffer_still_equals() {
+        // Sparse marks survive the wire; a buffer deserialized from an old app
+        // server (no key) equals a freshly built one (PartialEq must not care).
+        let mut grid = crate::buffer::CellBuffer::new(8, 2);
+        grid.mark_spacer(1, 0);
+        grid.mark_spacer(3, 1);
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &grid).unwrap();
+        let back: crate::buffer::CellBuffer = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(back, grid, "marks must round-trip");
+        assert!(back.is_spacer(1, 0));
+        assert!(back.is_spacer(3, 1));
+        assert!(!back.is_spacer(0, 0));
+        assert!(!back.is_spacer(2, 0));
+        // An old app server omits the key entirely: serialize a fresh buffer
+        // (empty marks are skipped), strip the key back out defensively, and
+        // deserialize. It must equal the fresh buffer (PartialEq must not care).
+        let fresh = crate::buffer::CellBuffer::new(8, 2);
+        let mut legacy_buf: Vec<u8> = Vec::new();
+        send(&mut legacy_buf, &fresh).unwrap();
+        assert!(!String::from_utf8_lossy(&legacy_buf).contains("spacers"));
+        let mut v: serde_json::Value = serde_json::from_slice(&legacy_buf).unwrap();
+        v.as_object_mut().unwrap().remove("spacers");
+        let old: crate::buffer::CellBuffer = serde_json::from_value(v).unwrap();
+        assert_eq!(old, fresh, "a buffer with no spacers must equal an old-server deserialize");
     }
 
     #[test]

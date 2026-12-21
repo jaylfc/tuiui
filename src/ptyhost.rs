@@ -89,6 +89,53 @@ impl EventListener for PtyResponder {
     }
 }
 
+/// The child's exit code, captured exactly once at the first reap (tsk-cednkh
+/// round-2 item 9). `exit_code` alone is not a safe "already captured" flag:
+/// after a consumer drains it with [`take`](Self::take) it is `None` again, so a
+/// backend that ever yields the wait status twice would re-capture a code that
+/// was already reported. `closed` records that a capture already happened (or a
+/// deliberate stop discarded it), so no later reap writes one.
+#[derive(Default)]
+struct ExitCodeOnce {
+    /// The captured code, `None` until the first reap captures one.
+    code: Option<u32>,
+    /// `true` once a code was captured or deliberately discarded.
+    closed: bool,
+    /// `true` once `kill` was called: a deliberate stop reports no code.
+    killed: bool,
+}
+
+impl ExitCodeOnce {
+    /// The first reap of a child that exited by itself captures the code. A
+    /// later reap, even after [`take`](Self::take) drained the code, never
+    /// writes one, so a code is reported to exactly one consumer.
+    fn reap(&mut self, code: u32) {
+        if !self.killed && !self.closed {
+            self.code = Some(code);
+        }
+        self.closed = true;
+    }
+
+    /// A deliberate stop: it is never a crash to restart, and any code captured
+    /// before the kill is discarded.
+    fn kill(&mut self) {
+        self.killed = true;
+        self.code = None;
+        self.closed = true;
+    }
+
+    /// The captured code, or `None` while running / after a deliberate stop /
+    /// once drained.
+    fn get(&self) -> Option<u32> {
+        self.code
+    }
+
+    /// Read and clear the captured code (drains: a second read returns `None`).
+    fn take(&mut self) -> Option<u32> {
+        self.code.take()
+    }
+}
+
 /// Hosts a child process running inside a pseudo-terminal.
 ///
 /// The child's output is parsed by a full [`alacritty_terminal`] emulator on a
@@ -111,6 +158,10 @@ pub struct AppInstance {
     /// Wall-clock instant the child was spawned. Used by the activity monitor to
     /// show how long each app has been running.
     spawned_at: Instant,
+    /// The child's exit code, captured exactly once at the first reap by
+    /// [`ExitCodeOnce`] (a deliberate stop or a drained code is never captured
+    /// again; see [`kill`](Self::kill) and [`take_exit_code`](Self::take_exit_code)).
+    exit: ExitCodeOnce,
 }
 
 impl AppInstance {
@@ -237,7 +288,7 @@ impl AppInstance {
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now() })
+        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
     }
 
     /// Bell rings since the last call (drained).
@@ -305,6 +356,13 @@ impl AppInstance {
                         },
                     },
                 );
+                // tsk-cwqmjh item 2: mark the wide-char spacer cells (the second
+                // column of a wide char, which the app never wrote) so a reader
+                // skips them instead of reading them as spaces. The same flag
+                // pair `read_text` skips; a real char cell never carries it.
+                if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    buf.mark_spacer(x as i32, y);
+                }
             }
         }
         buf
@@ -434,14 +492,47 @@ impl AppInstance {
         }
     }
 
-    /// Kill the child process.
+    /// Kill the child process. Marks the instance so a later reap knows the exit
+    /// was deliberate and reports no code (a stopped app is never a crash to
+    /// restart), even if the child was already dead at this moment: any code
+    /// captured before the kill is cleared.
     pub fn kill(&mut self) {
+        self.exit.kill();
         let _ = self.child.kill();
     }
 
-    /// Whether the child process is still running.
+    /// Whether the child process is still running. This is the single reap
+    /// point: the first call that sees the child dead captures its exit code
+    /// exactly once (via [`ExitCodeOnce`]); a later reap never recaptures a
+    /// code, even after a consumer drained it with
+    /// [`take_exit_code`](Self::take_exit_code). A deliberate
+    /// [`kill`](Self::kill) captures no code. `None` while running.
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                self.exit.reap(status.exit_code());
+                false
+            }
+            // Already reaped by an earlier `is_alive` (or never existed): dead,
+            // and any code was captured on that first reap.
+            Err(_) => false,
+        }
+    }
+
+    /// The child's exit code, captured once when it is first seen dead (by
+    /// [`is_alive`](Self::is_alive), the reap point). `None` while the child
+    /// runs, when [`kill`](Self::kill) was called (a deliberate stop reports no
+    /// code), or when the code could not be read. A child that dies on a signal
+    /// reads as non-zero.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.exit.get()
+    }
+
+    /// Read and clear the captured exit code. Drains, so a second read returns
+    /// `None`: the code is reported to exactly one consumer.
+    pub fn take_exit_code(&mut self) -> Option<u32> {
+        self.exit.take()
     }
 
     /// The child process's OS pid, if available. `None` when the platform can't
@@ -647,5 +738,42 @@ mod tests {
             "expected a cursor-position report, got {:?}",
             *out
         );
+    }
+
+    /// tsk-cednkh round-2 item 9: the exit code is captured exactly once, at
+    /// the first reap. A code that was drained by `take_exit_code` is never
+    /// captured again, even if the backend yields the wait status more than
+    /// once, so a code is reported to exactly one consumer.
+    #[test]
+    fn exit_code_capture_is_one_shot_not_recaptured_after_drain() {
+        let mut exit = ExitCodeOnce::default();
+        exit.reap(3);
+        assert_eq!(exit.get(), Some(3), "the first reap captures the code");
+        assert_eq!(exit.take(), Some(3), "the consumer drains it");
+        exit.reap(3);
+        assert_eq!(exit.get(), None, "a drained code is not captured again");
+        assert_eq!(exit.take(), None, "and stays drained");
+        let mut killed = ExitCodeOnce::default();
+        killed.kill();
+        killed.reap(3);
+        assert_eq!(killed.get(), None, "a deliberate stop reports no code");
+        let live = ExitCodeOnce::default();
+        assert_eq!(live.get(), None, "no code while the child runs");
+    }
+
+    /// The real path still works: a child that exits on its own has its code
+    /// captured once at the first reap, drained, and not recaptured.
+    #[test]
+    fn app_instance_exit_code_is_captured_once_and_drained() {
+        let mut app = AppInstance::spawn("sh", &["-c".into(), "exit 3".into()], 20, 3, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.is_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.is_alive(), "the child exited");
+        assert_eq!(app.exit_code(), Some(3), "captured at the first reap");
+        assert_eq!(app.take_exit_code(), Some(3), "drained once");
+        assert!(!app.is_alive(), "still dead");
+        assert_eq!(app.exit_code(), None, "a drained code is not recaptured");
     }
 }

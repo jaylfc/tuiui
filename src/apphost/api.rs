@@ -65,6 +65,14 @@ pub trait AppHost: Send {
     /// Whether the child is still running. Unknown ids report `false`.
     fn is_alive(&mut self, id: AppId) -> bool;
 
+    /// The exit code of an app that exited by itself, once. `Some(code)` for a
+    /// child that exited on its own (a signal death reads as non-zero), `None`
+    /// while the app runs, for a deliberate stop ([`kill`](Self::kill)), for an
+    /// app the host cannot read a code for, or a second call for the same app
+    /// (the code is drained). The daemon's seat watcher restarts a seat only on
+    /// `Some(non-zero)`; `None` is never a crash to restart.
+    fn take_exit_code(&mut self, _id: AppId) -> Option<u32> { None }
+
     /// Current terminal grid for the app, or `None` if unknown.
     fn snapshot(&self, id: AppId) -> Option<CellBuffer>;
 
@@ -91,6 +99,15 @@ pub trait AppHost: Send {
 
     /// The app's latest OSC-52 clipboard store, if any (drained; default none).
     fn take_clipboard(&mut self, _id: AppId) -> Option<String> { None }
+
+    /// Whether the app's child was replaced in place (`respawn`) since the last
+    /// call (drained; default false). The daemon reads this to end the window's
+    /// pending `--answer` rules and note a new seat start when the app it stands
+    /// for restarts under the SAME `AppId` (tsk-cwqmjh item 1): the old rules
+    /// belong to the run that is gone, so they must not fire into the new one.
+    /// A `respawn` keeps the `AppId`, so the seat watch's new-app-id branch
+    /// never fires; this is how the daemon learns the run changed.
+    fn take_respawned(&mut self, _id: AppId) -> bool { false }
 
     /// The child process's OS pid, if known. Default returns `None` (the remote
     /// host doesn't surface this to its in-process callers).

@@ -481,8 +481,9 @@ except `tuiui view`, which renders full-screen in the current one.
   listed in `tuiui ps --json` as `answers_unmatched`. Include the selection
   marker in TEXT (e.g. `❯ 1. Yes=Enter`): some prompts start on "No", and a
   bare Enter would answer no. `--answer-timeout SECS` is how long a rule may
-  wait (default 60, accepted 1 to 600; 0 means the 60 s default); both travel
-  as `Launch.answers` and `Launch.answer_timeout`.
+  wait (default 60, accepted 1 to 600; `0` on the command line is a usage
+  error); only the wire field `Launch.answer_timeout` treats 0 as the 60 s
+  default. Both travel as `Launch.answers` and `Launch.answer_timeout`.
   `--place` runs it through the `remote_launch` hook. The CLI reads the app
   list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
   a new app id whose command matches, and prints `launched app <id>` or, with
@@ -603,6 +604,16 @@ reply goes only to the requesting connection: `HostEvt::Respawned { req_id,
 app, pid }` on success, or the existing `HostEvt::SpawnFailed { req_id, error }`
 (`no app <id>` for an unknown app, or the spawn error).
 
+Since `PROTO_VERSION` 10 (tsk-cwqmjh), a successful respawn is ALSO broadcast
+as `HostEvt::Respawned { req_id: 0, app, pid }` to EVERY connection BEFORE the
+new run's first frame, so a frontend that did not ask for the respawn still
+learns the app's run changed (and can end its pending `--answer` rules).
+`req_id: 0` marks an unsolicited broadcast: a request's `req_id` is never 0, so
+a frontend completes no pending request with it. The broadcast is sent to
+viewers (`Watch` connections) too. Each connection tracks the respawn total it
+has already seen (seeded at its roster), so a late connection does not get a
+stale `Respawned` for a run it already joined.
+
 The apphost spawns the new child first, at the app's current size. Only if
 that succeeds does it swap the new PTY and a fresh emulator into the SAME
 `AppId` slot (scrollback starts empty), update the stored command and
@@ -611,8 +622,19 @@ to 2 seconds for it to exit. All of this happens under the host lock, so no
 connection sees the app as dead and the daemon's `reap_dead` does not close its
 window. Window metadata is untouched.
 
-`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 8: v8 adds
-`HostEvt::Frame.scroll_offset`, the app's real scrollback offset, read as 0
-by an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
+`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 10: v8 adds
+`HostEvt::Frame.scroll_offset`, v9 `HostEvt::Gone.exit`, v10 the respawn
+broadcast and the wide-char spacer columns, each read as the old behaviour by
+an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and
 never answers, so the CLI checks the roster `proto >= 7` before sending it.
+
+Since `PROTO_VERSION` 10 (tsk-cwqmjh), the `CellBuffer` carried by
+`HostEvt::Frame.grid` has a `#[serde(default)]` `spacers` list: one `bool` per
+cell, `true` for a wide-char spacer column (the second column a wide char
+occupies, which the app never wrote and the emulator fills). A reader skips
+those columns instead of reading them as spaces, so a prompt's words on either
+side of a wide char still match as one row (`tuiui launch --answer`). Real
+spaces the app wrote are not spacers and stay. The field is empty (no spacers)
+when omitted, which is the old behaviour, so an older apphost and an older
+reader keep working; `MIN_COMPAT` is unchanged.

@@ -30,6 +30,13 @@ struct Cached {
     bells: u32,
     /// The app's latest OSC-52 clipboard store, not yet forwarded.
     clip: Option<String>,
+    /// How many `Respawned` broadcasts the app has received since the frontend
+    /// last drained them (tsk-cwqmjh item 1). The apphost broadcasts one to
+    /// EVERY connection on a successful respawn (req_id 0); the daemon's
+    /// `pump_respawns` drains this to end the window's pending `--answer` rules
+    /// and note a new seat start (a respawn keeps the `AppId`, so nothing else
+    /// notices the run changed).
+    respawns: u32,
     /// The app's OS pid, as reported by the apphost on `Spawned`. `None`
     /// for apps the frontend learned about via the connect-time `Roster`
     /// (already running before this frontend came up).
@@ -44,6 +51,10 @@ struct Cached {
     spawned_at: Option<Instant>,
     /// The app's OSC 0/2 title as of its last frame (v3+ apphosts).
     title: Option<String>,
+    /// The child's exit code, captured from the `Gone` event (v9+ apphosts).
+    /// `None` while the app runs, for a deliberate stop, or against an older
+    /// apphost. The daemon's seat watcher reads it via `take_exit_code`.
+    exit: Option<u32>,
 }
 
 #[derive(Default)]
@@ -173,9 +184,13 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 }
             }
         }
-        HostEvt::Gone { app } => {
+        HostEvt::Gone { app, exit } => {
             if let Some(e) = cache.lock().unwrap().apps.get_mut(&AppId(app)) {
                 e.alive = false;
+                // v9+ apphosts carry the child's exit code; older ones omit it
+                // and `exit` reads as `None`, so a deliberate stop and an unread
+                // code both stay `None` (never a crash to restart).
+                e.exit = exit;
             }
         }
         HostEvt::Roster { apps, proto } => {
@@ -195,9 +210,32 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             // Reply to HostReq::ReadText; only the `tuiui text` CLI asks, on
             // its own connection, so the remote handle never expects one.
         }
-        HostEvt::Respawned { .. } => {
-            // Reply to HostReq::Respawn; only the `tuiui restart` CLI asks,
-            // on its own connection, so the remote handle never expects one.
+        HostEvt::Respawned { req_id, app, pid } => {
+            // The apphost broadcasts a `Respawned` to EVERY connection on a
+            // successful respawn (req_id 0 = unsolicited; a real request's reply
+            // carries that request's req_id). Either way the run behind `app`
+            // changed, so record it: bump the drain counter (the daemon's
+            // `pump_respawns` reads it via `take_respawned` to end the window's
+            // pending `--answer` rules and note a new seat start) and refresh the
+            // child's pid. This is how the remote handle learns a `tuiui restart`
+            // happened on another connection (tsk-cwqmjh item 1). The entry is
+            // created if it is not cached yet (a respawn can race the first frame).
+            let mut c = cache.lock().unwrap();
+            let entry = c.apps.entry(AppId(app)).or_default();
+            entry.respawns = entry.respawns.saturating_add(1);
+            if pid.is_some() {
+                entry.pid = pid;
+            }
+            entry.alive = true;
+            drop(c);
+            // A reply to a real `Respawn` request completes that request's
+            // channel; an unsolicited broadcast (req_id 0) completes nothing
+            // (no request ever uses req_id 0).
+            if req_id != 0 {
+                if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
+                    let _ = tx.send(Ok(AppId(app)));
+                }
+            }
         }
         HostEvt::AppList { .. } => {
             // Reply to HostReq::ListApps (used by `tuiui ps` / `tuiui kill-app`).
@@ -271,12 +309,27 @@ impl AppHost for RemoteAppHost {
         self.cache.lock().unwrap().apps.get(&id).map(|c| c.alive).unwrap_or(false)
     }
 
+    fn take_exit_code(&mut self, id: AppId) -> Option<u32> {
+        self.cache.lock().unwrap().apps.get_mut(&id).map(|c| c.exit.take()).unwrap_or(None)
+    }
+
     fn take_bells(&mut self, id: AppId) -> u32 {
         self.cache.lock().unwrap().apps.get_mut(&id).map(|c| std::mem::take(&mut c.bells)).unwrap_or(0)
     }
 
     fn take_clipboard(&mut self, id: AppId) -> Option<String> {
         self.cache.lock().unwrap().apps.get_mut(&id).and_then(|c| c.clip.take())
+    }
+
+    fn take_respawned(&mut self, id: AppId) -> bool {
+        let mut c = self.cache.lock().unwrap();
+        match c.apps.get_mut(&id) {
+            Some(entry) if entry.respawns > 0 => {
+                entry.respawns = 0;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn snapshot(&self, id: AppId) -> Option<CellBuffer> {
@@ -831,7 +884,7 @@ mod tests {
         let mut saw_gone = false;
         for _ in 0..200 {
             match recv::<HostEvt, _>(&mut vr) {
-                Ok(Some(HostEvt::Gone { app })) if app == other.0 => {
+                Ok(Some(HostEvt::Gone { app, .. })) if app == other.0 => {
                     saw_gone = true;
                     break;
                 }
@@ -922,6 +975,285 @@ mod tests {
             Ok(Some(HostEvt::Roster { .. })) => {}
             other => panic!("second connection should get a Roster, got {other:?}"),
         }
+    }
+
+    /// tsk-cednkh: the exit code survives the TRAP. `collect_frames` lets the
+    /// FIRST connection that notices reap the app; every other connection sends
+    /// `Gone` for an id that is simply missing. This is the daemon's case: it
+    /// connects SECOND, so a `tuiui view` or another client may reap first and
+    /// the daemon would lose the code. The apphost must remember the code of an
+    /// app that exited by itself, and the second connection's `Gone` must carry
+    /// it. A deliberate stop (`Kill`) reports no code, even on the reaper.
+    #[test]
+    fn exit_code_survives_second_connection_reaping() {
+        use crate::apphost::proto::{recv, HostEvt};
+        let dir = crate::protocol::socket_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("apphost-exit-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::rebind::RebindListener::bind(&path, "apphost").unwrap();
+        let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+        let server = {
+            let local = local.clone();
+            std::thread::spawn(move || crate::apphost::server::serve(&listener, &local))
+        };
+
+        // First connection: spawns the apps and stays attached (its reader thread
+        // keeps the connection alive), so its tick reaps the apps when they exit.
+        let mut first = RemoteAppHost::connect(&path).unwrap();
+        let app = first
+            .spawn("sh", &["-c".into(), "sleep 0.3; exit 3".into()], None, 40, 10)
+            .unwrap();
+        let app2 = first
+            .spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10)
+            .unwrap();
+
+        // Second connection (the daemon's seat watcher): connects AFTER the apps
+        // are up. It never sends `Watch`, so it watches all apps and tracks them
+        // in `known`; it must be told `Gone` for each, with the exit code.
+        let second = UnixStream::connect(&path).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut sr = BufReader::new(second.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut sr).unwrap().unwrap() {
+            HostEvt::Roster { .. } => {}
+            other => panic!("second connection should get a Roster, got {other:?}"),
+        }
+
+        // The self-exiting app: the first connection reaps it; the second must
+        // still carry the exit code from the host's memory.
+        let mut got_exit: Option<Option<u32>> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while got_exit.is_none() && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut sr) {
+                Ok(Some(HostEvt::Gone { app: ga, exit })) if ga == app.0 => {
+                    got_exit = Some(exit);
+                    break;
+                }
+                Ok(Some(HostEvt::Frame { .. })) => continue,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got_exit, Some(Some(3)), "second connection must carry the exit code");
+
+        // A deliberate stop reports no code, even on the connection that reaps.
+        first.kill(app2);
+        let mut got_kill: Option<Option<u32>> = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while got_kill.is_none() && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut sr) {
+                Ok(Some(HostEvt::Gone { app: ga, exit })) if ga == app2.0 => {
+                    got_kill = Some(exit);
+                    break;
+                }
+                Ok(Some(HostEvt::Frame { .. })) => continue,
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(got_kill, Some(None), "a deliberate stop reports no code");
+
+        first.shutdown_apphost();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// tsk-cwqmjh item 1 (RED): a respawn must be broadcast to EVERY connection
+    /// BEFORE the new run's first frame. A second connection watching the app
+    /// must see `HostEvt::Respawned` for it (unsolicited, `req_id: 0`) before
+    /// any frame of the new run. Today the reply goes only to the requesting
+    /// connection, so the watcher just sees the new run's frames.
+    #[test]
+    fn respawn_broadcasts_to_other_connections_before_the_new_run_frame() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        let dir = crate::protocol::socket_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let path = dir.join(format!("apphost-respawn-bcast-{}-{nanos}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::rebind::RebindListener::bind(&path, "apphost").unwrap();
+        let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+        let server = {
+            let local = local.clone();
+            std::thread::spawn(move || crate::apphost::server::serve(&listener, &local))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+
+        // The "desktop": spawns the app (RemoteAppHost has no respawn, and the
+        // `tuiui restart` CLI talks over its own raw connection anyway).
+        let mut desktop = RemoteAppHost::connect(&path).unwrap();
+        let app = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10).unwrap();
+        // Wait for the original run's first frame to be cached.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while desktop.snapshot(app).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(desktop.snapshot(app).is_some(), "the app must produce a first frame");
+
+        // The observer: watches everything, takes ONE frame of the (static)
+        // original run, then waits for the respawn signal.
+        let mut obs = UnixStream::connect(&path).unwrap();
+        obs.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut or = BufReader::new(obs.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut or).unwrap().unwrap() {
+            HostEvt::Roster { .. } => {}
+            other => panic!("expected roster, got {other:?}"),
+        }
+        send(&mut obs, &HostReq::Watch { apps: vec![app.0] }).unwrap();
+        // Drain the original run's frame (the app is a static `sleep 30`, so no
+        // further frame can arrive until the respawn swaps the child).
+        match recv::<HostEvt, _>(&mut or).unwrap().unwrap() {
+            HostEvt::Frame { app: fa, .. } => assert_eq!(fa, app.0),
+            other => panic!("expected the original frame, got {other:?}"),
+        }
+
+        // The responder: a raw connection asking for the respawn, like
+        // `tuiui restart`. It must still get its own reply (req_id 99).
+        let mut resp = UnixStream::connect(&path).unwrap();
+        resp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut rr = BufReader::new(resp.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut rr).unwrap().unwrap() {
+            HostEvt::Roster { .. } => {}
+            other => panic!("expected roster, got {other:?}"),
+        }
+        send(
+            &mut resp,
+            &HostReq::Respawn {
+                req_id: 99,
+                app: app.0,
+                cmd: Some("sh".into()),
+                args: Some(vec!["-c".into(), "sleep 30".into()]),
+                cwd: None,
+            },
+        )
+        .unwrap();
+        let mut got_reply = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !got_reply && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut rr) {
+                Ok(Some(HostEvt::Respawned { req_id, app: ra, .. })) if req_id == 99 && ra == app.0 => got_reply = true,
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(got_reply, "the requesting connection must still get its Respawned reply");
+
+        // The observer must see the broadcast BEFORE the new run's frame. On the
+        // old head no broadcast exists: the next event is the new run's frame.
+        let mut saw_bcast = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !saw_bcast && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut or) {
+                Ok(Some(HostEvt::Respawned { req_id, app: ra, pid })) if ra == app.0 => {
+                    assert_eq!(req_id, 0, "the broadcast is unsolicited: req_id 0, not a request's id");
+                    assert!(pid.is_some(), "the broadcast carries the new child's pid");
+                    saw_bcast = true;
+                }
+                Ok(Some(HostEvt::Frame { app: fa, .. })) if fa == app.0 => {
+                    panic!("the new run's frame arrived with no Respawned broadcast before it");
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(saw_bcast, "a respawn must be broadcast to every connection");
+
+        desktop.shutdown_apphost();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// tsk-cwqmjh item 1 (guard, forward-compat): an unsolicited `Respawned`
+    /// broadcast (`req_id: 0`) must not complete another request. A frontend
+    /// with a `ReadText` out matches its reply by `req_id` and ignores a
+    /// broadcast that arrives meanwhile. On an old head no broadcast exists, so
+    /// this passes trivially; it guards the new wire for pre-change readers.
+    #[test]
+    fn unsolicited_respawned_does_not_complete_another_request() {
+        use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+        let dir = crate::protocol::socket_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+        let path = dir.join(format!("apphost-respawn-guard-{}-{nanos}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::rebind::RebindListener::bind(&path, "apphost").unwrap();
+        let local: crate::apphost::server::SharedHost = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+        let server = {
+            let local = local.clone();
+            std::thread::spawn(move || crate::apphost::server::serve(&listener, &local))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut desktop = RemoteAppHost::connect(&path).unwrap();
+        let app = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while desktop.snapshot(app).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // The reader: one `ReadText` out, matched by req_id like any frontend.
+        let mut rd = UnixStream::connect(&path).unwrap();
+        rd.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut rr = BufReader::new(rd.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut rr).unwrap().unwrap() {
+            HostEvt::Roster { .. } => {}
+            other => panic!("expected roster, got {other:?}"),
+        }
+        send(&mut rd, &HostReq::Watch { apps: vec![] }).unwrap();
+        send(&mut rd, &HostReq::ReadText { req_id: 5, app: app.0, from: 0, count: 5 }).unwrap();
+
+        // A second connection respawns the app while the ReadText is out.
+        let mut resp = UnixStream::connect(&path).unwrap();
+        resp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut pr = BufReader::new(resp.try_clone().unwrap());
+        match recv::<HostEvt, _>(&mut pr).unwrap().unwrap() {
+            HostEvt::Roster { .. } => {}
+            other => panic!("expected roster, got {other:?}"),
+        }
+        send(
+            &mut resp,
+            &HostReq::Respawn {
+                req_id: 99,
+                app: app.0,
+                cmd: Some("sh".into()),
+                args: Some(vec!["-c".into(), "sleep 30".into()]),
+                cwd: None,
+            },
+        )
+        .unwrap();
+        let mut got_reply = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !got_reply && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut pr) {
+                Ok(Some(HostEvt::Respawned { req_id, app: ra, .. })) if req_id == 99 && ra == app.0 => got_reply = true,
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(got_reply, "the respawn must have happened");
+
+        // The reader must get its Text{req_id:5} reply, and any Respawned it
+        // sees in the meantime must NOT carry req_id 5 (it would complete the
+        // wrong request).
+        let mut got_text = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !got_text && std::time::Instant::now() < deadline {
+            match recv::<HostEvt, _>(&mut rr) {
+                Ok(Some(HostEvt::Respawned { req_id, app: ra, .. })) if ra == app.0 => {
+                    assert_ne!(req_id, 5, "an unsolicited broadcast must not complete the ReadText");
+                }
+                Ok(Some(HostEvt::Text { req_id, app: ta, .. })) if req_id == 5 && ta == app.0 => got_text = true,
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(got_text, "the ReadText reply must still arrive");
+
+        desktop.shutdown_apphost();
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
     }
 
 }

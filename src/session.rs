@@ -27,7 +27,22 @@ use crate::activity::Activity;
 use crate::store::{self, Store};
 use crate::window::WindowId;
 use crate::wm::{WindowManager, render_window};
+use crate::seatwatch::{self, SeatWatchState};
 use std::collections::HashMap;
+
+/// The current epoch second, for the seat restart watch (tsk-cednkh). The pure
+/// rules take time as an argument; this is the daemon's clock.
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The seats file's stat used as the freshness cache key: `(mtime, length,
+/// inode)` (tsk-cednkh round-2 item 6). Aliased so the cache field stays
+/// readable (clippy `type_complexity`).
+type SeatsFileStat = (std::time::SystemTime, u64, u64);
 
 /// Opaque per-app window state the frontend stashes in the apphost so a fresh
 /// frontend (after `reload` or a crash) can rebuild the window in place.
@@ -625,6 +640,60 @@ pub struct SessionCore {
     /// Set when the user picked a system to switch to: shipped to the client in
     /// the next frame (alongside `quit`), which exits and ssh-es over.
     switch_to: Option<crate::systems::SwitchSpec>,
+    /// The seat restart watch (tsk-cednkh): which enabled seat apps exited,
+    /// what restart is pending, and the per-seat count. Stepped by the daemon
+    /// tick and by `serve_client` (one decision, one state). Persisted in the
+    /// instance's socket directory so a reload keeps the count.
+    seat_watch: SeatWatchState,
+    /// Test seam (tsk-cednkh fix round): when set, [`load_seats_checked`](Self::load_seats_checked)
+    /// returns this list instead of reading `seats.toml`, so a unit test can
+    /// drive the seat watch without touching the real config or socket
+    /// directories. Always `None` in the daemon.
+    seat_source_override: Option<crate::seats::Seats>,
+    /// Test seam (tsk-cednkh round-2 item 6): when set, [`load_seats_checked`](Self::load_seats_checked)
+    /// reads and parses THIS file instead of the instance's `seats.toml`, and the
+    /// freshness cache stats this file, so a unit test can drive the real
+    /// read/stat path against a private file without touching the real config
+    /// directory. Always `None` in the daemon.
+    seats_file_override: Option<std::path::PathBuf>,
+    /// Test seam (tsk-cednkh fix round): when set, [`persist_seat_watch`](Self::persist_seat_watch)
+    /// writes the watch state here instead of the instance's socket directory,
+    /// so a unit test never touches the live daemon's file. Always `None` in the
+    /// daemon (it persists to `socket_dir()`).
+    seat_watch_dir_override: Option<std::path::PathBuf>,
+    /// The socket directory the DAEMON loaded the watch from, set by
+    /// [`load_seat_watch`](Self::load_seat_watch) (tsk-cednkh final review
+    /// item A). Only the daemon calls that, so this is the daemon marker: an
+    /// in-process core (a test, a client process) never has it and never
+    /// writes `seatwatch.toml`, which would clobber the real watch file.
+    daemon_seat_watch_dir: Option<std::path::PathBuf>,
+    /// The seat-watch state as it was last written to disk (tsk-cednkh fix
+    /// round, review 12750 MUST FIX 2). The daemon writes `seatwatch.toml` only
+    /// when the serialized state differs from this, so a seat that merely runs
+    /// causes no disk write. `None` until the first write (forces one).
+    last_saved_watch: Option<crate::seatwatch::SeatWatchState>,
+    /// The seats file as it was last read, with the file's stat when it was
+    /// read (tsk-cednkh round-2 item 6). The seat watch re-reads `seats.toml`
+    /// only when its stat (mtime, length, inode) changed, shared by
+    /// [`load_seats_checked`](Self::load_seats_checked) and [`seat_watch_needs_tick`](Self::seat_watch_needs_tick),
+    /// instead of once per call. This replaces the old one-second time cache:
+    /// a healthy run still costs one `stat` per tick instead of a read, but a
+    /// clock that jumps backwards or forwards can no longer make the watch
+    /// serve a stale list for up to a second, and a change within the same
+    /// second is picked up on the next tick. `None` until the first read. A
+    /// `RefCell` because the cache is refreshed from `&self` readers
+    /// (`seat_watch_needs_tick`); `SessionCore` is never required to be `Send`.
+    /// The stat is an `Option` so a file that is missing (no stat) caches as
+    /// `None` and is re-read the moment it appears.
+    /// The stat key of the seats freshness cache: `(mtime, length, inode)`, or
+    /// `None` when the file is missing or cannot be statted.
+    seats_cache: std::cell::RefCell<Option<(Option<SeatsFileStat>, crate::seats::Seats)>>,
+    /// Suppresses the `apply {:?}` debug dump for one internal `apply` call
+    /// (tsk-cednkh round-2 item 5). The seatwatch relaunch path logs the seat
+    /// by name itself, and must not additionally dump the whole `Launch` (args
+    /// AND `--answer` rules) on every restart. Always `false` except inside
+    /// [`apply_quiet`](Self::apply_quiet).
+    quiet_apply: bool,
 }
 
 impl SessionCore {
@@ -704,6 +773,14 @@ impl SessionCore {
             last_meta: HashMap::new(),
             systems,
             switch_to: None,
+            seat_watch: SeatWatchState::default(),
+            seat_source_override: None,
+            seats_file_override: None,
+            seat_watch_dir_override: None,
+            daemon_seat_watch_dir: None,
+            last_saved_watch: None,
+            seats_cache: std::cell::RefCell::new(None),
+            quiet_apply: false,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -1230,6 +1307,7 @@ impl SessionCore {
             }
             self.wm.rename_window(id, label);
         }
+        self.pump_respawns();
         self.pump_claude_renames();
         self.pump_auto_answers();
     }
@@ -1259,10 +1337,27 @@ impl SessionCore {
             // never lands here, so it does not count as the person typing.
             let person_typed = self.last_app_input.contains_key(&aid);
             let grid = self.apphost.snapshot(aid);
+            // Restart race guard (tsk-cwqmjh review 13185 must-fix 2): the
+            // reader thread can apply `Respawned` AND the new run's first frame
+            // between `pump_respawns()` and this pump, so the snapshot above may
+            // already show the NEW run while the old rule is still armed. Drain
+            // the respawn flag HERE, after the snapshot: the reader applies
+            // `Respawned` before that frame, so if the snapshot shows the new
+            // run the flag is already set. On true, end this window's rules (as
+            // `pump_respawns` does) and skip matching, so nothing is sent into
+            // the new program.
+            if self.apphost.take_respawned(aid) {
+                self.handle_respawn(win, aid);
+                continue;
+            }
+            // A scrolled-back view shows history, not the live program: the
+            // rule never matches from it (and stays reset), so a person reading
+            // backscroll cannot trigger an answer for a prompt they are not on.
+            let scrolled = self.apphost.scroll_offset(aid) != 0;
             let Some(rules) = self.auto_answers.get_mut(&win) else { continue };
             let mut finished: Vec<String> = Vec::new();
             rules.retain_mut(|rule| {
-                match rule.step(grid.as_ref(), now, person_typed) {
+                match rule.step(grid.as_ref(), now, person_typed, scrolled) {
                     Step::Wait => true,
                     Step::Send(bytes) => {
                         crate::dbg_log(&format!("autoanswer: answering {:?} with {:?}", rule.text(), bytes));
@@ -1287,6 +1382,70 @@ impl SessionCore {
             }
             if !finished.is_empty() {
                 self.auto_unmatched.entry(win).or_default().extend(finished);
+            }
+        }
+    }
+
+    /// End the pending `--answer` rules and note a new seat start for any window
+    /// whose app's child was replaced in place (`respawn` / `tuiui restart`)
+    /// since the last pump (tsk-cwqmjh item 1). A respawn keeps the SAME
+    /// `AppId`, so neither the seat watch's new-app-id branch nor `reap_dead`
+    /// notices the run changed; without this a rule armed for the old run could
+    /// fire into the new one. For each such window: the unfired rules move to
+    /// `answers_unmatched` (they belong to the run that is gone, listed like a
+    /// cancel or expiry so `tuiui ps` reports them) and, if the window stands for
+    /// an enabled owned seat, the seat watch notes a new start (clearing a give-up
+    /// and a pending restart, exactly as a fresh launch would). Called from the
+    /// daemon's frame loop and the client loop, BEFORE `pump_auto_answers`, so a
+    /// respawn that lands between two answer pumps still ends the rules before
+    /// the next step can match text from the new run.
+    pub fn pump_respawns(&mut self) {
+        // Windows whose app respawned: drain the host's per-app flag first.
+        let respawned: Vec<(WindowId, crate::apphost::AppId)> = self
+            .contents
+            .iter()
+            .filter_map(|(w, c)| matches!(c, WinContent::App(_)).then_some((*w, c)))
+            .filter_map(|(w, c)| match c {
+                WinContent::App(a) => Some((w, *a)),
+                _ => None,
+            })
+            .filter(|(_, aid)| self.apphost.take_respawned(*aid))
+            .collect();
+        for (win, aid) in respawned {
+            self.handle_respawn(win, aid);
+        }
+    }
+
+    /// End one window's pending `--answer` rules into `answers_unmatched` and
+    /// note a new seat start when the window stands for an enabled owned seat.
+    /// Shared by [`Self::pump_respawns`] (the periodic drain) and
+    /// [`Self::pump_auto_answers`] (the race guard: the reader can apply
+    /// `Respawned` + the new run's first frame between the two pumps, so the
+    /// answer pump re-checks the flag AFTER its snapshot and ends the rules
+    /// before it can read the new run's screen; tsk-cwqmjh review 13185).
+    fn handle_respawn(&mut self, win: WindowId, aid: crate::apphost::AppId) {
+        let now = epoch_now();
+        // End the window's pending rules into answers_unmatched.
+        if let Some(rules) = self.auto_answers.remove(&win) {
+            let texts: Vec<String> = rules.iter().filter(|r| !r.fired()).map(|r| r.text().to_string()).collect();
+            if !texts.is_empty() {
+                crate::dbg_log(&format!("autoanswer: respawn ended {} pending rule(s) for window {win:?}: {texts:?}", texts.len()));
+                self.auto_unmatched.entry(win).or_default().extend(texts);
+            }
+        }
+        // Note a new start if the window stands for an enabled owned seat.
+        let seat_name = self.app_keys.get(&win).cloned();
+        if let Some(name) = seat_name {
+            let seats = self.seats_for_watch();
+            let scope = crate::seats::Scope::current();
+            if seats.seats.iter().any(|s| s.name == name && s.enabled && scope.owns(s)) {
+                let entry = self.seat_watch.entry_mut(&name);
+                entry.watch.note_start(now);
+                entry.clear_restart();
+                entry.running = true;
+                entry.running_app = Some(aid.0);
+                entry.handled_app = None;
+                self.persist_seat_watch();
             }
         }
     }
@@ -1338,6 +1497,35 @@ impl SessionCore {
     #[doc(hidden)]
     pub fn auto_answers_for_test(&self, id: WindowId) -> usize {
         self.auto_answers.get(&id).map_or(0, Vec::len)
+    }
+
+    /// The seat watch's decision state for `name` (for tests): the pending
+    /// restart and the exit count. `None` when the seat has no watch entry.
+    #[doc(hidden)]
+    pub fn seat_watch_for_test(&self, name: &str) -> Option<(Option<u64>, usize)> {
+        self.seat_watch.entry(name).map(|e| (e.restart_at, e.watch.exit_count()))
+    }
+
+    /// Whether the watch believes `name` is running (for tests).
+    #[doc(hidden)]
+    pub fn seat_watch_running_for_test(&self, name: &str) -> bool {
+        self.seat_watch.entry(name).is_some_and(|e| e.running)
+    }
+
+    /// Seed the seat watch's exit history for `name` (for tests), so a test can
+    /// build up prior crashes before a healthy run and a crash.
+    #[doc(hidden)]
+    pub fn seed_seat_watch_exits_for_test(&mut self, name: &str, exits: &[u64]) {
+        self.seat_watch.entry_mut(name).watch.seed_exits_for_test(exits);
+    }
+
+    /// Drive the seat watch with the seats and the app window the test supplies
+    /// (for tests). `now` is the injected clock.
+    #[doc(hidden)]
+    pub fn step_seat_watch_for_test(&mut self, seats: crate::seats::Seats, now: u64) {
+        self.seat_source_override = Some(seats);
+        self.step_seat_watch_at(now);
+        self.seat_source_override = None;
     }
 
     /// The `--answer` rules of a window that ended without matching (for
@@ -1398,6 +1586,12 @@ impl SessionCore {
             self.contents.insert(id, WinContent::App(aid));
             self.titles.push((id, meta.title));
             self.last_meta.insert(id, bytes);
+            // The unmatched-answer list is part of the app's persisted state:
+            // restore it so the next sync_app_meta does not wipe what
+            // `tuiui ps --json` reported (tsk-4v3kbc item 6).
+            if !meta.answers_unmatched.is_empty() {
+                self.auto_unmatched.insert(id, meta.answers_unmatched);
+            }
             restored += 1;
         }
         if restored > 0 {
@@ -1901,17 +2095,19 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// dispatches to private sub-handlers so that none of the internal
     /// machinery (WM, PTY handles, drag state) leaks through the public API.
     pub fn apply(&mut self, msg: ClientMsg) {
-        if !matches!(
-            msg,
-            ClientMsg::MouseDown(_)
-                | ClientMsg::MouseUp(_)
-                | ClientMsg::MouseDrag(_)
-                | ClientMsg::MouseInput(_)
-                | ClientMsg::Resize { .. }
-                | ClientMsg::Key(_)
-                | ClientMsg::RenameChar(_)
-                | ClientMsg::RenameBackspace
-        ) {
+        if !self.quiet_apply
+            && !matches!(
+                msg,
+                ClientMsg::MouseDown(_)
+                    | ClientMsg::MouseUp(_)
+                    | ClientMsg::MouseDrag(_)
+                    | ClientMsg::MouseInput(_)
+                    | ClientMsg::Resize { .. }
+                    | ClientMsg::Key(_)
+                    | ClientMsg::RenameChar(_)
+                    | ClientMsg::RenameBackspace
+            )
+        {
             crate::dbg_log(&format!("apply {:?}", msg));
         }
         match msg {
@@ -2219,14 +2415,18 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::ActivityKill => {
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
-                        self.apphost.kill(AppId(app_id));
+                        if self.disable_seat_for_app(app_id) {
+                            self.apphost.kill(AppId(app_id));
+                        }
                     }
                 }
             }
             ClientMsg::ActivityConfirmKill => {
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
-                        self.apphost.kill(AppId(app_id));
+                        if self.disable_seat_for_app(app_id) {
+                            self.apphost.kill(AppId(app_id));
+                        }
                     }
                 }
             }
@@ -2425,7 +2625,13 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(action) = self.confirm_close.confirm() {
                     match action {
                         CloseAction::Detach(id) => self.detach(id),
-                        CloseAction::Kill(id) => self.close(id, CloseCause::ConfirmKey),
+                        CloseAction::Kill(id) => {
+                            // Refuse the kill when the seat cannot be disabled:
+                            // a killed-but-enabled seat is restarted (tsk-cednkh).
+                            if self.disable_seat_for_window(id) {
+                                self.close(id, CloseCause::ConfirmKey);
+                            }
+                        }
                         CloseAction::Cancel => {}
                     }
                 }
@@ -3470,7 +3676,13 @@ or a remote-side error — its authorized_keys was left untouched)",
         if kind == MouseKind::Down && self.confirm_close.is_open() {
             match self.confirm_close.on_click(p, self.w, self.h) {
                 Some(CloseAction::Detach(id)) => self.detach(id),
-                Some(CloseAction::Kill(id)) => self.close(id, CloseCause::ConfirmClick),
+                Some(CloseAction::Kill(id)) => {
+                    // Refuse the kill when the seat cannot be disabled:
+                    // a killed-but-enabled seat is restarted (tsk-cednkh).
+                    if self.disable_seat_for_window(id) {
+                        self.close(id, CloseCause::ConfirmClick);
+                    }
+                }
                 Some(CloseAction::Cancel) | None => {}
             }
             return;
@@ -3818,6 +4030,14 @@ or a remote-side error — its authorized_keys was left untouched)",
                             };
                         }
                         Some(WinContent::Activity(a)) => activity_kill = a.handle_click(local, cr.w),
+                        // A click inside an app's content area is the person taking
+                        // over (tsk-4v3kbc item 2): record it as person input so
+                        // pending --answer rules end exactly like typing. Apps with
+                        // mouse reporting capture clicks earlier and record it
+                        // themselves; this is the keyboard-first path.
+                        Some(WinContent::App(aid)) => {
+                            self.last_app_input.insert(*aid, std::time::Instant::now());
+                        }
                         _ => {}
                     }
                 }
@@ -4450,12 +4670,548 @@ or a remote-side error — its authorized_keys was left untouched)",
         let install_finished = dead.iter().any(|id| {
             self.titles.iter().any(|(i, t)| i == id && t.starts_with("install:"))
         });
+        // Drain seat exits BEFORE the windows close (tsk-cednkh round-2 item 1,
+        // the sw4 flake): the daemon steps the seat watch and then reaps in the
+        // same tick, and an app that dies between the two `is_alive` checks
+        // would otherwise be closed without the watch ever seeing its exit --
+        // no restart would be scheduled and the seat was lost for the session.
+        let now = epoch_now();
+        for id in &dead {
+            self.handle_seat_exit(*id, now);
+        }
         for id in dead {
             self.close(id, CloseCause::AppExited);
         }
+        // A restart scheduled here must survive a daemon restart before the
+        // next watch step persists it (tsk-cednkh round-2 item 2 reads it back).
+        self.persist_seat_watch();
         if install_finished {
             self.refresh_installed_apps();
         }
+    }
+
+    /// Drain the exit of the app window `win` exactly once (tsk-cednkh
+    /// round-2 item 1). Called by `step_seat_watch_at` AND by `reap_dead`, so
+    /// an app that dies between the two `is_alive` checks is still handled
+    /// before the window closes: a crash schedules a restart, a clean exit or
+    /// a deliberate stop does not. A window that is not an enabled seat of
+    /// this instance, or whose exit is already handled, changes nothing.
+    fn handle_seat_exit(&mut self, win: WindowId, now: u64) {
+        let aid = match self.contents.get(&win) {
+            Some(WinContent::App(aid)) => *aid,
+            _ => return,
+        };
+        let Some(name) = self.app_keys.get(&win).cloned() else { return };
+        let seats = self.seats_for_watch();
+        let scope = crate::seats::Scope::current();
+        if !seats.seats.iter().any(|s| scope.owns(s) && s.enabled && s.name == name) {
+            return;
+        }
+        {
+            let entry = self.seat_watch.entry_mut(&name);
+            if entry.handled_app == Some(aid.0) {
+                return;
+            }
+            entry.handled_app = Some(aid.0);
+            entry.running = false;
+        }
+        let code = self.apphost.take_exit_code(aid);
+        let entry = self.seat_watch.entry_mut(&name);
+        match code {
+            Some(0) => {
+                // Deliberate clean exit: not a crash, no restart, no count.
+                crate::dbg_log(&format!("seatwatch: seat {name} exited cleanly (code 0); not restarted"));
+            }
+            Some(c) => {
+                // A crash: schedule a restart or give up.
+                let decision = entry.watch.note_exit(now);
+                match decision {
+                    crate::seatwatch::Decision::Restart(delay) => {
+                        entry.restart_at = Some(now.saturating_add(delay));
+                        crate::dbg_log(&format!(
+                            "seatwatch: seat {name} exited by itself (code {c}); restart in {delay}s"
+                        ));
+                    }
+                    crate::seatwatch::Decision::GiveUp => {
+                        entry.restart_at = None;
+                        crate::dbg_log(&format!(
+                            "seatwatch: seat {name} exited by itself (code {c}) too often; giving up"
+                        ));
+                    }
+                }
+            }
+            None => {
+                // A deliberate stop, or an app server that sends no code:
+                // never a crash to restart (rule 6).
+                crate::dbg_log(&format!(
+                    "seatwatch: seat {name} exited with no code (stopped or unknown); not restarted"
+                ));
+            }
+        }
+    }
+
+    /// Step the seat restart watch (tsk-cednkh). Called by the daemon's detached
+    /// tick AND by `serve_client`, so both paths share one decision and one state.
+    ///
+    /// For every ENABLED seat of this instance that has an app window:
+    /// - the app is alive and this is a new app id -> note the start (clears a
+    ///   give-up; covers `seat start` and `tuiui start`), remember the app id.
+    /// - the app is dead and its exit has not been handled -> drain the exit code
+    ///   ONCE. `Some(non-zero)` is a crash: schedule a restart (or give up).
+    ///   `Some(0)` is a deliberate clean exit: no restart, no count. `None` (a
+    ///   deliberate stop, or an app server that sends no code) is never restarted.
+    /// - a restart whose time has come -> relaunch through the `seat start` path.
+    ///
+    /// Does not close windows itself: dead windows are closed by `reap_dead`
+    /// (which drains seat exits first, so an exit between the two `is_alive`
+    /// checks is still handled), and `fire_due_restarts` closes a seat's dead
+    /// window right before relaunching it, so the relaunched app is the only
+    /// window. The apphost removes exited apps from its own list on its side.
+    /// Each exit is handled exactly once, shared with `reap_dead` via
+    /// `handle_seat_exit`, through the `handled_app` id plus the draining
+    /// `take_exit_code`.
+    pub fn step_seat_watch(&mut self) {
+        self.step_seat_watch_at(epoch_now())
+    }
+
+    /// [`step_seat_watch`](Self::step_seat_watch) with the clock supplied by the
+    /// caller, so a test can drive the watch through a healthy run and a crash
+    /// without waiting. The daemon always uses `epoch_now()`.
+    pub fn step_seat_watch_at(&mut self, now: u64) {
+        // The seats are re-read only when the file changed (a stat check), and
+        // the daemon must not restart a seat a person just disabled.
+        let seats = self.seats_for_watch();
+        let scope = crate::seats::Scope::current();
+        let enabled: Vec<crate::seats::Seat> =
+            seats.seats.into_iter().filter(|s| scope.owns(s) && s.enabled).collect();
+        if enabled.is_empty() {
+            // Nothing to watch, but a pending restart may still be due.
+            self.fire_due_restarts(&enabled, now);
+            return;
+        }
+        for seat in &enabled {
+            // The app window(s) this seat stands for, by launch name.
+            let windows: Vec<WindowId> = self
+                .contents
+                .iter()
+                .filter(|(w, _)| matches!(self.contents.get(w), Some(WinContent::App(_))) && self.app_keys.get(*w).map(String::as_str) == Some(seat.name.as_str()))
+                .map(|(w, _)| *w)
+                .collect();
+            for win in windows {
+                let aid = match self.contents.get(&win) {
+                    Some(WinContent::App(aid)) => *aid,
+                    _ => continue,
+                };
+                let alive = self.apphost.is_alive(aid);
+                if alive {
+                    let entry = self.seat_watch.entry_mut(&seat.name);
+                    // Note the start only when this is a NEW app id for the
+                    // seat (a start, or a restart): that clears a give-up and
+                    // records the start for the ten-minute reset. A seat that
+                    // simply keeps running is NOT re-noted, or `last_start`
+                    // would stay one tick old and the reset would never fire
+                    // (review 12750 MUST FIX 1). The app id is tracked apart
+                    // from `handled_app` (the drained exit), so the same app
+                    // stepping every tick is seen as one run.
+                    if entry.running_app != Some(aid.0) {
+                        entry.watch.note_start(now);
+                        // A new run supersedes any pending restart (tsk-cednkh
+                        // round-2 item 3): a manual `seat start` during a
+                        // backoff must not be followed by the deadline firing
+                        // a second instance.
+                        entry.clear_restart();
+                    }
+                    entry.running = true;
+                    entry.running_app = Some(aid.0);
+                    entry.handled_app = None;
+                    continue;
+                }
+                // Dead. Drain the exit once (shared with `reap_dead`, so an
+                // exit the watch never sees is still handled at the reap).
+                self.handle_seat_exit(win, now);
+            }
+        }
+        // Fire any restart whose time has come (and clear the dead window's
+        // bookkeeping so the relaunch is the only new window).
+        self.fire_due_restarts(&enabled, now);
+        self.persist_seat_watch();
+    }
+
+    /// Whether the detached loop needs to wake for the seat watch: an enabled
+    /// seat has an app window whose exit is not handled yet, or a restart is
+    /// waiting for its time. (Rule 1, robust reading: a death between ticks must
+    /// still wake the loop, so an unhandled window counts, alive or dead.)
+    pub fn seat_watch_needs_tick(&self) -> bool {
+        let seats = self.seats_for_watch();
+        let scope = crate::seats::Scope::current();
+        // Any pending restart that is due or waiting?
+        if seats.seats.iter().any(|s| {
+            scope.owns(s)
+                && s.enabled
+                && self.seat_watch.entry(&s.name).is_some_and(|e| e.restart_at.is_some())
+        }) {
+            return true;
+        }
+        // Any enabled seat with an app window whose exit is not handled?
+        for (w, content) in &self.contents {
+            if !matches!(content, WinContent::App(_)) {
+                continue;
+            }
+            let Some(name) = self.app_keys.get(w) else { continue };
+            if !seats.seats.iter().any(|s| scope.owns(s) && s.enabled && s.name == *name) {
+                continue;
+            }
+            let aid = match content {
+                WinContent::App(aid) => *aid,
+                _ => continue,
+            };
+            let handled = self
+                .seat_watch
+                .entry(name)
+                .is_some_and(|e| e.handled_app == Some(aid.0) && !e.running);
+            if !handled {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fire every due restart: relaunch the seat through the `seat start` path
+    /// (`ClientMsg::Launch`), clear the pending restart and the handled id, and
+    /// note the start. The dead window is left open (rule 3/4); the relaunch adds
+    /// a new window and the next step sees the new app id as a start.
+    fn fire_due_restarts(&mut self, enabled: &[crate::seats::Seat], now: u64) {
+        // Which enabled seats have a restart due? Collect the names first so no
+        // borrow of `self.seat_watch` is held across the `self` calls below.
+        // A seat with a LIVE window is skipped (tsk-cednkh round-2 item 3):
+        // the pending restart was already superseded by a start, and firing
+        // it would launch a second instance.
+        let due: Vec<String> = enabled
+            .iter()
+            .filter(|s| {
+                self.seat_watch.entry(&s.name).is_some_and(|e| e.restart_due(now))
+                    && !self.contents.iter().any(|(w, c)| {
+                        matches!(c, WinContent::App(aid)
+                            if self.app_keys.get(w).map(String::as_str) == Some(s.name.as_str())
+                                && self.apphost.is_alive(*aid))
+                    })
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        for name in due {
+            // Re-read the seats fresh BEFORE closing the dead window or
+            // clearing the pending restart (tsk-cednkh final review item B):
+            // `enabled` is the snapshot from the start of the tick, and a
+            // person may have disabled, removed or edited the seat in
+            // between. But when the fresh read FAILS the restart must not be
+            // lost: keep `restart_at` and the dead window and retry next tick
+            // (pre-fix both were cleared before the read, so a failed read
+            // lost the restart forever).
+            let scope = crate::seats::Scope::current();
+            let fresh = match self.load_seats_checked() {
+                Ok(seats) => seats,
+                Err(e) => {
+                    crate::dbg_log(&format!(
+                        "seatwatch: seat {name} restart kept pending: seats could not be read ({e})"
+                    ));
+                    continue;
+                }
+            };
+            // Close the dead window(s) for this seat first, so the relaunch
+            // is the only window and the exited app is not left listed
+            // forever (also when the seat is gone: the round-2 code closed
+            // them before the fresh read either way).
+            let dead: Vec<WindowId> = self
+                .contents
+                .iter()
+                .filter(|(w, content)| {
+                    matches!(content, WinContent::App(_))
+                        && self.app_keys.get(w).map(String::as_str) == Some(name.as_str())
+                        && match content {
+                            WinContent::App(aid) => !self.apphost.is_alive(*aid),
+                            _ => false,
+                        }
+                })
+                .map(|(w, _)| *w)
+                .collect();
+            for w in dead {
+                self.close(w, CloseCause::AppExited);
+            }
+            // Clear the pending restart and the handled id BEFORE relaunching, so
+            // the relaunch's own window is not mistaken for another exit.
+            {
+                let entry = self.seat_watch.entry_mut(&name);
+                entry.clear_restart();
+                entry.handled_app = None;
+            }
+            let Some(seat) = fresh
+                .seats
+                .iter()
+                .find(|s| scope.owns(s) && s.enabled && s.name == name)
+            else {
+                // The seat is no longer an enabled seat of this instance: the
+                // pending restart is superseded, nothing to relaunch.
+                continue;
+            };
+            match seat.launch_args() {
+                Ok(la) => {
+                    let msg = ClientMsg::Launch {
+                        name: seat.name.clone(),
+                        command: la.command.clone(),
+                        args: la.args.clone(),
+                        cwd: la.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        maximized: la.maximized,
+                        answers: la.answers.clone(),
+                        answer_timeout: la.answer_timeout,
+                    };
+                    // Quiet: the seat is logged by name below; the `apply`
+                    // dump would additionally print args and `--answer` rules
+                    // on every restart (tsk-cednkh round-2 item 5).
+                    self.quiet_apply = true;
+                    self.apply(msg);
+                    self.quiet_apply = false;
+                    // Record the run if a window for the seat exists after
+                    // the launch (tsk-cednkh round-2 item 4, corrected by
+                    // final review item D): a failed spawn (no window) must
+                    // not stick the seat with `running = true`, but a child
+                    // that exits fast with code 0 DID spawn successfully, and
+                    // reading its fast death as a failed launch would relaunch
+                    // it on every backoff, forever. The check is that the
+                    // window exists (launch_in only inserts it when the spawn
+                    // succeeded); the dead window's clean exit is drained by
+                    // the watch on the next tick (code 0, never restarted).
+                    let launched = self
+                        .contents
+                        .iter()
+                        .any(|(w, c)| matches!(c, WinContent::App(_))
+                            && self.app_keys.get(w).map(String::as_str) == Some(seat.name.as_str()));
+                    // The same restart event's second half (tsk-cednkh
+                    // round-2 item 14): outcome only, no duplicate wording.
+                    if launched {
+                        crate::dbg_log(&format!("seatwatch: seat {} relaunched", seat.name));
+                    } else {
+                        crate::dbg_log(&format!(
+                            "seatwatch: seat {} relaunch failed; retrying in {}s",
+                            seat.name,
+                            crate::seatwatch::FIRST_DELAY_S
+                        ));
+                    }
+                    let entry = self.seat_watch.entry_mut(&name);
+                    if launched {
+                        entry.watch.note_start(now);
+                        entry.running = true;
+                    } else {
+                        entry.running = false;
+                        entry.restart_at = Some(now.saturating_add(crate::seatwatch::FIRST_DELAY_S));
+                    }
+                }
+                Err(e) => {
+                    crate::dbg_log(&format!("seatwatch: seat {name} could not be relaunched: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Load the seats file fresh, telling "no file" from "could not read"
+    /// (tsk-cednkh final review items B, C and E): a MISSING seats file
+    /// holds no seats and is `Ok(empty)`; a file that cannot be read, statted,
+    /// opened or parsed is an `Err`. The kill path must fail closed on the
+    /// error (item E, like `tuiui kill-app`), the seat-watch fresh read must
+    /// keep its pending restart on the error (item B), and the hot-path cache
+    /// must not cache the error (item C). A test override (`seat_source_override`)
+    /// always wins; a test file (`seats_file_override`) is read and parsed
+    /// like the real one.
+    fn load_seats_checked(&self) -> Result<crate::seats::Seats, String> {
+        if let Some(ref override_seats) = self.seat_source_override {
+            return Ok(override_seats.clone());
+        }
+        if let Some(ref path) = self.seats_file_override {
+            return match std::fs::read_to_string(path) {
+                Ok(text) => crate::seats::Seats::parse(&text)
+                    .map_err(|e| format!("{}: {e}", path.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(crate::seats::Seats::default()),
+                Err(e) => Err(format!("{}: {e}", path.display())),
+            };
+        }
+        match crate::seats::Store::open() {
+            Ok(store) => store.load(),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The seats file's stat for the freshness cache: `(mtime, length, inode)`,
+    /// or `None` when the file is missing or cannot be statted. The override
+    /// file is statted like the real one, so a test drives the real path.
+    fn seats_file_stat(&self) -> Option<SeatsFileStat> {
+        if let Some(ref path) = self.seats_file_override {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(path).ok()?;
+            let mtime = meta.modified().ok()?;
+            return Some((mtime, meta.len(), meta.ino()));
+        }
+        crate::seats::Store::open().ok()?.stat()
+    }
+
+    /// The seats file for the seat watch's hot path, re-read only when the file
+    /// changed (tsk-cednkh round-2 item 6, replacing the old one-second time
+    /// cache; fix round review 12750 MUST FIX 2). [`step_seat_watch_at`] and
+    /// [`seat_watch_needs_tick`] both need the seats every tick; without this
+    /// they each read `seats.toml`, so a running seat cost two reads a second.
+    /// The cache is keyed on the file's stat (mtime, length, inode), so a
+    /// healthy run costs one `stat` per tick instead of a read, and a change
+    /// within the same second is picked up on the next tick. A clock that jumps
+    /// backwards or forwards cannot make the watch serve a stale list (the old
+    /// time cache could). A test override (`seat_source_override`) always wins,
+    /// uncached. The cache is a `RefCell` so the `&self` reader
+    /// (`seat_watch_needs_tick`) can refresh it; the borrow is dropped before
+    /// the fresh read, so there is no nested borrow.
+    fn seats_for_watch(&self) -> crate::seats::Seats {
+        if let Some(ref override_seats) = self.seat_source_override {
+            return override_seats.clone();
+        }
+        let stat = self.seats_file_stat();
+        {
+            let cache = self.seats_cache.borrow();
+            if let Some((cached_stat, seats)) = cache.as_ref() {
+                if *cached_stat == stat {
+                    return seats.clone();
+                }
+            }
+        }
+        match self.load_seats_checked() {
+            // A read that FAILED (a stat that succeeded but a read, open or
+            // parse error) is answered empty for this tick but NOT cached:
+            // caching it froze the watch on "no seats" for as long as the
+            // file kept that stat (tsk-cednkh final review item C). A
+            // missing file is `Ok(empty)` and caches as before (item 6).
+            Ok(seats) => {
+                *self.seats_cache.borrow_mut() = Some((stat, seats.clone()));
+                seats
+            }
+            Err(_) => crate::seats::Seats::default(),
+        }
+    }
+
+    /// Disable the saved seat an app window stands for, so a deliberate kill is
+    /// not restarted (tsk-cednkh). Maps the window's app id to its launch name
+    /// (`app_keys`), then to an ENABLED seat of this instance; a window that is
+    /// not a seat, or a seat already disabled, changes nothing. Called BEFORE the
+    /// kill on every kill path (close dialog, Activity Monitor).
+    fn disable_seat_for_window(&mut self, win: WindowId) -> bool {
+        let Some(name) = self.app_keys.get(&win).cloned() else { return true };
+        self.disable_seat_for_name(&name)
+    }
+
+    /// Disable the ENABLED seat called `name` of this instance (tsk-cednkh). A
+    /// name that is no seat, or a seat already disabled, changes nothing. Called
+    /// BEFORE a deliberate kill so the daemon does not restart what a person
+    /// stopped. Returns `false` when the disable failed (the caller must NOT
+    /// kill the seat and must report the error); `true` when the seat was
+    /// disabled or needed no action.
+    ///
+    /// Fails closed when the seats file cannot be read (tsk-cednkh final review
+    /// item E): "could not check" is not "not a seat", and an enabled seat with
+    /// an unreadable file may still be one the daemon owes a restart, so the
+    /// kill is refused like `tuiui kill-app` does (bus 13037). A MISSING file
+    /// holds no seats and stays fine.
+    fn disable_seat_for_name(&mut self, name: &str) -> bool {
+        let seats = match self.load_seats_checked() {
+            Ok(seats) => seats,
+            Err(e) => {
+                let msg = format!(
+                    "seatwatch: could not read the seats file before a kill (seat {name}): \
+                     {e}; the kill was NOT sent"
+                );
+                crate::dbg_log(&msg);
+                return false;
+            }
+        };
+        let scope = crate::seats::Scope::current();
+        let enabled = seats
+            .seats
+            .iter()
+            .any(|s| scope.owns(s) && s.enabled && s.name == name);
+        if !enabled {
+            return true;
+        }
+        match crate::seats::Store::open() {
+            Ok(store) => match store.disable(&scope, &[name.to_string()]) {
+                Ok(_) => true,
+                Err(e) => {
+                    let msg = format!(
+                        "seatwatch: could not disable seat {name} before a kill: {e}; \
+                         the kill was NOT sent so the seat is not restarted unexpectedly"
+                    );
+                    crate::dbg_log(&msg);
+                    false
+                }
+            },
+            Err(e) => {
+                let msg = format!(
+                    "seatwatch: could not open the seats store before a kill (seat {name}): \
+                     {e}; the kill was NOT sent"
+                );
+                crate::dbg_log(&msg);
+                false
+            }
+        }
+    }
+
+    /// Disable the saved seat an app (by app id) stands for, for the Activity
+    /// Monitor's kill, which works on app ids and not window ids (tsk-cednkh).
+    /// Returns `false` when the disable failed (the caller must NOT kill).
+    fn disable_seat_for_app(&mut self, app: u64) -> bool {
+        let name = self
+            .contents
+            .iter()
+            .find(|(_, c)| matches!(c, WinContent::App(a) if a.0 == app))
+            .and_then(|(w, _)| self.app_keys.get(w).cloned());
+        match name {
+            Some(name) => self.disable_seat_for_name(&name),
+            None => true,
+        }
+    }
+
+    /// Write the watch state to the instance's socket directory (0600), so a
+    /// reload keeps the count. A failed write is non-fatal. Saved only when the
+    /// state changed (tsk-cednkh fix round, review 12750 MUST FIX 2): while any
+    /// enabled seat runs, `step_seat_watch` ends here every tick, and writing
+    /// and fsyncing unconditionally was one disk write a second for as long as
+    /// the seat lived. The cache is updated only on a successful write, so a
+    /// failed write retries next tick.
+    ///
+    /// Writes only when this core IS the watch's owner (tsk-cednkh final review
+    /// item A): a test override dir, or the daemon's dir that
+    /// [`load_seat_watch`](Self::load_seat_watch) recorded. An in-process core
+    /// (a test, a client process) that never loaded a watch keeps its state in
+    /// memory and never writes, so it can never clobber the daemon's real
+    /// `seatwatch.toml` (the review: every SessionCore's `reap_dead` wrote its
+    /// empty watch into the real socket dir).
+    fn persist_seat_watch(&mut self) {
+        if self.last_saved_watch.as_ref() == Some(&self.seat_watch) {
+            return;
+        }
+        let dir = match self.seat_watch_dir_override.clone().or_else(|| self.daemon_seat_watch_dir.clone()) {
+            Some(dir) => dir,
+            None => return,
+        };
+        if let Err(e) = seatwatch::save(&dir, &self.seat_watch) {
+            crate::dbg_log(&format!("seatwatch: could not save the watch state: {e}"));
+            return;
+        }
+        self.last_saved_watch = Some(self.seat_watch.clone());
+    }
+
+    /// Load the seat watch from `dir` at daemon start (tsk-cednkh round-2
+    /// item 2): a reload must not lose the exit counts, the give-up flag, or
+    /// a pending restart. A missing or unreadable file loads empty (the same
+    /// leniency as [`seatwatch::load`]). Only the daemon calls this; in-process
+    /// cores stay empty and write nothing (tsk-cednkh final review item A), so
+    /// tests never pick up a developer's watch file and never clobber it.
+    pub fn load_seat_watch(&mut self, dir: &std::path::Path) {
+        self.seat_watch = seatwatch::load(dir);
+        self.last_saved_watch = Some(self.seat_watch.clone());
+        self.daemon_seat_watch_dir = Some(dir.to_path_buf());
     }
 
     /// The focused app's content rect IFF that app currently captures the
@@ -4928,6 +5684,153 @@ mod tests {
         }
     }
 
+    /// A fully controllable apphost for the seat-watch unit tests: the test
+    /// decides when an app is alive, dies, and with what code. Exit codes
+    /// survive `remove` (like the real host's bounded exit memory), and a
+    /// deliberate `kill` leaves no code (like the real host).
+    struct SeatTestHost {
+        inner: std::sync::Arc<std::sync::Mutex<SeatTestState>>,
+    }
+    struct SeatTestState {
+        next: u64,
+        alive: HashMap<u64, bool>,
+        exits: HashMap<u64, u32>,
+        /// When set, `spawn` fails (tsk-cednkh round-2 item 4: a restart
+        /// whose launch errors must keep a restart pending, not stick the
+        /// seat with `running = true`).
+        fail_spawn: bool,
+        /// When set, `spawn` SUCCEEDS but the program exits fast with code 0
+        /// (tsk-cednkh final review item D): the window exists, the child is
+        /// already dead, and its exit code is 0. A launch that exits 0 on
+        /// purpose is a successful spawn, not a failed one.
+        fast_exit_zero: bool,
+    }
+    impl SeatTestHost {
+        fn new() -> SeatTestHost {
+            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false, fast_exit_zero: false })) }
+        }
+        /// Spawn an app the test controls; returns its id (it starts alive).
+        fn spawn_app(&mut self) -> AppId {
+            let mut st = self.inner.lock().unwrap();
+            st.next += 1;
+            let id = AppId(st.next);
+            st.alive.insert(id.0, true);
+            id
+        }
+        /// A handle the test keeps to drive the app from outside the core.
+        fn ctl(&self) -> std::sync::Arc<std::sync::Mutex<SeatTestState>> {
+            self.inner.clone()
+        }
+    }
+    impl AppHost for SeatTestHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            let fast_exit_zero = {
+                let st = self.inner.lock().unwrap();
+                if st.fail_spawn {
+                    return Err(std::io::Error::other("seat test: spawn disabled"));
+                }
+                st.fast_exit_zero
+            };
+            if fast_exit_zero {
+                // A successful spawn whose program exits fast with code 0:
+                // the id is handed out, the child is already dead, and the
+                // exit code is 0 (a clean exit, never a crash).
+                let mut st = self.inner.lock().unwrap();
+                st.next += 1;
+                let id = AppId(st.next);
+                st.alive.insert(id.0, false);
+                st.exits.insert(id.0, 0);
+                return Ok(id);
+            }
+            Ok(self.spawn_app())
+        }
+        fn input(&mut self, _id: AppId, _bytes: &[u8]) {}
+        fn resize(&mut self, _id: AppId, _cols: i32, _rows: i32) {}
+        fn kill(&mut self, id: AppId) {
+            self.inner.lock().unwrap().alive.insert(id.0, false);
+        }
+        fn is_alive(&mut self, id: AppId) -> bool {
+            *self.inner.lock().unwrap().alive.get(&id.0).unwrap_or(&false)
+        }
+        fn take_exit_code(&mut self, id: AppId) -> Option<u32> {
+            self.inner.lock().unwrap().exits.remove(&id.0)
+        }
+        fn snapshot(&self, _id: AppId) -> Option<crate::buffer::CellBuffer> {
+            Some(crate::buffer::CellBuffer::new(4, 2))
+        }
+        fn placements(&self, _id: AppId) -> Vec<crate::kittygfx::Placement> { Vec::new() }
+        fn image_png(&self, _id: AppId, _image_id: u32) -> Option<Vec<u8>> { None }
+        fn list(&self) -> Vec<AppId> {
+            self.inner.lock().unwrap().alive.iter().filter(|(_, a)| **a).map(|(k, _)| AppId(*k)).collect()
+        }
+        fn set_meta(&mut self, _id: AppId, _meta: Vec<u8>) {}
+        fn meta(&self, _id: AppId) -> Option<Vec<u8>> { None }
+        fn remove(&mut self, id: AppId) {
+            // Like the real host: the exit code survives the removal (bounded
+            // memory), a deliberate kill left none.
+            self.inner.lock().unwrap().alive.remove(&id.0);
+        }
+    }
+
+    /// A seat that ran healthily for over ten minutes and then crashes is
+    /// fresh: the give-up count starts over (tsk-cednkh fix round). The seat
+    /// carries four prior exits inside the window, so the crash is the fifth:
+    /// at f0b8bea the alive branch notes the start on EVERY tick, `last_start`
+    /// ends up one second old, the ten-minute reset never fires, and this
+    /// crash gives up (count 5) instead of restarting after 5 s (count 1).
+    #[test]
+    fn a_ten_minute_healthy_run_resets_the_give_up_count() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // Hermetic: the watch persists into the private dir, the seats come
+        // from the override, never from the real config or socket dirs.
+        core.seat_watch_dir_override = Some(dir.clone());
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core.seat_source_override = Some(seats);
+        // The seat's app window, as a launch would have registered it.
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        // Four prior crashes inside the give-up window (relative to t=701:
+        // 701-100=601 s, well inside the 30 min).
+        core.seed_seat_watch_exits_for_test("sleeper", &[100, 200, 300, 400]);
+        // The app runs: step the watch every second for a full ten minutes.
+        for t in 0..=700u64 {
+            core.step_seat_watch_at(t);
+        }
+        // The app dies with code 3 after the healthy run.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(701);
+        // The healthy run reset the count: this is the FIRST exit again, so
+        // the restart comes after the first delay (5 s) and the count is 1.
+        assert_eq!(
+            core.seat_watch_for_test("sleeper"),
+            Some((Some(706), 1)),
+            "a seat that ran 700 s must be fresh: the crash restarts after 5 s with count 1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn desktop_poll_is_throttled() {
         let t0 = std::time::Instant::now();
@@ -5094,5 +5997,1049 @@ mod tests {
         assert!(core.contents.contains_key(&live_win), "respawned app's window must survive reap_dead");
         assert!(!core.contents.contains_key(&dead_win), "a dead app's window must be reaped");
         core.apphost.kill(live);
+    }
+
+    /// (tsk-cednkh round-2 item 1, the sw4 flake) An app that dies BETWEEN the
+    /// seat watch's `is_alive` check and `reap_dead`'s must still get its
+    /// restart scheduled. The daemon steps the watch and then reaps in the same
+    /// tick; before the fix `reap_dead` closed the window without the watch
+    /// ever draining the exit, so no restart was scheduled and the seat was
+    /// lost for the rest of the session.
+    #[test]
+    fn seat_exit_between_watch_and_reap_still_restarts() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-reaprace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // Hermetic: the watch persists into the private dir, the seats come
+        // from the override, never from the real config or socket dirs.
+        core.seat_watch_dir_override = Some(dir.clone());
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core.seat_source_override = Some(seats);
+        // The seat's app window, as a launch would have registered it.
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        // The app is ALIVE when the watch steps: the watch notes the start and
+        // schedules no restart.
+        core.step_seat_watch_at(1000);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper"),
+            Some((None, 0)),
+            "a live app must schedule no restart"
+        );
+        // The app dies AFTER the watch stepped but BEFORE reap_dead checks.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        // reap_dead runs. It must handle the exit (schedule the restart) BEFORE
+        // it closes the window, or the seat is lost.
+        core.reap_dead();
+        let (restart_at, exits) = core
+            .seat_watch_for_test("sleeper")
+            .expect("the seat must have a watch entry");
+        assert!(
+            restart_at.is_some(),
+            "an exit between the watch and the reap must still schedule a restart"
+        );
+        assert_eq!(exits, 1, "the exit is counted exactly once");
+        assert!(
+            !core.contents.contains_key(&win),
+            "reap_dead must still close the dead window"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item A; 13092 test-hygiene fix) An in-process
+    /// core (a test, a client process, never the daemon) must NEVER write the
+    /// watch file into the real socket dir: only the daemon owns `seatwatch.toml`
+    /// there, and a stray write would clobber the daemon's exit counts and
+    /// pending restart. A core that never had `load_seat_watch` called stays
+    /// write-silent even when a seat dies.
+    ///
+    /// 13092: this test used to run against the REAL `socket_dir()` and
+    /// `remove_file` the live `seatwatch.toml` at start AND cleanup, so a local
+    /// `cargo test` would wipe a running daemon's restart state. It now points
+    /// the "dir a non-daemon core would write into" at a temp dir, plants a file
+    /// there to prove the old code wiped it, asserts the real socket dir is
+    /// untouched, and never deletes a live path.
+    #[test]
+    fn an_in_process_core_never_writes_the_watch_file() {
+        // The real socket dir must stay untouched by this test (13092): record
+        // whether a live watch file is present so we can assert it survived.
+        let real_dir = crate::protocol::socket_dir();
+        let real_state = real_dir.join("seatwatch.toml");
+        let real_existed = real_state.exists();
+
+        // A TEMP dir standing in for "the dir a non-daemon core would write
+        // into". Plant a file: the pre-fix test logic (`remove_file` on the
+        // target) would delete it, proving the old code wiped live state.
+        let dir = std::env::temp_dir().join(format!("seatwatch-inprocess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("seatwatch.toml");
+        std::fs::write(&state, b"# planted by the test\n").unwrap();
+        // The pre-fix test would `remove_file` this. Assert it is NOT deleted
+        // merely by an in-process core running (the core must not write here).
+        assert!(state.exists(), "the planted file must exist before the core runs");
+
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // NO load_seat_watch call: this core is in-process (like a test).
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        core.step_seat_watch_at(1000);
+        // The app dies with a crash code: the watch schedules a restart, and
+        // `step_seat_watch_at` ends with persist_seat_watch, which is the
+        // write this test forbids for a non-daemon core.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(1001);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
+            "the crash must still schedule a restart in memory"
+        );
+        // The in-process core must not have written into the temp dir either:
+        // the planted file is still there (unchanged), and the real socket dir
+        // is untouched (13092).
+        assert!(
+            state.exists(),
+            "an in-process core must not write into the watch dir: {} must survive",
+            state.display()
+        );
+        assert_eq!(
+            real_state.exists(),
+            real_existed,
+            "this test must not create or delete the real {} (13092)",
+            real_state.display()
+        );
+
+        // Negative control: a core WITH the daemon's dir still writes it, so
+        // the test above would notice if persistence stopped working entirely.
+        let dir2 = std::env::temp_dir().join(format!("seatwatch-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut host2 = SeatTestHost::new();
+        let aid2 = host2.spawn_app();
+        let mut core2 = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host2));
+        core2.seat_watch_dir_override = Some(dir2.clone());
+        let mut seats2 = crate::seats::Seats::default();
+        seats2.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core2.seat_source_override = Some(seats2);
+        let win2 = WindowId(1);
+        core2.contents.insert(win2, WinContent::App(aid2));
+        core2.app_keys.insert(win2, "sleeper".into());
+        core2.step_seat_watch_at(2000);
+        assert!(
+            dir2.join("seatwatch.toml").exists(),
+            "a core with the daemon's dir must still persist the watch"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+        // Cleanup touches ONLY the temp dir this test created (13092): never
+        // the real socket dir.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item E) A deliberate kill must fail closed like
+    /// `tuiui kill-app` when the seats file cannot be READ: the seat may still
+    /// be an enabled seat whose restart the daemon owes, and "could not check"
+    /// is not "not a seat". Pre-fix, `disable_seat_for_name` read the file
+    /// through `load_seats`, which swallows a read error into an empty list, so
+    /// an unreadable seats.toml looked like "no such seat" and the kill went
+    /// through (returning true), leaving the seat enabled and restartable.
+    /// A MISSING file stays fine (no seats, nothing to disable, kill allowed).
+    #[test]
+    fn a_disable_fails_closed_when_the_seats_file_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-disableread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        std::fs::write(&seats_file, "[[seat]]\nname = \"sleeper\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+        // Unreadable file: not a missing file, a file that cannot be read.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&seats_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = core.disable_seat_for_name("sleeper");
+        std::fs::set_permissions(&seats_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            !refused,
+            "a seats file that cannot be read must fail closed: the kill is refused, \
+             like tuiui kill-app (the seat may still be enabled and restartable)"
+        );
+        // A missing file is NOT an error: no seats, nothing to disable, the
+        // kill is allowed (the daemon cannot restart what was never saved).
+        let _ = std::fs::remove_file(&seats_file);
+        assert!(
+            core.disable_seat_for_name("sleeper"),
+            "a missing seats file holds no seats, so the kill is allowed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 2) A daemon reload must not lose the seat
+    /// watch: the exit counts, the give-up flag, and any pending restart.
+    /// State one core saved is loaded by a new core, and the pending
+    /// restart fires. In-process cores that never call `load_seat_watch`
+    /// stay empty.
+    #[test]
+    fn reload_keeps_the_seat_watch_state_and_fires_a_pending_restart() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        // The old daemon: a crash at t=100 schedules a restart at t=105.
+        {
+            let mut host = SeatTestHost::new();
+            let aid = host.spawn_app();
+            let ctl = host.ctl();
+            let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+            core.seat_watch_dir_override = Some(dir.clone());
+            core.seat_source_override = Some(seats.clone());
+            let win = WindowId(1);
+            core.contents.insert(win, WinContent::App(aid));
+            core.app_keys.insert(win, "sleeper".into());
+            core.step_seat_watch_at(95);
+            {
+                let mut st = ctl.lock().unwrap();
+                st.alive.insert(aid.0, false);
+                st.exits.insert(aid.0, 3);
+            }
+            core.step_seat_watch_at(100);
+            // The step persisted the state (restart at 105, one exit).
+        }
+        // The new daemon core loads the saved state from the socket dir...
+        let host = SeatTestHost::new();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.load_seat_watch(&dir);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper"),
+            Some((Some(105), 1)),
+            "the reload must keep the pending restart and the exit count"
+        );
+        // ...and the pending restart fires when its time comes.
+        core.seat_source_override = Some(seats);
+        core.step_seat_watch_at(106);
+        let (restart_at, exits) = core
+            .seat_watch_for_test("sleeper")
+            .expect("the seat keeps its watch entry");
+        assert!(restart_at.is_none(), "the pending restart fired");
+        assert_eq!(exits, 1, "firing a restart does not count another exit");
+        assert!(
+            core.contents.values().any(|c| matches!(c, WinContent::App(_))),
+            "the relaunch opened a window for the seat"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 3) A manual `seat start` during a restart
+    /// backoff must cancel the pending restart, or the deadline fires and
+    /// launches a SECOND instance.
+    #[test]
+    fn a_manual_start_during_backoff_cancels_the_pending_restart() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid1 = host.spawn_app();
+        let aid2 = host.spawn_app(); // the manual start's app
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.seat_source_override = Some(seats);
+        // The seat's first window crashes and schedules a restart at t=105.
+        let win1 = WindowId(1);
+        core.contents.insert(win1, WinContent::App(aid1));
+        core.app_keys.insert(win1, "sleeper".into());
+        core.step_seat_watch_at(95);
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid1.0, false);
+            st.exits.insert(aid1.0, 3);
+        }
+        core.step_seat_watch_at(100);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0),
+            Some(Some(105)),
+            "the crash scheduled a restart at t=105"
+        );
+        // The user runs `seat start` during the backoff: a NEW live window.
+        let win2 = WindowId(2);
+        core.contents.insert(win2, WinContent::App(aid2));
+        core.app_keys.insert(win2, "sleeper".into());
+        // Step before the deadline: the new run cancels the pending restart.
+        core.step_seat_watch_at(102);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_none(),
+            "a manual start during the backoff cancels the pending restart"
+        );
+        // Step past the deadline: no second instance is launched.
+        core.step_seat_watch_at(106);
+        assert_eq!(
+            ctl.lock().unwrap().next,
+            2,
+            "the manual start must not be followed by a second instance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 4) A restart whose launch FAILS must not stick
+    /// the seat with `running = true` (the watch would never retry and never
+    /// restart it). The restart stays pending on the backoff instead.
+    #[test]
+    fn a_failed_relaunch_keeps_a_restart_pending_not_running_true() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-failspawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        core.step_seat_watch_at(95);
+        // The app crashes: a restart is scheduled for t=100.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(96);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0),
+            Some(Some(101)),
+            "the crash scheduled a restart"
+        );
+        // The launch will fail from here on. The flag lives in the shared
+        // state, so set it through the handle (the host was moved into the core).
+        ctl.lock().unwrap().fail_spawn = true;
+        // The deadline fires: the relaunch fails, so the seat must NOT be
+        // recorded as running, and a restart must stay pending.
+        core.step_seat_watch_at(102);
+        assert!(
+            !core.seat_watch_running_for_test("sleeper"),
+            "a failed relaunch must not stick the seat with running = true"
+        );
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
+            "a failed relaunch keeps a restart pending on the backoff"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item D) A seat whose program exits fast with
+    /// code 0 must not relaunch in a loop. Pre-fix the relaunch success was
+    /// checked by `is_alive`: a child that exits fast with 0 is already dead
+    /// when the check runs, so the spawn (which SUCCEEDED, the window exists)
+    /// read as a failed launch, a restart stayed pending on the 5 s backoff,
+    /// and every backoff relaunched it again, forever. The spawn succeeded:
+    /// the check is that the seat's window exists after the apply, not that
+    /// the child is still alive. The dead window's clean exit is then drained
+    /// by the watch (code 0 = deliberate, never restarted).
+    #[test]
+    fn a_seat_whose_relaunch_exits_zero_is_not_relaunched_in_a_loop() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-fastexit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        core.step_seat_watch_at(95);
+        // The app crashes: a restart is scheduled for t=100.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(96);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0),
+            Some(Some(101)),
+            "the crash scheduled a restart"
+        );
+        // The relaunch now spawns a program that exits fast with code 0: the
+        // spawn SUCCEEDS (a window exists) but the child is already dead.
+        ctl.lock().unwrap().fast_exit_zero = true;
+        core.step_seat_watch_at(102);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_none(),
+            "a spawn that exits 0 fast SUCCEEDED (the window exists): no restart \
+             may stay pending, or the seat relaunches in a loop"
+        );
+        // The watch must drain the fast exit next tick: code 0 is a clean
+        // exit, so no restart is scheduled and no second relaunch happens.
+        core.step_seat_watch_at(103);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_none(),
+            "the clean exit must not schedule a restart"
+        );
+        assert_eq!(
+            ctl.lock().unwrap().next,
+            2,
+            "the seat must be spawned exactly twice (the first run and one \
+             relaunch), never in a loop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 6) The seats cache is keyed on the file's stat
+    /// (mtime, length, inode), not the wall clock, so a change within the same
+    /// second is picked up on the next tick. The old one-second time cache
+    /// served a stale list for up to a second after a `seat add`/`remove`.
+    #[test]
+    fn seats_file_cache_re_reads_on_stat_change() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-filecache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        std::fs::write(&seats_file, "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+
+        // First read populates the cache.
+        assert_eq!(core.seats_for_watch().seats.len(), 1);
+        // Unchanged file: still cached (one entry, no re-read needed to answer).
+        assert_eq!(core.seats_for_watch().seats.len(), 1);
+
+        // A same-second change (a different length) must be picked up.
+        std::fs::write(&seats_file, "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n\n[[seat]]\nname = \"beta\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            2,
+            "a change within the same second must be picked up, not served stale"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item C) A seats read that FAILS must not be
+    /// cached as an empty list. Pre-fix, `seats_for_watch` cached whatever
+    /// `load_seats` returned, and `load_seats` swallowed a read or parse error
+    /// into an empty list, so one transient failure (a file being replaced, a
+    /// momentary EACCES) froze the watch on "no seats" until the file's stat
+    /// changed again: an enabled seat would look disabled and never restart.
+    /// The watch must tell "no file" (empty, cacheable) from "could not read"
+    /// (an error, NOT cached, retried next tick).
+    #[test]
+    fn a_failed_seats_read_is_not_cached_as_empty() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-readfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        let good = "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n";
+        std::fs::write(&seats_file, good).unwrap();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+        // A healthy read populates the cache with the one seat.
+        assert_eq!(core.seats_for_watch().seats.len(), 1);
+        // A read that fails (a corrupt file) answers empty for THIS tick ...
+        std::fs::write(&seats_file, "not toml at all {{{").unwrap();
+        assert!(core.seats_for_watch().seats.is_empty());
+        // ... but it must NOT replace the cache with an empty list. Pre-fix,
+        // `seats_for_watch` cached whatever `load_seats` returned, and
+        // `load_seats` swallowed the parse error into an empty list, so the
+        // watch froze on "no seats" for as long as the file kept that stat.
+        {
+            let cache = core.seats_cache.borrow();
+            if let Some((_, cached)) = cache.as_ref() {
+                assert!(
+                    !cached.seats.is_empty(),
+                    "a failed read must not cache an empty seat list"
+                );
+            }
+        }
+        // The file is repaired; the watch must see the seat again.
+        std::fs::write(&seats_file, good).unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            1,
+            "a failed read must not be cached: the repaired file must be seen again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item B) When the fresh seats read at fire time
+    /// FAILS, the pending restart and the dead window must be KEPT: pre-fix
+    /// `fire_due_restarts` closed the dead window and cleared `restart_at`
+    /// BEFORE the fresh read, so a failed read (the seat gone from an empty
+    /// result) lost the restart forever and the seat never came back. On a
+    /// read error the restart stays pending and the next tick retries.
+    #[test]
+    fn a_failed_fresh_read_keeps_the_pending_restart() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-readkeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        // The fresh read will fail: the path is a directory, so reading it
+        // errors ("is a directory") whatever the uid.
+        std::fs::create_dir(&seats_file).unwrap();
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seats_file_override = Some(seats_file.clone());
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        // A restart due at t=100, and the seat it belongs to.
+        core.seat_watch.entry_mut("sleeper").restart_at = Some(100);
+        let seat = crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        };
+        core.fire_due_restarts(std::slice::from_ref(&seat), 100);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").unwrap().0,
+            Some(100),
+            "a failed fresh read must keep the pending restart"
+        );
+        assert!(
+            core.contents.contains_key(&win),
+            "a failed fresh read must keep the dead window"
+        );
+        // The file is repaired: the next fire relaunches the seat.
+        std::fs::remove_dir(&seats_file).unwrap();
+        std::fs::write(
+            &seats_file,
+            "[[seat]]\nname = \"sleeper\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n",
+        )
+        .unwrap();
+        core.fire_due_restarts(&[seat], 101);
+        assert!(
+            core.seat_watch_for_test("sleeper").unwrap().0.is_none(),
+            "the repaired read fires the kept restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh round-2 item 6) A missing seats file caches as `None` (no
+    /// stat) and is re-read the moment the file appears; a file that reappears
+    /// with a DIFFERENT inode (a rename-over, which `Store::save` does) is also
+    /// picked up.
+    #[test]
+    fn seats_file_cache_handles_missing_then_present_file() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-filemissing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+        core.seats_file_override = Some(seats_file.clone());
+
+        // Missing file: no seats, cached as None.
+        assert!(core.seats_for_watch().seats.is_empty());
+        // The file appears: the next read must see it.
+        std::fs::write(&seats_file, "[[seat]]\nname = \"alpha\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            1,
+            "a file that appears after a cached miss must be read"
+        );
+        // A rename-over (new inode) with the same content length must also be
+        // picked up, because the cache keys on the inode, not just mtime/len.
+        let other = dir.join("seats-rename.toml");
+        std::fs::write(&other, "[[seat]]\nname = \"beta\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n\n[[seat]]\nname = \"gamma\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n").unwrap();
+        std::fs::rename(&other, &seats_file).unwrap();
+        assert_eq!(
+            core.seats_for_watch().seats.len(),
+            2,
+            "a rename-over changes the inode and must be re-read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- tsk-4v3kbc: --answer safety (items 1, 2, 6) ----
+    //
+    // A controllable fake apphost: the tests set the screen text and the scroll
+    // offset directly (through an Arc-shared state, since the core boxes the
+    // host), so the two-reads window, the person-takeover rule and the reload
+    // restore are exercised deterministically, without a PTY.
+
+    /// State the test controls directly, shared with the boxed fake host.
+    #[derive(Default)]
+    struct FakeState {
+        /// The screen each app shows.
+        screens: HashMap<AppId, crate::buffer::CellBuffer>,
+        /// Lines the view is scrolled back into history per app (0 = live).
+        scroll: HashMap<AppId, u32>,
+        /// Bytes sent to each app (the keys a fired rule would type).
+        sent: HashMap<AppId, Vec<u8>>,
+        /// Whether each app's child was replaced in place since the last drain
+        /// (tsk-cwqmjh review 13185: the answer pump must see this AFTER the
+        /// snapshot, so a respawn racing the pump cannot fire a stale rule).
+        respawned: HashMap<AppId, bool>,
+    }
+
+    /// A fake `AppHost` whose screen and scroll offset the test controls.
+    struct FakeAppHost {
+        apps: Vec<AppId>,
+        meta: HashMap<AppId, Vec<u8>>,
+        state: std::sync::Arc<std::sync::Mutex<FakeState>>,
+        next: u64,
+    }
+
+    impl FakeAppHost {
+        fn new() -> (std::sync::Arc<std::sync::Mutex<FakeState>>, FakeAppHost) {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(FakeState::default()));
+            (
+                std::sync::Arc::clone(&state),
+                FakeAppHost { apps: Vec::new(), meta: HashMap::new(), state, next: 1 },
+            )
+        }
+        fn add(&mut self) -> AppId {
+            let id = AppId(self.next);
+            self.next += 1;
+            self.apps.push(id);
+            id
+        }
+    }
+
+    impl AppHost for FakeAppHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            Ok(self.add())
+        }
+        fn input(&mut self, id: AppId, bytes: &[u8]) {
+            self.state.lock().unwrap().sent.entry(id).or_default().extend_from_slice(bytes);
+        }
+        fn resize(&mut self, _id: AppId, _cols: i32, _rows: i32) {}
+        fn kill(&mut self, _id: AppId) {}
+        fn is_alive(&mut self, _id: AppId) -> bool { true }
+        fn snapshot(&self, id: AppId) -> Option<crate::buffer::CellBuffer> { self.state.lock().unwrap().screens.get(&id).cloned() }
+        fn placements(&self, _id: AppId) -> Vec<crate::kittygfx::Placement> { Vec::new() }
+        fn image_png(&self, _id: AppId, _image_id: u32) -> Option<Vec<u8>> { None }
+        fn list(&self) -> Vec<AppId> { self.apps.clone() }
+        fn set_meta(&mut self, id: AppId, meta: Vec<u8>) { self.meta.insert(id, meta); }
+        fn meta(&self, id: AppId) -> Option<Vec<u8>> { self.meta.get(&id).cloned() }
+        fn remove(&mut self, id: AppId) { self.apps.retain(|a| *a != id); }
+        fn scroll_offset(&self, id: AppId) -> u32 { *self.state.lock().unwrap().scroll.get(&id).unwrap_or(&0) }
+        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>) -> std::io::Result<Option<u32>> {
+            // Same AppId, new child: remember the swap so the answer pump can
+            // see it (tsk-cwqmjh review 13185).
+            self.state.lock().unwrap().respawned.insert(id, true);
+            Ok(Some(4242))
+        }
+        fn take_respawned(&mut self, id: AppId) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let was = st.respawned.get(&id).copied().unwrap_or(false);
+            st.respawned.insert(id, false);
+            was
+        }
+    }
+
+    /// A 3-row screen whose last row is `text` (the prompt line).
+    fn fake_screen(state: &std::sync::Arc<std::sync::Mutex<FakeState>>, id: AppId, text: &str) {
+        let mut buf = crate::buffer::CellBuffer::new(40, 3);
+        buf.write_str(0, 2, text, crate::cell::Rgba::rgb(200, 200, 200), crate::cell::Rgba::rgb(0, 0, 0));
+        state.lock().unwrap().screens.insert(id, buf);
+    }
+
+    /// Item 1: a prompt that sits in the SCROLLBACK (the view scrolled back)
+    /// must not be answered. While the app's scroll offset is not 0 the daemon
+    /// does not match, and the two-reads window resets, so scrolling back onto
+    /// an old prompt and scrolling forward again starts the window over.
+    #[test]
+    fn a_scrolled_back_prompt_is_not_answered() {
+        let (state, mut fake) = FakeAppHost::new();
+        let id = fake.add();
+        fake_screen(&state, id, "Proceed? Yes");
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(fake));
+        let win = core.wm.add_window("probe".into(), Rect::new(2, 2, 42, 10));
+        core.contents.insert(win, WinContent::App(id));
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+
+        // Scrolled back into history: the prompt is visible in the snapshot, but
+        // the daemon must NOT match it. Step well past two MIN_STABLE reads.
+        state.lock().unwrap().scroll.insert(id, 5);
+        for _ in 0..4 {
+            core.pump_auto_answers();
+            std::thread::sleep(crate::autoanswer::MIN_STABLE);
+        }
+        assert!(core.auto_answers_for_test(win) > 0, "a scrolled-back prompt must not end the rule");
+        assert!(state.lock().unwrap().sent.is_empty(), "the keys must not be typed while the view is scrolled back");
+
+        // Back to the live view: the two-reads window starts over, and only
+        // after two stable reads does it fire.
+        state.lock().unwrap().scroll.insert(id, 0);
+        core.pump_auto_answers();
+        assert!(state.lock().unwrap().sent.is_empty(), "one read alone must not fire");
+        std::thread::sleep(crate::autoanswer::MIN_STABLE);
+        core.pump_auto_answers();
+        assert!(!state.lock().unwrap().sent.is_empty(), "after scrolling back to live, two stable reads must fire");
+    }
+
+    /// tsk-cwqmjh review 13185 must-fix 2 (RED): the restart race. The remote
+    /// reader can apply `Respawned` AND the new run's first `Frame` between
+    /// `pump_respawns()` and `pump_auto_answers()`, so the answer pump reads the
+    /// NEW run's screen while the OLD rule is still armed. If the new run shows
+    /// the same prompt (seen >= MIN_STABLE earlier), the old rule fires into the
+    /// new program. Fix: inside `pump_auto_answers`, per app, take the snapshot
+    /// FIRST and THEN check `take_respawned`; on true, end that window's rules
+    /// (as `pump_respawns` does) and send nothing. On 3411e67 the rule fires.
+    #[test]
+    fn a_respawn_racing_the_answer_pump_ends_the_rule_and_sends_nothing() {
+        let (state, mut fake) = FakeAppHost::new();
+        let id = fake.add();
+        fake_screen(&state, id, "Proceed? Yes");
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(fake));
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(id));
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+
+        // t0: the rule sees the prompt for the first time (seen = now).
+        core.pump_auto_answers();
+        assert!(state.lock().unwrap().sent.is_empty(), "one read alone must not fire");
+        std::thread::sleep(crate::autoanswer::MIN_STABLE);
+
+        // Between pumps the app respawns AND the new run shows the SAME prompt.
+        // The reader applied Respawned before this Frame, so the flag is set and
+        // the snapshot is the new run's screen.
+        assert!(core.apphost.respawn(id, None, None, None).is_ok());
+        fake_screen(&state, id, "Proceed? Yes");
+
+        // One pump step: snapshot first, then take_respawned. The old rule must
+        // end (listed unmatched) and NOTHING may be sent into the new run.
+        core.pump_auto_answers();
+        assert_eq!(core.auto_answers_for_test(win), 0, "the respawn must end the window's pending rule");
+        assert_eq!(core.auto_unmatched_for_test(win), &["Yes".to_string()], "the ended rule is listed as unmatched");
+        assert!(state.lock().unwrap().sent.is_empty(), "a respawned run must not receive the old run's answer");
+    }
+
+    /// Item 2: a CLICK on an app's content area is the person taking over, so
+    /// its pending rules end (listed in `answers_unmatched`) exactly like
+    /// typing does.
+    #[test]
+    fn a_content_click_ends_the_rule_like_typing() {
+        let (state, mut fake) = FakeAppHost::new();
+        let id = fake.add();
+        fake_screen(&state, id, "Proceed? Yes");
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(fake));
+        // A window at (2,2) size 42x10: titlebar row y=2, content starts y=3.
+        let win = core.wm.add_window("probe".into(), Rect::new(2, 2, 42, 10));
+        core.contents.insert(win, WinContent::App(id));
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+
+        // Click in the CONTENT area (below the titlebar): the person takes over.
+        let content = core.wm.get(win).unwrap().content_rect();
+        core.apply(ClientMsg::MouseDown(Point::new(content.x + 5, content.y + 2)));
+        core.pump_auto_answers();
+        assert_eq!(core.auto_answers_for_test(win), 0, "a content click must end the pending rule");
+        assert_eq!(core.auto_unmatched_for_test(win), &["Yes".to_string()], "the ended rule is listed as unmatched");
+        assert!(state.lock().unwrap().sent.is_empty(), "the keys must not be typed after a takeover");
+    }
+
+    /// A titlebar click (the move-drag row) is NOT a takeover: the rule stays.
+    #[test]
+    fn a_titlebar_click_does_not_end_the_rule() {
+        let (state, mut fake) = FakeAppHost::new();
+        let id = fake.add();
+        fake_screen(&state, id, "Proceed? Yes");
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(fake));
+        let win = core.wm.add_window("probe".into(), Rect::new(2, 2, 42, 10));
+        core.contents.insert(win, WinContent::App(id));
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+        // Click the titlebar row (y == rect.y): begins a move, not a takeover.
+        core.apply(ClientMsg::MouseDown(Point::new(10, 2)));
+        core.pump_auto_answers();
+        assert!(core.auto_answers_for_test(win) > 0, "a titlebar click must not end the rule");
+    }
+
+    /// A fake app host whose respawn the test drives, like the real apphost: the
+    /// child is swapped under the SAME `AppId`, and the host remembers that the
+    /// app respawned (the daemon drains it via `take_respawned`, tsk-cwqmjh).
+    struct RespawnTestHost {
+        state: std::sync::Arc<std::sync::Mutex<RespawnTestState>>,
+        next: u64,
+    }
+    #[derive(Default)]
+    struct RespawnTestState {
+        alive: HashMap<u64, bool>,
+        respawned: HashMap<u64, bool>,
+    }
+    impl RespawnTestHost {
+        fn spawn_app(&mut self) -> AppId {
+            let id = AppId(self.next);
+            self.next += 1;
+            self.state.lock().unwrap().alive.insert(id.0, true);
+            id
+        }
+        /// The handle the test keeps to drive the app from outside the core.
+        fn ctl(&self) -> std::sync::Arc<std::sync::Mutex<RespawnTestState>> {
+            std::sync::Arc::clone(&self.state)
+        }
+    }
+    impl AppHost for RespawnTestHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            Ok(self.spawn_app())
+        }
+        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>) -> std::io::Result<Option<u32>> {
+            // Same AppId, new child: remember the swap so the daemon can drain it.
+            self.state.lock().unwrap().respawned.insert(id.0, true);
+            Ok(Some(4242))
+        }
+        fn take_respawned(&mut self, id: AppId) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let was = st.respawned.get(&id.0).copied().unwrap_or(false);
+            st.respawned.insert(id.0, false);
+            was
+        }
+        fn input(&mut self, _id: AppId, _bytes: &[u8]) {}
+        fn resize(&mut self, _id: AppId, _cols: i32, _rows: i32) {}
+        fn kill(&mut self, id: AppId) {
+            self.state.lock().unwrap().alive.insert(id.0, false);
+        }
+        fn is_alive(&mut self, id: AppId) -> bool {
+            *self.state.lock().unwrap().alive.get(&id.0).unwrap_or(&false)
+        }
+        fn snapshot(&self, _id: AppId) -> Option<crate::buffer::CellBuffer> {
+            Some(crate::buffer::CellBuffer::new(4, 2))
+        }
+        fn placements(&self, _id: AppId) -> Vec<crate::kittygfx::Placement> {
+            Vec::new()
+        }
+        fn image_png(&self, _id: AppId, _image_id: u32) -> Option<Vec<u8>> {
+            None
+        }
+        fn list(&self) -> Vec<AppId> {
+            self.state.lock().unwrap().alive.iter().filter(|(_, a)| **a).map(|(k, _)| AppId(*k)).collect()
+        }
+        fn set_meta(&mut self, _id: AppId, _meta: Vec<u8>) {}
+        fn meta(&self, _id: AppId) -> Option<Vec<u8>> {
+            None
+        }
+        fn remove(&mut self, id: AppId) {
+            self.state.lock().unwrap().alive.remove(&id.0);
+        }
+    }
+
+    /// tsk-cwqmjh item 1 (daemon side, RED): when the app the window stands for
+    /// respawns, the daemon ends that window's pending `--answer` rules into
+    /// `answers_unmatched` (they belong to the run that is gone) and notes a new
+    /// start in the seat watch, so a stale answer cannot fire into the new run.
+    /// On the old head the rules stay pending (the daemon never sees the swap).
+    #[test]
+    fn a_respawn_ends_the_pending_rules_and_notes_a_seat_start() {
+        let mut host = RespawnTestHost { state: std::sync::Arc::new(std::sync::Mutex::new(RespawnTestState::default())), next: 1 };
+        let id = host.spawn_app();
+        let ctl = host.ctl();
+        let dir = std::env::temp_dir().join(format!("cwqmjh-respawn-{}-{}", std::process::id(), id.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "bot".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(id));
+        core.app_keys.insert(win, "bot".into());
+        core.auto_answers.insert(
+            win,
+            vec![crate::autoanswer::AnswerRule::new(
+                crate::autoanswer::AnswerSpec { text: "Yes".into(), keys: b"\r".to_vec() },
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )],
+        );
+
+        // The apphost swaps the child under the same AppId.
+        assert!(core.apphost.respawn(id, None, None, None).is_ok(), "the fake host must accept the respawn");
+        assert!(ctl.lock().unwrap().respawned[&id.0]);
+
+        // The daemon pumps the swap. On the old head this does nothing: the rule
+        // stays pending (the assertion below fails). With the fix the rule ends
+        // into answers_unmatched and the seat watch notes a new start.
+        core.pump_respawns();
+        assert_eq!(core.auto_answers_for_test(win), 0, "a respawn must end the window's pending answer rules");
+        assert_eq!(core.auto_unmatched_for_test(win), &["Yes".to_string()], "the ended rule is listed as unmatched");
+        assert!(
+            core.seat_watch_running_for_test("bot"),
+            "a respawn notes a new start in the seat watch (the 4596 item)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 6: after a reload, `restore_windows_from_host` restores each app's
+    /// `answers_unmatched` list, so the next `sync_app_meta` does not write an
+    /// empty one (the list `tuiui ps --json` reports).
+    #[test]
+    fn restore_survives_a_reload_of_answers_unmatched() {
+        let (_state, mut fake) = FakeAppHost::new();
+        let id = fake.add();
+        // Simulate the pre-reload state: the app has meta with an unmatched list.
+        let meta = super::WinMeta {
+            rect: Rect::new(2, 2, 42, 10),
+            title: "probe".into(),
+            z: 1,
+            minimized: false,
+            app_key: "probe".into(),
+            user_renamed: false,
+            maximized: false,
+            answers_unmatched: vec!["Proceed? Yes".into()],
+        };
+        fake.meta.insert(id, serde_json::to_vec(&meta).unwrap());
+
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(fake));
+        let restored = core.restore_windows_from_host();
+        assert_eq!(restored, 1, "the app must be restored after a reload");
+        // The restored window must carry the unmatched list, and syncing meta
+        // must write it back (not an empty list).
+        let win = core
+            .contents
+            .keys()
+            .copied()
+            .find(|k| matches!(core.contents.get(k), Some(WinContent::App(a)) if *a == id))
+            .expect("the restored window");
+        assert_eq!(core.auto_unmatched_for_test(win), &["Proceed? Yes".to_string()], "answers_unmatched must survive the reload");
+        core.sync_app_meta();
+        let bytes = core.apphost.meta(id).unwrap();
+        let back: super::WinMeta = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.answers_unmatched, vec!["Proceed? Yes".to_string()], "sync_app_meta must not wipe the list");
     }
 }

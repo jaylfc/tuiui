@@ -20,7 +20,7 @@ impl Root {
         let user = format!("an{}{}", std::process::id(), tag);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("answ-{user}"));
         let _ = std::fs::remove_dir_all(&dir);
-        for d in ["home", "tmp", "inst"] {
+        for d in ["home", "tmp", "inst", "config"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
             std::fs::set_permissions(dir.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -31,8 +31,9 @@ impl Root {
         self.dir.join("inst")
     }
 
-    /// Run `tuiui --instance <root>/inst <args>` with HOME and TMPDIR inside
-    /// the root.
+    /// Run `tuiui --instance <root>/inst <args>` with HOME, TMPDIR and
+    /// XDG_CONFIG_HOME inside the root, so no command here can read or write a
+    /// shared config directory even when the test runner has one set.
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_tuiui"))
             .arg("--instance")
@@ -40,6 +41,7 @@ impl Root {
             .args(args)
             .env("HOME", self.dir.join("home"))
             .env("TMPDIR", self.dir.join("tmp"))
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("USER", &self.user)
             .env_remove("XDG_RUNTIME_DIR")
             .output()
