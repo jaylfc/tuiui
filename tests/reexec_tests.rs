@@ -64,18 +64,26 @@ impl Seat {
     }
 
     /// `tuiui --instance <dir> <args>` with the ORIGINAL binary.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.arg("--instance").arg(self.dir.join("i")).args(args).env_clear().envs(env_of(&self.dir)).stdin(Stdio::null());
+        c
+    }
+
+    /// Run a command that has to succeed; returns its trimmed stdout.
     fn cli(&self, args: &[&str]) -> String {
-        let o = Command::new(BIN)
-            .arg("--instance")
-            .arg(self.dir.join("i"))
-            .args(args)
-            .env_clear()
-            .envs(env_of(&self.dir))
-            .stdin(Stdio::null())
-            .output()
-            .expect("run tuiui");
+        let o = self.command(args).output().expect("run tuiui");
         assert!(o.status.success(), "{args:?}: {o:?}");
         String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// `tuiui reload`. It can miss the moment between the two daemons when the
+    /// client starts the next one quickly, and then says the old one did not
+    /// exit; the assertions after it judge what happened.
+    fn reload(&self) {
+        let o = self.command(&["reload"]).output().expect("run tuiui");
+        let missed = String::from_utf8_lossy(&o.stderr).contains("did not exit for the reload");
+        assert!(o.status.success() || missed, "reload: {o:?}");
     }
 
     fn attached(&self) -> bool {
@@ -147,14 +155,7 @@ impl Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let _ = Command::new(BIN)
-            .arg("--instance")
-            .arg(self.dir.join("i"))
-            .arg("kill")
-            .env_clear()
-            .envs(env_of(&self.dir))
-            .stdin(Stdio::null())
-            .output();
+        let _ = self.command(&["kill"]).output();
         let _ = self.client.kill();
         let _ = self.client.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -182,7 +183,7 @@ fn moves_to_the_new_file(tag: &str, args: &[&str]) {
     let app = seat.launch_sleep();
     let pid = seat.client.process_id();
     let new = seat.replace(NEW_BUILD);
-    seat.cli(&["reload"]);
+    seat.reload();
     seat.wait_attached("after the reload");
     assert_eq!(seat.client.process_id(), pid);
     assert_eq!(seat.client_inode(), new, "the client still runs the old file");
@@ -200,13 +201,32 @@ fn reload_moves_an_open_client_to_the_new_file() {
     moves_to_the_new_file("o", &["open"]);
 }
 
+/// The same bytes renamed in: no exec, and the daemon is started from the path,
+/// not from a name that ends in ` (deleted)`.
+#[test]
+fn the_same_build_renamed_in_keeps_the_client_and_the_path() {
+    let mut seat = Seat::start("s", &[]);
+    let old = seat.client_inode();
+    seat.replace("cp \"$1\" \"$2\" && chmod 755 \"$2\"");
+    seat.reload();
+    seat.wait_attached("after the reload");
+    assert_eq!(seat.client_inode(), old);
+    let log = std::fs::read_to_string(seat.dir.join("home/tuiui-debug.log")).unwrap();
+    // The client normally starts the next daemon (`reload` does it for a slow
+    // one), and must name the path, not fall back to `/proc/self/exe`.
+    assert!(!log.contains("daemon: spawning /proc/self/exe"), "{log}");
+    assert!(!log.contains("(deleted) --daemon"), "{log}");
+    assert!(!log.contains("reexec: "));
+    seat.end();
+}
+
 #[test]
 fn a_new_file_that_does_not_run_leaves_the_old_client_attached() {
     let mut seat = Seat::start("b", &[]);
     let app = seat.launch_sleep();
     let old = seat.client_inode();
     seat.replace("printf '#!/bin/sh\\nexit 1\\n' > \"$2\" && chmod 755 \"$2\" && : \"$1\"");
-    seat.cli(&["reload"]);
+    seat.reload();
     seat.wait_attached("after the reload");
     assert_eq!(seat.client_inode(), old);
     assert!(seat.app_pids().contains(&app), "the app did not survive");

@@ -30,12 +30,17 @@
 
 mod cli_seat;
 
+use std::ffi::{CString, OsString};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tuiui::protocol::{server_argv, socket_dir, socket_path};
+use tuiui::reexec::{self, Decision, Identity};
+use tuiui::system::run_capped;
 use tuiui::agentstate::{State, WaitStep};
 
 /// A server that fails to start (e.g. a socket dir we must not use) prints one
@@ -123,7 +128,75 @@ fn take_instance(args: &mut Vec<std::ffi::OsString>) -> bool {
     true
 }
 
+/// How this process was started, taken before anything changes it: the file it
+/// runs, what was there, and the raw command line (argv 0 included).
+struct Started {
+    exe: PathBuf,
+    id: Identity,
+    argv: Vec<OsString>,
+}
+
+impl Started {
+    /// `None` when the file cannot be named or read: the client then never
+    /// replaces itself.
+    fn record() -> Option<Started> {
+        let exe = std::env::current_exe().ok()?;
+        let id = Identity::of(&std::fs::metadata(&exe).ok()?);
+        Some(Started { exe, id, argv: std::env::args_os().collect() })
+    }
+
+    /// After a reload: exec the file now at the remembered path, with the same
+    /// command line and environment, when it is another build that runs.
+    /// Returns only when this process is to carry on. Only the remembered path
+    /// is ever run, never one named by the daemon or a socket. The caller has
+    /// restored the terminal.
+    fn exec_newer(&self, explicit_instance: bool) {
+        let exe = self.exe.display();
+        let now = std::fs::metadata(&self.exe).ok().map(|m| Identity::of(&m));
+        match reexec::decide(self.id, now, || tuiui::same_as_running(&self.exe)) {
+            Decision::Same => return,
+            Decision::Missing => {
+                tuiui::dbg_log(&format!("reexec: {exe} cannot be read; keeping this client"));
+                return;
+            }
+            Decision::Other => {}
+        }
+        let dir = socket_dir();
+        let instance = if explicit_instance { dir.to_str() } else { None };
+        let out = self.exe.to_str().and_then(|p| run_capped(p, &reexec::probe_args(instance), PROBE_SECS));
+        if !reexec::probe_ok(out.as_deref()) {
+            tuiui::dbg_log(&format!("reexec: {exe} did not answer `version`; keeping this client"));
+            return;
+        }
+        tuiui::dbg_log(&format!("reexec: replacing this client with {exe}"));
+        let _ = std::io::stdout().flush();
+        let e = execv(&self.exe, &self.argv);
+        tuiui::dbg_log(&format!("reexec: could not exec {exe}: {e}; keeping this client"));
+    }
+}
+
+/// How long the new file has to say its version.
+const PROBE_SECS: u64 = 3;
+
+/// `execv(2)`, which inherits the environment and changes nothing when it
+/// fails (`CommandExt::exec` does not promise that). Returns only on failure.
+fn execv(path: &Path, argv: &[OsString]) -> std::io::Error {
+    let c = |s: &std::ffi::OsStr| CString::new(s.as_bytes());
+    let path = c(path.as_os_str());
+    let argv: Result<Vec<CString>, _> = argv.iter().map(|a| c(a)).collect();
+    let (Ok(path), Ok(argv)) = (path, argv) else {
+        return std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    };
+    let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    // SAFETY: `path` and every entry of `ptrs` are NUL-terminated strings that
+    // outlive the call, and `ptrs` ends with a null pointer.
+    unsafe { libc::execv(path.as_ptr(), ptrs.as_ptr()) };
+    std::io::Error::last_os_error()
+}
+
 fn run() -> std::io::Result<()> {
+    let started = Started::record();
     // Raw arguments: `std::env::args()` panics on one that is not UTF-8.
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let explicit = take_instance(&mut args);
@@ -171,7 +244,7 @@ fn run() -> std::io::Result<()> {
         Some("open") => match tuiui::open_mode::parse_mode(&with_cmd("open", &rest)) {
             Some((spawn, takeover)) => {
                 need_terminal();
-                attach(spawn, takeover)
+                attach(spawn, takeover, started.as_ref(), explicit)
             }
             None => {
                 eprintln!("usage: tuiui open");
@@ -181,7 +254,7 @@ fn run() -> std::io::Result<()> {
         Some("attach") => match tuiui::open_mode::parse_mode(&with_cmd("attach", &rest)) {
             Some((spawn, takeover)) => {
                 need_terminal();
-                attach(spawn, takeover)
+                attach(spawn, takeover, started.as_ref(), explicit)
             }
             None => {
                 eprintln!("usage: tuiui attach [--takeover|-d]");
@@ -230,7 +303,7 @@ fn run() -> std::io::Result<()> {
         }
         None => {
             need_terminal();
-            attach(true, false)
+            attach(true, false, started.as_ref(), explicit)
         }
     }
 }
@@ -378,8 +451,9 @@ fn apply_term_fallback() {
 
 /// Connect to the daemon and run a client. If `spawn_if_missing`, start a daemon
 /// first when none is running. On a `ClientExit::Reload`, waits for the old
-/// daemon socket to drop, then loops to spawn/connect a fresh daemon.
-fn attach(spawn_if_missing: bool, takeover: bool) -> std::io::Result<()> {
+/// daemon socket to drop, moves to a newer file at the path it was started from
+/// ([`Started::exec_newer`]) or loops to spawn/connect a fresh daemon.
+fn attach(spawn_if_missing: bool, takeover: bool, started: Option<&Started>, explicit_instance: bool) -> std::io::Result<()> {
     apply_term_fallback();
     loop {
         let path = socket_path();
@@ -442,6 +516,10 @@ fn attach(spawn_if_missing: bool, takeover: bool) -> std::io::Result<()> {
                 for _ in 0..100 {
                     if UnixStream::connect(socket_path()).is_err() { break; }
                     std::thread::sleep(Duration::from_millis(20));
+                }
+                // `client::run` has returned, so the terminal is restored.
+                if let Some(s) = started {
+                    s.exec_newer(explicit_instance);
                 }
                 continue;
             }
@@ -535,7 +613,7 @@ fn spawn_daemon_sized(size: Option<&str>) -> std::io::Result<Spawned> {
         // Another spawner won the race while we waited for the lock.
         return Ok(Spawned::AlreadyRunning);
     }
-    let exe = std::env::current_exe()?;
+    let exe = tuiui::own_exe()?;
     tuiui::dbg_log(&format!("daemon: spawning {} --daemon --instance {}", exe.display(), socket_dir().display()));
     let mut cmd = std::process::Command::new(exe);
     if let Some(sz) = size {

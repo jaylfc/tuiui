@@ -103,6 +103,37 @@ pub fn dbg_log(msg: &str) {
     }
 }
 
+/// Whether the file at `path` holds the running program. `/proc/self/exe` opens
+/// even when that file has been deleted.
+#[cfg(target_os = "linux")]
+pub fn same_as_running(path: &std::path::Path) -> bool {
+    let len = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.len());
+    let running = std::path::Path::new("/proc/self/exe");
+    len(path) == len(running)
+        && matches!((std::fs::read(path), std::fs::read(running)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// No way to read the running program here: a changed identity is another file.
+#[cfg(not(target_os = "linux"))]
+pub fn same_as_running(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// The path to start a daemon or app server from. On Linux a process whose file
+/// was replaced reads its own path as `<path> (deleted)`: take `<path>` when it
+/// holds the same program, else run it through `/proc/self/exe`.
+pub fn own_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if !exe.exists() {
+        use std::os::unix::ffi::OsStrExt;
+        let was = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)");
+        let was = was.map(|b| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b)));
+        return Ok(was.filter(|p| same_as_running(p)).unwrap_or_else(|| "/proc/self/exe".into()));
+    }
+    Ok(exe)
+}
+
 /// Append a session-start banner to `~/tuiui-debug.log` (running version, git
 /// sha, and binary path). Called once at daemon startup.
 ///

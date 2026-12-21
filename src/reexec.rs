@@ -33,20 +33,27 @@ pub enum Decision {
 /// `then` is the identity at start, `now` the one after the reload.
 /// `same_bytes` says whether the file equals the running program; it is only
 /// asked when the identity changed.
-pub fn decide(_then: Identity, _now: Option<Identity>, _same_bytes: impl FnOnce() -> bool) -> Decision {
-    Decision::Same
+pub fn decide(then: Identity, now: Option<Identity>, same_bytes: impl FnOnce() -> bool) -> Decision {
+    match now {
+        None => Decision::Missing,
+        Some(now) if now == then || same_bytes() => Decision::Same,
+        Some(_) => Decision::Other,
+    }
 }
 
 /// Arguments that ask another build for its version. `instance` is given only
 /// when this command line named one, so that a build which does not know
 /// `--instance` fails here and not after the exec.
-pub fn probe_args(_instance: Option<&str>) -> Vec<&str> {
-    Vec::new()
+pub fn probe_args(instance: Option<&str>) -> Vec<&str> {
+    match instance {
+        Some(dir) => vec!["--instance", dir, "version"],
+        None => vec!["version"],
+    }
 }
 
 /// Whether the probe's output (`None`: it failed or timed out) is a tuiui's.
-pub fn probe_ok(_output: Option<&str>) -> bool {
-    false
+pub fn probe_ok(output: Option<&str>) -> bool {
+    output.is_some_and(|o| o.starts_with("tuiui "))
 }
 
 #[cfg(test)]

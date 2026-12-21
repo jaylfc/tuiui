@@ -6,6 +6,12 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Changed
+- **After `tuiui reload`, the attached client moves to the new version too.** Why: the client reconnected but stayed the old process, so fixes in the client reached nobody until they detached and ran `tuiui` again. What: after a reload (`tuiui reload`, menubar **Restart**, **Settings → Update & Reload**), a client that finds a different file at the path it was started from first asks it for `version`, then replaces itself with it, keeping its process id, command line and environment; your apps keep running. If the file is gone or does not answer, the old client writes one `reexec:` line to `~/tuiui-debug.log` and carries on; on Linux it stays attached, on macOS it starts whatever is at its path, as before, and may exit. Upgrade: this works from the first update **after** the release that contains it; for the update that installs it, detach (`Ctrl+Space` then `q`) and run `tuiui` again. Rollback: reinstall the previous binary and `tuiui reload`; a client that has this change moves to the older file as well. Limitations: the path is resolved through symlinks at start, so an install that points a symlink at another file keeps the old client until you detach; `tuiui attach` (with or without `--takeover`) still exits with "no daemon running" on a reload, as before; checked on Linux only.
+
+### Fixed
+- **On Linux, an attached client no longer exits on a reload when the file it was started from was replaced and it has to start the daemon itself.** It could not start a daemon from a path that no longer named its program; it now uses the program it is already running. This covers the case above where the new file does not run.
+
 ## [0.3.0] - 2026-12-21
 
 Upgrade notes for this release:

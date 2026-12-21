@@ -255,7 +255,7 @@ fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
 /// Spawn `tuiui --apphost` detached into its own process group, tagged with
 /// this instance's socket dir so its processes are distinguishable in `ps`.
 fn spawn_detached_apphost() -> std::io::Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::own_exe()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(server_argv("--apphost", &socket_dir()))
         .stdin(std::process::Stdio::null())
