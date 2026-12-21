@@ -4803,8 +4803,28 @@ or a remote-side error — its authorized_keys was left untouched)",
             .map(|s| s.name.clone())
             .collect();
         for name in due {
-            // Close the dead window(s) for this seat first, so the relaunch is
-            // the only window and the exited app is not left listed forever.
+            // Re-read the seats fresh BEFORE closing the dead window or
+            // clearing the pending restart (tsk-cednkh final review item B):
+            // `enabled` is the snapshot from the start of the tick, and a
+            // person may have disabled, removed or edited the seat in
+            // between. But when the fresh read FAILS the restart must not be
+            // lost: keep `restart_at` and the dead window and retry next tick
+            // (pre-fix both were cleared before the read, so a failed read
+            // lost the restart forever).
+            let scope = crate::seats::Scope::current();
+            let fresh = match self.load_seats_checked() {
+                Ok(seats) => seats,
+                Err(e) => {
+                    crate::dbg_log(&format!(
+                        "seatwatch: seat {name} restart kept pending: seats could not be read ({e})"
+                    ));
+                    continue;
+                }
+            };
+            // Close the dead window(s) for this seat first, so the relaunch
+            // is the only window and the exited app is not left listed
+            // forever (also when the seat is gone: the round-2 code closed
+            // them before the fresh read either way).
             let dead: Vec<WindowId> = self
                 .contents
                 .iter()
@@ -4828,16 +4848,13 @@ or a remote-side error — its authorized_keys was left untouched)",
                 entry.clear_restart();
                 entry.handled_app = None;
             }
-            // Re-read the seats fresh right before launching (tsk-cednkh
-            // round-2 item 6): `enabled` is the snapshot from the start of the
-            // tick, and a person may have disabled, removed or edited the seat
-            // in between. Confirm against a fresh read; a seat that is no
-            // longer an enabled seat of this instance is not relaunched.
-            let scope = crate::seats::Scope::current();
-            let fresh = self.load_seats();
-            let Some(seat) =
-                fresh.seats.iter().find(|s| scope.owns(s) && s.enabled && s.name == name)
+            let Some(seat) = fresh
+                .seats
+                .iter()
+                .find(|s| scope.owns(s) && s.enabled && s.name == name)
             else {
+                // The seat is no longer an enabled seat of this instance: the
+                // pending restart is superseded, nothing to relaunch.
                 continue;
             };
             match seat.launch_args() {
@@ -6421,6 +6438,72 @@ mod tests {
             core.seats_for_watch().seats.len(),
             1,
             "a failed read must not be cached: the repaired file must be seen again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item B) When the fresh seats read at fire time
+    /// FAILS, the pending restart and the dead window must be KEPT: pre-fix
+    /// `fire_due_restarts` closed the dead window and cleared `restart_at`
+    /// BEFORE the fresh read, so a failed read (the seat gone from an empty
+    /// result) lost the restart forever and the seat never came back. On a
+    /// read error the restart stays pending and the next tick retries.
+    #[test]
+    fn a_failed_fresh_read_keeps_the_pending_restart() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-readkeep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats_file = dir.join("seats.toml");
+        // The fresh read will fail: the path is a directory, so reading it
+        // errors ("is a directory") whatever the uid.
+        std::fs::create_dir(&seats_file).unwrap();
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seats_file_override = Some(seats_file.clone());
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        // A restart due at t=100, and the seat it belongs to.
+        core.seat_watch.entry_mut("sleeper").restart_at = Some(100);
+        let seat = crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        };
+        core.fire_due_restarts(&[seat.clone()], 100);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").unwrap().0,
+            Some(100),
+            "a failed fresh read must keep the pending restart"
+        );
+        assert!(
+            core.contents.contains_key(&win),
+            "a failed fresh read must keep the dead window"
+        );
+        // The file is repaired: the next fire relaunches the seat.
+        std::fs::remove_dir(&seats_file).unwrap();
+        std::fs::write(
+            &seats_file,
+            "[[seat]]\nname = \"sleeper\"\ncwd = \"/tmp\"\ncommand = \"sleep\"\n",
+        )
+        .unwrap();
+        core.fire_due_restarts(&[seat], 101);
+        assert!(
+            core.seat_watch_for_test("sleeper").unwrap().0.is_none(),
+            "the repaired read fires the kept restart"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
