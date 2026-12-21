@@ -4659,10 +4659,14 @@ or a remote-side error — its authorized_keys was left untouched)",
     ///   deliberate stop, or an app server that sends no code) is never restarted.
     /// - a restart whose time has come -> relaunch through the `seat start` path.
     ///
-    /// Never closes the dead window and never calls `reap_dead`: while detached
-    /// the exited app stays listed (rule 3), and the relaunch must work while it
-    /// is still there (rule 4). Each exit is handled exactly once via the
-    /// `handled_app` id plus the draining `take_exit_code` (rule 4).
+    /// Does not close windows itself: dead windows are closed by `reap_dead`
+    /// (which drains seat exits first, so an exit between the two `is_alive`
+    /// checks is still handled), and `fire_due_restarts` closes a seat's dead
+    /// window right before relaunching it, so the relaunched app is the only
+    /// window. The apphost removes exited apps from its own list on its side.
+    /// Each exit is handled exactly once — shared with `reap_dead` via
+    /// `handle_seat_exit` — through the `handled_app` id plus the draining
+    /// `take_exit_code`.
     pub fn step_seat_watch(&mut self) {
         self.step_seat_watch_at(epoch_now())
     }
