@@ -659,3 +659,47 @@ fn the_seatwatch_relaunch_does_not_log_args_or_answers() {
         r.debug_tail("a", 30)
     );
 }
+
+/// tsk-cednkh round-2 item 10: a disabled seat never shows "restarting".
+///
+/// A seat that was killed or disabled keeps its watch state, and the daemon may
+/// still have a restart scheduled for it. But `seat list` must not claim a
+/// disabled seat is restarting — a disabled seat is not coming back on its own,
+/// so showing "restarting" (or a countdown) is wrong in both the text and the
+/// JSON output.
+#[test]
+fn a_disabled_seat_never_shows_restarting() {
+    let r = Root::new("ds1");
+    r.ok("a", &["seat", "add", "sleeper", "--cwd", &r.path("w1"), "--", "sleep", "300"]);
+    r.ok("a", &["start"]);
+    r.ok("a", &["kill-app", "sleeper"]);
+    // The seat is now disabled. Plant a pending restart in its watch state to
+    // simulate the daemon having scheduled one before the kill landed.
+    let mut state = tuiui::seatwatch::SeatWatchState::default();
+    state.entry_mut("sleeper").restart_at = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 30,
+    );
+    tuiui::seatwatch::save(&r.dir.join("a"), &state).unwrap();
+    let list: serde_json::Value =
+        serde_json::from_str(&r.ok("a", &["seat", "list", "--json"])).unwrap();
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "sleeper")
+        .expect("seat listed");
+    assert_eq!(row["enabled"], false, "the seat is disabled");
+    assert_eq!(row["restarting"], false, "a disabled seat never shows restarting");
+    assert_eq!(row["restart_in"], serde_json::Value::Null, "no restart countdown");
+    // The text table must agree.
+    let table = r.ok("a", &["seat", "list"]);
+    let line = table.lines().find(|l| l.contains("sleeper")).expect("seat in the table");
+    assert!(
+        !line.contains("restarting"),
+        "the text table must not show a disabled seat as restarting: {line}"
+    );
+}

@@ -172,7 +172,10 @@ fn list(args: &[String]) -> Outcome {
             .iter()
             .map(|s| {
                 let w = watch.entry(&s.name);
-                let restarting = w.is_some_and(|e| e.restart_at.is_some());
+                // A disabled seat is not coming back on its own, so it must
+                // never show as restarting even if a restart is still pending
+                // in the watch state (e.g. `seat stop` right after a crash).
+                let restarting = s.enabled && w.is_some_and(|e| e.restart_at.is_some());
                 let next = w.and_then(|e| e.restart_at).filter(|_| restarting);
                 let failed = w.is_some_and(|e| e.watch.failed());
                 let exits = w.map(|e| e.watch.exit_count()).unwrap_or(0);
@@ -210,7 +213,9 @@ fn list(args: &[String]) -> Outcome {
         let cmd = crate::format_cmdline(&s.command, &s.args);
         let w = watch.entry(&s.name);
         let watch_str = match w {
-            Some(e) if e.restart_at.is_some() => {
+            // A disabled seat never shows as restarting (see the JSON path):
+            // it is not coming back on its own.
+            Some(e) if s.enabled && e.restart_at.is_some() => {
                 let in_s = e.restart_at.unwrap().saturating_sub(now);
                 format!("restarting in {}", short_age(in_s))
             }
