@@ -4857,16 +4857,21 @@ or a remote-side error — its authorized_keys was left untouched)",
                     self.quiet_apply = true;
                     self.apply(msg);
                     self.quiet_apply = false;
-                    // Record the run only if a window for the seat actually
-                    // exists after the launch (tsk-cednkh round-2 item 4): a
-                    // failed spawn must not stick the seat with `running =
-                    // true`. Otherwise keep a restart pending on the backoff.
+                    // Record the run if a window for the seat exists after
+                    // the launch (tsk-cednkh round-2 item 4, corrected by
+                    // final review item D): a failed spawn (no window) must
+                    // not stick the seat with `running = true`, but a child
+                    // that exits fast with code 0 DID spawn successfully, and
+                    // reading its fast death as a failed launch would relaunch
+                    // it on every backoff, forever. The check is that the
+                    // window exists (launch_in only inserts it when the spawn
+                    // succeeded); the dead window's clean exit is drained by
+                    // the watch on the next tick (code 0, never restarted).
                     let launched = self
                         .contents
                         .iter()
-                        .any(|(w, c)| matches!(c, WinContent::App(aid)
-                            if self.app_keys.get(w).map(String::as_str) == Some(seat.name.as_str())
-                                && self.apphost.is_alive(*aid)));
+                        .any(|(w, c)| matches!(c, WinContent::App(_))
+                            && self.app_keys.get(w).map(String::as_str) == Some(seat.name.as_str()));
                     // The same restart event's second half (tsk-cednkh
                     // round-2 item 14): outcome only, no duplicate wording.
                     if launched {
@@ -5581,10 +5586,15 @@ mod tests {
         /// whose launch errors must keep a restart pending, not stick the
         /// seat with `running = true`).
         fail_spawn: bool,
+        /// When set, `spawn` SUCCEEDS but the program exits fast with code 0
+        /// (tsk-cednkh final review item D): the window exists, the child is
+        /// already dead, and its exit code is 0. A launch that exits 0 on
+        /// purpose is a successful spawn, not a failed one.
+        fast_exit_zero: bool,
     }
     impl SeatTestHost {
         fn new() -> SeatTestHost {
-            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false })) }
+            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false, fast_exit_zero: false })) }
         }
         /// Spawn an app the test controls; returns its id (it starts alive).
         fn spawn_app(&mut self) -> AppId {
@@ -5601,8 +5611,23 @@ mod tests {
     }
     impl AppHost for SeatTestHost {
         fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
-            if self.inner.lock().unwrap().fail_spawn {
-                return Err(std::io::Error::other("seat test: spawn disabled"));
+            let fast_exit_zero = {
+                let st = self.inner.lock().unwrap();
+                if st.fail_spawn {
+                    return Err(std::io::Error::other("seat test: spawn disabled"));
+                }
+                st.fast_exit_zero
+            };
+            if fast_exit_zero {
+                // A successful spawn whose program exits fast with code 0:
+                // the id is handed out, the child is already dead, and the
+                // exit code is 0 (a clean exit, never a crash).
+                let mut st = self.inner.lock().unwrap();
+                st.next += 1;
+                let id = AppId(st.next);
+                st.alive.insert(id.0, false);
+                st.exits.insert(id.0, 0);
+                return Ok(id);
             }
             Ok(self.spawn_app())
         }
@@ -6238,6 +6263,79 @@ mod tests {
         assert!(
             core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
             "a failed relaunch keeps a restart pending on the backoff"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item D) A seat whose program exits fast with
+    /// code 0 must not relaunch in a loop. Pre-fix the relaunch success was
+    /// checked by `is_alive`: a child that exits fast with 0 is already dead
+    /// when the check runs, so the spawn (which SUCCEEDED, the window exists)
+    /// read as a failed launch, a restart stayed pending on the 5 s backoff,
+    /// and every backoff relaunched it again, forever. The spawn succeeded:
+    /// the check is that the seat's window exists after the apply, not that
+    /// the child is still alive. The dead window's clean exit is then drained
+    /// by the watch (code 0 = deliberate, never restarted).
+    #[test]
+    fn a_seat_whose_relaunch_exits_zero_is_not_relaunched_in_a_loop() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-fastexit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.seat_watch_dir_override = Some(dir.clone());
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        core.step_seat_watch_at(95);
+        // The app crashes: a restart is scheduled for t=100.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(96);
+        assert_eq!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0),
+            Some(Some(101)),
+            "the crash scheduled a restart"
+        );
+        // The relaunch now spawns a program that exits fast with code 0: the
+        // spawn SUCCEEDS (a window exists) but the child is already dead.
+        ctl.lock().unwrap().fast_exit_zero = true;
+        core.step_seat_watch_at(102);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_none(),
+            "a spawn that exits 0 fast SUCCEEDED (the window exists): no restart \
+             may stay pending, or the seat relaunches in a loop"
+        );
+        // The watch must drain the fast exit next tick: code 0 is a clean
+        // exit, so no restart is scheduled and no second relaunch happens.
+        core.step_seat_watch_at(103);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_none(),
+            "the clean exit must not schedule a restart"
+        );
+        assert_eq!(
+            ctl.lock().unwrap().next,
+            2,
+            "the seat must be spawned exactly twice (the first run and one \
+             relaunch), never in a loop"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
