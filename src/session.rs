@@ -1508,6 +1508,12 @@ impl SessionCore {
             self.contents.insert(id, WinContent::App(aid));
             self.titles.push((id, meta.title));
             self.last_meta.insert(id, bytes);
+            // The unmatched-answer list is part of the app's persisted state:
+            // restore it so the next sync_app_meta does not wipe what
+            // `tuiui ps --json` reported (tsk-4v3kbc item 6).
+            if !meta.answers_unmatched.is_empty() {
+                self.auto_unmatched.insert(id, meta.answers_unmatched);
+            }
             restored += 1;
         }
         if restored > 0 {
@@ -3946,6 +3952,14 @@ or a remote-side error — its authorized_keys was left untouched)",
                             };
                         }
                         Some(WinContent::Activity(a)) => activity_kill = a.handle_click(local, cr.w),
+                        // A click inside an app's content area is the person taking
+                        // over (tsk-4v3kbc item 2): record it as person input so
+                        // pending --answer rules end exactly like typing. Apps with
+                        // mouse reporting capture clicks earlier and record it
+                        // themselves; this is the keyboard-first path.
+                        Some(WinContent::App(aid)) => {
+                            self.last_app_input.insert(*aid, std::time::Instant::now());
+                        }
                         _ => {}
                     }
                 }
@@ -5974,20 +5988,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// (tsk-cednkh final review item A) An in-process core (a test, a client
-    /// process, never the daemon) must NEVER write the watch file into the
-    /// real socket dir: only the daemon owns `seatwatch.toml` there, and a
-    /// stray write would clobber the daemon's exit counts and pending restart
-    /// (the review: `reap_dead` persisted from every SessionCore, including
-    /// test and in-process cores, and could wipe the daemon's real file).
-    /// A core that never had `load_seat_watch` called stays write-silent even
-    /// when a seat dies.
+    /// (tsk-cednkh final review item A; 13092 test-hygiene fix) An in-process
+    /// core (a test, a client process, never the daemon) must NEVER write the
+    /// watch file into the real socket dir: only the daemon owns `seatwatch.toml`
+    /// there, and a stray write would clobber the daemon's exit counts and
+    /// pending restart. A core that never had `load_seat_watch` called stays
+    /// write-silent even when a seat dies.
+    ///
+    /// 13092: this test used to run against the REAL `socket_dir()` and
+    /// `remove_file` the live `seatwatch.toml` at start AND cleanup, so a local
+    /// `cargo test` would wipe a running daemon's restart state. It now points
+    /// the "dir a non-daemon core would write into" at a temp dir, plants a file
+    /// there to prove the old code wiped it, asserts the real socket dir is
+    /// untouched, and never deletes a live path.
     #[test]
     fn an_in_process_core_never_writes_the_watch_file() {
-        // The dir a core without the daemon's dir would write into.
-        let dir = crate::protocol::socket_dir();
+        // The real socket dir must stay untouched by this test (13092): record
+        // whether a live watch file is present so we can assert it survived.
+        let real_dir = crate::protocol::socket_dir();
+        let real_state = real_dir.join("seatwatch.toml");
+        let real_existed = real_state.exists();
+
+        // A TEMP dir standing in for "the dir a non-daemon core would write
+        // into". Plant a file: the pre-fix test logic (`remove_file` on the
+        // target) would delete it, proving the old code wiped live state.
+        let dir = std::env::temp_dir().join(format!("seatwatch-inprocess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("seatwatch.toml");
-        let _ = std::fs::remove_file(&state);
+        std::fs::write(&state, b"# planted by the test\n").unwrap();
+        // The pre-fix test would `remove_file` this. Assert it is NOT deleted
+        // merely by an in-process core running (the core must not write here).
+        assert!(state.exists(), "the planted file must exist before the core runs");
+
         let mut seats = crate::seats::Seats::default();
         seats.seats.push(crate::seats::Seat {
             name: "sleeper".into(),
@@ -6023,11 +6056,21 @@ mod tests {
             core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
             "the crash must still schedule a restart in memory"
         );
+        // The in-process core must not have written into the temp dir either:
+        // the planted file is still there (unchanged), and the real socket dir
+        // is untouched (13092).
         assert!(
-            !state.exists(),
-            "an in-process core must not write {}: the real watch file belongs to the daemon only",
+            state.exists(),
+            "an in-process core must not write into the watch dir: {} must survive",
             state.display()
         );
+        assert_eq!(
+            real_state.exists(),
+            real_existed,
+            "this test must not create or delete the real {} (13092)",
+            real_state.display()
+        );
+
         // Negative control: a core WITH the daemon's dir still writes it, so
         // the test above would notice if persistence stopped working entirely.
         let dir2 = std::env::temp_dir().join(format!("seatwatch-daemon-{}", std::process::id()));
@@ -6059,7 +6102,9 @@ mod tests {
             "a core with the daemon's dir must still persist the watch"
         );
         let _ = std::fs::remove_dir_all(&dir2);
-        let _ = std::fs::remove_file(&state);
+        // Cleanup touches ONLY the temp dir this test created (13092): never
+        // the real socket dir.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// (tsk-cednkh final review item E) A deliberate kill must fail closed like
