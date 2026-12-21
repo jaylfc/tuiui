@@ -703,3 +703,38 @@ fn a_disabled_seat_never_shows_restarting() {
         "the text table must not show a disabled seat as restarting: {line}"
     );
 }
+
+/// tsk-cednkh round-2 item 11: when the seats store cannot be written, `kill-app`
+/// must refuse the kill and exit non-zero. Killing an enabled seat would have the
+/// daemon restart it, so reporting "sent kill" would be claiming a success we did
+/// not get. Make the seats dir read-only so the disable's save fails.
+#[test]
+fn kill_app_refuses_when_the_seat_cannot_be_disabled() {
+    let r = Root::new("kd1");
+    r.ok("a", &["seat", "add", "sleeper", "--cwd", &r.path("w1"), "--", "sleep", "300"]);
+    r.ok("a", &["start"]);
+    // The seat app is up. Make the seats dir read-only so `disable`'s save fails.
+    let seats_dir = r.dir.join("config/tuiui");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&seats_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let o = r.run("a", &["kill-app", "sleeper"]);
+    // Restore so cleanup (and the Drop) works.
+    std::fs::set_permissions(&seats_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "kill-app must not claim success when the disable fails: {}",
+        show(&o)
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("could not disable") || err.contains("could not open"),
+        "the failure must be reported on stderr: {}",
+        err
+    );
+    // The kill was refused, so the seat app must still be running.
+    assert!(
+        r.names("a").contains(&"sleeper".to_string()),
+        "the kill was refused, so the seat app stays up"
+    );
+}

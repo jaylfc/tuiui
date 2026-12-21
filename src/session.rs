@@ -2320,16 +2320,18 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::ActivityKill => {
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
-                        self.disable_seat_for_app(app_id);
-                        self.apphost.kill(AppId(app_id));
+                        if self.disable_seat_for_app(app_id) {
+                            self.apphost.kill(AppId(app_id));
+                        }
                     }
                 }
             }
             ClientMsg::ActivityConfirmKill => {
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
-                        self.disable_seat_for_app(app_id);
-                        self.apphost.kill(AppId(app_id));
+                        if self.disable_seat_for_app(app_id) {
+                            self.apphost.kill(AppId(app_id));
+                        }
                     }
                 }
             }
@@ -2529,8 +2531,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                     match action {
                         CloseAction::Detach(id) => self.detach(id),
                         CloseAction::Kill(id) => {
-                            self.disable_seat_for_window(id);
-                            self.close(id, CloseCause::ConfirmKey);
+                            // Refuse the kill when the seat cannot be disabled:
+                            // a killed-but-enabled seat is restarted (tsk-cednkh).
+                            if self.disable_seat_for_window(id) {
+                                self.close(id, CloseCause::ConfirmKey);
+                            }
                         }
                         CloseAction::Cancel => {}
                     }
@@ -3577,8 +3582,11 @@ or a remote-side error — its authorized_keys was left untouched)",
             match self.confirm_close.on_click(p, self.w, self.h) {
                 Some(CloseAction::Detach(id)) => self.detach(id),
                 Some(CloseAction::Kill(id)) => {
-                    self.disable_seat_for_window(id);
-                    self.close(id, CloseCause::ConfirmClick);
+                    // Refuse the kill when the seat cannot be disabled:
+                    // a killed-but-enabled seat is restarted (tsk-cednkh).
+                    if self.disable_seat_for_window(id) {
+                        self.close(id, CloseCause::ConfirmClick);
+                    }
                 }
                 Some(CloseAction::Cancel) | None => {}
             }
@@ -4934,16 +4942,18 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// (`app_keys`), then to an ENABLED seat of this instance; a window that is
     /// not a seat, or a seat already disabled, changes nothing. Called BEFORE the
     /// kill on every kill path (close dialog, Activity Monitor).
-    fn disable_seat_for_window(&mut self, win: WindowId) {
-        let Some(name) = self.app_keys.get(&win).cloned() else { return };
-        self.disable_seat_for_name(&name);
+    fn disable_seat_for_window(&mut self, win: WindowId) -> bool {
+        let Some(name) = self.app_keys.get(&win).cloned() else { return true };
+        self.disable_seat_for_name(&name)
     }
 
     /// Disable the ENABLED seat called `name` of this instance (tsk-cednkh). A
     /// name that is no seat, or a seat already disabled, changes nothing. Called
     /// BEFORE a deliberate kill so the daemon does not restart what a person
-    /// stopped.
-    fn disable_seat_for_name(&mut self, name: &str) {
+    /// stopped. Returns `false` when the disable failed (the caller must NOT
+    /// kill the seat and must report the error); `true` when the seat was
+    /// disabled or needed no action.
+    fn disable_seat_for_name(&mut self, name: &str) -> bool {
         let seats = self.load_seats();
         let scope = crate::seats::Scope::current();
         let enabled = seats
@@ -4951,25 +4961,43 @@ or a remote-side error — its authorized_keys was left untouched)",
             .iter()
             .any(|s| scope.owns(s) && s.enabled && s.name == name);
         if !enabled {
-            return;
+            return true;
         }
-        if let Ok(store) = crate::seats::Store::open() {
-            if let Err(e) = store.disable(&scope, &[name.to_string()]) {
-                crate::dbg_log(&format!("seatwatch: could not disable seat {name} before a kill: {e}"));
+        match crate::seats::Store::open() {
+            Ok(store) => match store.disable(&scope, &[name.to_string()]) {
+                Ok(_) => true,
+                Err(e) => {
+                    let msg = format!(
+                        "seatwatch: could not disable seat {name} before a kill: {e}; \
+                         the kill was NOT sent so the seat is not restarted unexpectedly"
+                    );
+                    crate::dbg_log(&msg);
+                    false
+                }
+            },
+            Err(e) => {
+                let msg = format!(
+                    "seatwatch: could not open the seats store before a kill (seat {name}): \
+                     {e}; the kill was NOT sent"
+                );
+                crate::dbg_log(&msg);
+                false
             }
         }
     }
 
     /// Disable the saved seat an app (by app id) stands for, for the Activity
     /// Monitor's kill, which works on app ids and not window ids (tsk-cednkh).
-    fn disable_seat_for_app(&mut self, app: u64) {
+    /// Returns `false` when the disable failed (the caller must NOT kill).
+    fn disable_seat_for_app(&mut self, app: u64) -> bool {
         let name = self
             .contents
             .iter()
             .find(|(_, c)| matches!(c, WinContent::App(a) if a.0 == app))
             .and_then(|(w, _)| self.app_keys.get(w).cloned());
-        if let Some(name) = name {
-            self.disable_seat_for_name(&name);
+        match name {
+            Some(name) => self.disable_seat_for_name(&name),
+            None => true,
         }
     }
 
