@@ -661,6 +661,12 @@ pub struct SessionCore {
     /// so a unit test never touches the live daemon's file. Always `None` in the
     /// daemon (it persists to `socket_dir()`).
     seat_watch_dir_override: Option<std::path::PathBuf>,
+    /// The socket directory the DAEMON loaded the watch from, set by
+    /// [`load_seat_watch`](Self::load_seat_watch) (tsk-cednkh final review
+    /// item A). Only the daemon calls that, so this is the daemon marker: an
+    /// in-process core (a test, a client process) never has it and never
+    /// writes `seatwatch.toml`, which would clobber the real watch file.
+    daemon_seat_watch_dir: Option<std::path::PathBuf>,
     /// The seat-watch state as it was last written to disk (tsk-cednkh fix
     /// round, review 12750 MUST FIX 2). The daemon writes `seatwatch.toml` only
     /// when the serialized state differs from this, so a seat that merely runs
@@ -771,6 +777,7 @@ impl SessionCore {
             seat_source_override: None,
             seats_file_override: None,
             seat_watch_dir_override: None,
+            daemon_seat_watch_dir: None,
             last_saved_watch: None,
             seats_cache: std::cell::RefCell::new(None),
             quiet_apply: false,
@@ -5022,11 +5029,22 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// and fsyncing unconditionally was one disk write a second for as long as
     /// the seat lived. The cache is updated only on a successful write, so a
     /// failed write retries next tick.
+    ///
+    /// Writes only when this core IS the watch's owner (tsk-cednkh final review
+    /// item A): a test override dir, or the daemon's dir that
+    /// [`load_seat_watch`](Self::load_seat_watch) recorded. An in-process core
+    /// (a test, a client process) that never loaded a watch keeps its state in
+    /// memory and never writes, so it can never clobber the daemon's real
+    /// `seatwatch.toml` (the review: every SessionCore's `reap_dead` wrote its
+    /// empty watch into the real socket dir).
     fn persist_seat_watch(&mut self) {
         if self.last_saved_watch.as_ref() == Some(&self.seat_watch) {
             return;
         }
-        let dir = self.seat_watch_dir_override.clone().unwrap_or_else(crate::protocol::socket_dir);
+        let dir = match self.seat_watch_dir_override.clone().or_else(|| self.daemon_seat_watch_dir.clone()) {
+            Some(dir) => dir,
+            None => return,
+        };
         if let Err(e) = seatwatch::save(&dir, &self.seat_watch) {
             crate::dbg_log(&format!("seatwatch: could not save the watch state: {e}"));
             return;
@@ -5038,10 +5056,12 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// item 2): a reload must not lose the exit counts, the give-up flag, or
     /// a pending restart. A missing or unreadable file loads empty (the same
     /// leniency as [`seatwatch::load`]). Only the daemon calls this; in-process
-    /// cores stay empty so tests never pick up a developer's watch file.
+    /// cores stay empty and write nothing (tsk-cednkh final review item A), so
+    /// tests never pick up a developer's watch file and never clobber it.
     pub fn load_seat_watch(&mut self, dir: &std::path::Path) {
         self.seat_watch = seatwatch::load(dir);
         self.last_saved_watch = Some(self.seat_watch.clone());
+        self.daemon_seat_watch_dir = Some(dir.to_path_buf());
     }
 
     /// The focused app's content rect IFF that app currently captures the
@@ -5874,6 +5894,94 @@ mod tests {
             "reap_dead must still close the dead window"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (tsk-cednkh final review item A) An in-process core (a test, a client
+    /// process, never the daemon) must NEVER write the watch file into the
+    /// real socket dir: only the daemon owns `seatwatch.toml` there, and a
+    /// stray write would clobber the daemon's exit counts and pending restart
+    /// (the review: `reap_dead` persisted from every SessionCore, including
+    /// test and in-process cores, and could wipe the daemon's real file).
+    /// A core that never had `load_seat_watch` called stays write-silent even
+    /// when a seat dies.
+    #[test]
+    fn an_in_process_core_never_writes_the_watch_file() {
+        // The dir a core without the daemon's dir would write into.
+        let dir = crate::protocol::socket_dir();
+        let state = dir.join("seatwatch.toml");
+        let _ = std::fs::remove_file(&state);
+        let mut seats = crate::seats::Seats::default();
+        seats.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        let mut host = SeatTestHost::new();
+        let aid = host.spawn_app();
+        let ctl = host.ctl();
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // NO load_seat_watch call: this core is in-process (like a test).
+        core.seat_source_override = Some(seats);
+        let win = WindowId(1);
+        core.contents.insert(win, WinContent::App(aid));
+        core.app_keys.insert(win, "sleeper".into());
+        core.step_seat_watch_at(1000);
+        // The app dies with a crash code: the watch schedules a restart, and
+        // `step_seat_watch_at` ends with persist_seat_watch, which is the
+        // write this test forbids for a non-daemon core.
+        {
+            let mut st = ctl.lock().unwrap();
+            st.alive.insert(aid.0, false);
+            st.exits.insert(aid.0, 3);
+        }
+        core.step_seat_watch_at(1001);
+        assert!(
+            core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
+            "the crash must still schedule a restart in memory"
+        );
+        assert!(
+            !state.exists(),
+            "an in-process core must not write {}: the real watch file belongs to the daemon only",
+            state.display()
+        );
+        // Negative control: a core WITH the daemon's dir still writes it, so
+        // the test above would notice if persistence stopped working entirely.
+        let dir2 = std::env::temp_dir().join(format!("seatwatch-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let mut host2 = SeatTestHost::new();
+        let aid2 = host2.spawn_app();
+        let mut core2 = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host2));
+        core2.seat_watch_dir_override = Some(dir2.clone());
+        let mut seats2 = crate::seats::Seats::default();
+        seats2.seats.push(crate::seats::Seat {
+            name: "sleeper".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            max: false,
+            command: "sleep".into(),
+            args: vec![],
+            answers: vec![],
+            answer_timeout: None,
+            enabled: true,
+            instance: None,
+        });
+        core2.seat_source_override = Some(seats2);
+        let win2 = WindowId(1);
+        core2.contents.insert(win2, WinContent::App(aid2));
+        core2.app_keys.insert(win2, "sleeper".into());
+        core2.step_seat_watch_at(2000);
+        assert!(
+            dir2.join("seatwatch.toml").exists(),
+            "a core with the daemon's dir must still persist the watch"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_file(&state);
     }
 
     /// (tsk-cednkh round-2 item 2) A daemon reload must not lose the seat
