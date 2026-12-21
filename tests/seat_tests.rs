@@ -179,7 +179,18 @@ fn seats_start_a_pause_apart() {
     std::fs::write(r.dir.join("config/tuiui/config.toml"), "seat_stagger_secs = 4\n").unwrap();
     r.add("a", "one", "w1");
     r.add("a", "two", "w2");
+    // The first `start` launches both seats a pause apart. This is the only
+    // coverage of `seat_stagger_secs`: 16c9cbe dropped the `>= 4 s` assertion
+    // when `kill-app` began disabling seats (a killed seat is no longer
+    // started by `seat start --all`), so the pause went untested. Time it here,
+    // where a real launch still happens (bus 13039).
+    let first = Instant::now();
     r.ok("a", &["start"]);
+    assert!(
+        first.elapsed() >= Duration::from_secs(4),
+        "the two seats must start a pause apart (seat_stagger_secs = 4); the first start took {:?}",
+        first.elapsed()
+    );
     let timed = || {
         let t = Instant::now();
         r.ok("a", &["seat", "start", "--all"]);
