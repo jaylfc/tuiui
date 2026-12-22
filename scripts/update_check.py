@@ -27,6 +27,12 @@ def check(what, ok, detail=""):
         fails.append(what)
 
 
+def excuse(what, detail):
+    # Two faults of the published 0.3.0 are known. No other release gets one.
+    print("note ", what, detail)
+    check("only 0.3.0 is excused", OLD_V == "0.3.0", OLD_V)
+
+
 def run(*a, timeout=60):
     p = subprocess.run([T, *a], env=ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     return p
@@ -205,7 +211,7 @@ same(before, "after reload")
 check("the old app server still runs", procs("--apphost") == host0 and ps()["proto"] == proto_old, f"{procs('--apphost')} proto {ps()['proto']}")
 if OLD_V == "0.3.0" and sys.platform == "linux" and not c.alive():
     # Known in 0.3.0 and fixed in 0.3.1: `tuiui` attaches again.
-    print("note  the attached 0.3.0 desktop closed, exit", c.code)
+    excuse("the attached 0.3.0 desktop closed, exit", c.code)
     c = Term()
     check("tuiui attaches again with the apps", c.shows("reader|busy"), "" if c.alive() else c.text())
 else:
@@ -256,7 +262,7 @@ p = run("reload")
 # The published 0.3.0 command can miss that the reload worked (fixed in 0.3.1).
 missed = OLD_V == "0.3.0" and p.returncode == 1 and "the daemon did not exit for the reload within 5s" in p.stderr
 if missed:
-    print("note  the 0.3.0 reload command reported a failure:", p.stderr.strip())
+    excuse("the 0.3.0 reload command reported a failure:", p.stderr.strip())
 check("the old reload command works", p.returncode == 0 or missed, (p.stdout + p.stderr).strip())
 check("a new daemon runs", bool(until(lambda: [x for x in procs("--daemon") if x not in daemon1] if ps()["apps"] else None, 20)))
 time.sleep(3)
