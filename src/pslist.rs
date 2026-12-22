@@ -9,12 +9,15 @@
 //!   "label":"Prism bugs","app_title":"✳ Prism bugs","user_renamed":false,
 //!   "on_desktop":true,"minimized":false,
 //!   "claude":{"session_id":"ffad21dc-…","name":"Prism bugs"},
-//!   "name":"Prism bugs","cwd":"/home/me/src/prism"}]}
+//!   "name":"Prism bugs","cwd":"/home/me/src/prism","started":812345,
+//!   "tool":"claude","tool_pid":4100,"tool_started":812345,"tool_cwd":"/home/me/src/prism"}]}
 //! ```
 
 use crate::apphost::AppListEntry;
 use crate::agentstate::State;
 use crate::claude::SessionRef;
+use crate::codetool::ToolRun;
+use crate::procs::Proc;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -62,7 +65,8 @@ pub struct PsRow {
     /// an apphost older than protocol v5).
     pub cwd: Option<String>,
     /// Agent state: `working`, `idle`, `blocked`, `exited` or `unknown`
-    /// (from the app's Claude session, never a screen-text guess).
+    /// (from the app's Claude session, never a screen-text guess), or
+    /// `paused` when the system says that `tool` is stopped.
     pub state: State,
     /// When the state was last established: the session's `statusUpdatedAt`
     /// in ms, or 0 when unknown.
@@ -72,6 +76,18 @@ pub struct PsRow {
     /// `tuiui launch --answer` rules that ended without matching (timed out
     /// or cancelled by the person); empty for every other app.
     pub answers_unmatched: Vec<String>,
+    /// Start time of the app's process, in the system's own unit; compare it
+    /// for equality only. Like the four fields below `null` = unknown.
+    pub started: Option<u64>,
+    /// The coding tool running in the app's terminal now, however it was
+    /// started (see [`crate::codetool`]); `null` when there is none.
+    pub tool: Option<&'static str>,
+    /// `tool_pid` and `tool_started` name one run of the tool.
+    pub tool_pid: Option<u32>,
+    pub tool_started: Option<u64>,
+    /// The tool's own working directory; `cwd` is where the APP started, which
+    /// for a tool typed into a shell is often another folder.
+    pub tool_cwd: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -91,9 +107,37 @@ pub struct PsList {
     pub apps: Vec<PsRow>,
 }
 
-/// Build the rows; `claude` looks up the Claude session for an app (pure
-/// callers/tests pass a stub).
-pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<SessionRef>) -> Vec<PsRow> {
+/// What the system says about one app's processes, beside the app server's list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Seen {
+    /// The Claude session of `tool`, or without a tool the first in the app's tree.
+    pub session: Option<SessionRef>,
+    pub started: Option<u64>,
+    pub tool: Option<ToolRun>,
+    pub tool_cwd: Option<String>,
+}
+
+impl Seen {
+    /// The app's agent state, since when (ms, 0 = unknown), and what it waits for.
+    pub fn state(&self, alive: bool) -> (State, u64, Option<String>) {
+        // Another tool's state is not Claude's, even with Claude in the tree.
+        let session = self.session.as_ref().filter(|_| self.tool.is_none_or(|t| t.tool == "claude"));
+        if alive && self.tool.is_some_and(|t| t.paused) {
+            // Claude's file still says what it did before it was stopped.
+            return (State::Paused, 0, None);
+        }
+        (
+            crate::agentstate::state_of(session, alive),
+            crate::agentstate::state_since(session, alive),
+            // A dead app waits for nothing, whatever its last session record says.
+            session.filter(|_| alive).and_then(|s| s.waiting_for.clone()),
+        )
+    }
+}
+
+/// Build the rows; `look` says what runs in an app (pure callers/tests pass a
+/// stub, the real one is [`Probe::look`]).
+pub fn rows(apps: &[AppListEntry], look: impl Fn(&AppListEntry) -> Seen) -> Vec<PsRow> {
     apps.iter()
         .map(|a| {
             let meta = crate::session::decode_window_meta(&a.meta);
@@ -117,11 +161,9 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 .find(|s| !s.trim().is_empty())
                 .cloned()
                 .unwrap_or_else(|| format!("app-{}", a.app));
-            let session = claude(a);
-            let state = crate::agentstate::state_of(session.as_ref(), a.alive);
-            let state_since = crate::agentstate::state_since(session.as_ref(), a.alive);
-            // A dead app waits for nothing, whatever its last session record says.
-            let waiting_for = session.as_ref().filter(|_| a.alive).and_then(|s| s.waiting_for.clone());
+            let seen = look(a);
+            let (state, state_since, waiting_for) = seen.state(a.alive);
+            let tool = seen.tool.filter(|_| a.alive);
             PsRow {
                 id: a.app,
                 pid: a.pid,
@@ -139,12 +181,17 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
                 user_renamed: meta.as_ref().map(|m| m.user_renamed).unwrap_or(false),
                 on_desktop: meta.is_some(),
                 minimized: meta.as_ref().map(|m| m.minimized).unwrap_or(false),
-                claude: session.as_ref().map(|s| PsClaude { session_id: s.session_id.clone(), name: s.name.clone() }),
+                claude: seen.session.as_ref().map(|s| PsClaude { session_id: s.session_id.clone(), name: s.name.clone() }),
                 name,
                 cwd: a.cwd.clone(),
                 state,
                 state_since,
                 waiting_for,
+                started: seen.started,
+                tool: tool.map(|t| t.tool),
+                tool_pid: tool.map(|t| t.pid),
+                tool_started: tool.map(|t| t.started),
+                tool_cwd: tool.and(seen.tool_cwd),
             }
         })
         .collect()
@@ -154,20 +201,52 @@ pub fn rows(apps: &[AppListEntry], claude: impl Fn(&AppListEntry) -> Option<Sess
 /// reports, so a target can never disagree with what `ps` printed. Neither
 /// depends on the Claude lookup, so none is made.
 pub fn app_targets(apps: &[AppListEntry]) -> Vec<crate::target::AppRef> {
-    rows(apps, |_| None)
+    rows(apps, |_| Seen::default())
         .into_iter()
         .map(|r| crate::target::AppRef { id: r.id, launch_name: r.launch_name, name: r.name, alive: r.alive })
         .collect()
 }
 
-/// Look up the Claude session for each app using one process scan.
-pub fn claude_lookup() -> impl Fn(&AppListEntry) -> Option<SessionRef> {
-    let edges = crate::claude::process_edges();
-    let cfg = crate::claude::config_dir();
-    move |a: &AppListEntry| {
-        let cfg = cfg.as_ref()?;
-        let pid = a.pid?;
-        crate::claude::find_session_in(cfg, &crate::claude::descendants(pid, &edges))
+/// One look at the process table, asked about many apps.
+pub struct Probe {
+    procs: Vec<Proc>,
+    edges: Vec<(u32, u32)>,
+    cfg: Option<PathBuf>,
+}
+
+impl Probe {
+    pub fn new() -> Probe {
+        let procs = crate::procs::all();
+        // Where `procs` knows nothing the tree still finds Claude's session.
+        let edges = if procs.is_empty() {
+            crate::claude::process_edges()
+        } else {
+            procs.iter().map(|p| (p.ppid, p.pid)).collect()
+        };
+        Probe { procs, edges, cfg: crate::claude::config_dir() }
+    }
+
+    /// Claude's session files and the tool's command line are read anew on
+    /// every call; only the table itself is as old as the probe.
+    pub fn look(&self, a: &AppListEntry) -> Seen {
+        let Some(pid) = a.pid else { return Seen::default() };
+        let tool = crate::codetool::find(pid, &self.procs, crate::procs::argv);
+        let from = tool.filter(|t| t.tool == "claude").map_or(pid, |t| t.pid);
+        Seen {
+            session: self
+                .cfg
+                .as_ref()
+                .and_then(|c| crate::claude::find_session_in(c, &crate::claude::descendants(from, &self.edges))),
+            started: self.procs.iter().find(|p| p.pid == pid).map(|p| p.started),
+            tool,
+            tool_cwd: tool.and_then(|t| crate::procs::cwd(t.pid)),
+        }
+    }
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -194,19 +273,19 @@ mod tests {
     #[test]
     fn name_and_cwd_fill_with_fallbacks() {
         // Label wins.
-        let r = &rows(&[entry(3, "claude", META, Some("t"))], |_| None)[0];
+        let r = &rows(&[entry(3, "claude", META, Some("t"))], |_| Seen::default())[0];
         assert_eq!((r.name.as_str(), r.cwd.as_deref()), ("Renamed", Some("/work/x")));
         // No meta, no title: the group, which is the command basename.
-        let r = &rows(&[entry(2, "/usr/bin/btop", "", None)], |_| None)[0];
+        let r = &rows(&[entry(2, "/usr/bin/btop", "", None)], |_| Seen::default())[0];
         assert_eq!(r.name, "btop");
         // Even an empty cmd never yields an empty name.
-        let r = &rows(&[entry(5, "", "", None)], |_| None)[0];
+        let r = &rows(&[entry(5, "", "", None)], |_| Seen::default())[0];
         assert!(!r.name.is_empty());
         // Old entries without cwd parse.
         let old = r#"{"app":1,"cmd":"sh","args":[],"pid":null,"cols":1,"rows":1,"age_secs":0,"alive":true}"#;
         let e: AppListEntry = serde_json::from_str(old).unwrap();
         assert_eq!(e.cwd, None);
-        let v = serde_json::to_value(&rows(&[e], |_| None)[0]).unwrap();
+        let v = serde_json::to_value(&rows(&[e], |_| Seen::default())[0]).unwrap();
         assert!(v["cwd"].is_null() && v["name"] == "sh");
     }
 
@@ -215,7 +294,8 @@ mod tests {
     #[test]
     fn row_shape_from_desktop_meta() {
         let rows = rows(&[entry(3, "claude", META, Some("✳ Session x"))], |a| {
-            (a.app == 3).then(|| SessionRef { pid: 9, session_id: "sid".into(), name: Some("Session x".into()), status: None, waiting_for: None, status_at: 0 })
+            assert_eq!(a.app, 3);
+            Seen { session: Some(session("busy")), ..Default::default() }
         });
         let v = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(v["id"], 3);
@@ -236,18 +316,59 @@ mod tests {
         }
     }
 
+    fn session(status: &str) -> SessionRef {
+        SessionRef {
+            pid: 9,
+            session_id: "sid".into(),
+            name: Some("Session x".into()),
+            status: Some(status.into()),
+            waiting_for: Some("input needed".into()),
+            status_at: 77,
+        }
+    }
+
+    #[test]
+    fn the_state_is_that_of_the_tool_in_front() {
+        let seen = |tool: Option<&'static str>, paused| Seen {
+            session: Some(session("waiting")),
+            started: Some(1),
+            tool: tool.map(|tool| ToolRun { tool, pid: 9, started: 2, paused }),
+            tool_cwd: Some("/work/y".into()),
+        };
+        let row = |s: Seen, alive| rows(&[AppListEntry { alive, ..entry(1, "bash", "", None) }], |_| s.clone()).remove(0);
+        let short = |r: &PsRow| (r.tool, r.state, r.state_since, r.waiting_for.is_some());
+
+        let r = row(seen(Some("claude"), false), true);
+        assert_eq!(short(&r), (Some("claude"), State::Blocked, 77, true));
+        assert_eq!((r.tool_pid, r.tool_started, r.tool_cwd.as_deref()), (Some(9), Some(2), Some("/work/y")));
+        assert_eq!(r.cwd.as_deref(), Some("/work/x"), "where the app started");
+        // Stopped: Claude's file still holds the state from before.
+        assert_eq!(short(&row(seen(Some("claude"), true), true)), (Some("claude"), State::Paused, 0, false));
+        // Another tool in front of a Claude in the same tree.
+        let r = row(seen(Some("grok"), false), true);
+        assert_eq!(short(&r), (Some("grok"), State::Unknown, 0, false));
+        assert!(r.claude.is_some(), "the session itself is still reported");
+        // No known tool in front: as before this field existed.
+        let r = row(seen(None, false), true);
+        assert_eq!(short(&r), (None, State::Blocked, 77, true));
+        assert_eq!(r.tool_cwd, None);
+        let r = row(seen(Some("claude"), true), false);
+        assert_eq!(short(&r), (None, State::Exited, 0, false));
+        assert_eq!((r.tool_pid, r.tool_started, r.tool_cwd), (None, None, None));
+    }
+
     #[test]
     fn falls_back_without_meta() {
         // Claude title → stripped label; group = command basename.
-        let r = &rows(&[entry(1, "/usr/bin/claude", "", Some("✻ Busy one"))], |_| None)[0];
+        let r = &rows(&[entry(1, "/usr/bin/claude", "", Some("✻ Busy one"))], |_| Seen::default())[0];
         assert_eq!((r.group.as_str(), r.label.as_str(), r.on_desktop), ("claude", "Busy one", false));
         assert!(r.claude.is_none());
         // Other app, no title → the group.
-        let r = &rows(&[entry(2, "btop", "", None)], |_| None)[0];
+        let r = &rows(&[entry(2, "btop", "", None)], |_| Seen::default())[0];
         assert_eq!((r.group.as_str(), r.label.as_str()), ("btop", "btop"));
         // Old-style meta (no app_key / user_renamed) still decodes.
         let old = r#"{"rect":{"x":0,"y":0,"w":10,"h":5},"title":"htop","z":1,"minimized":false}"#;
-        let r = &rows(&[entry(4, "htop", old, None)], |_| None)[0];
+        let r = &rows(&[entry(4, "htop", old, None)], |_| Seen::default())[0];
         assert_eq!((r.group.as_str(), r.label.as_str(), r.user_renamed), ("htop", "htop", false));
     }
 
@@ -256,7 +377,7 @@ mod tests {
         let doc = PsList {
             proto: 3,
             instance: PathBuf::from("/run/user/1000/tuiui-jay"),
-            apps: rows(&[entry(1, "sh", "", None)], |_| None),
+            apps: rows(&[entry(1, "sh", "", None)], |_| Seen::default()),
         };
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["proto"], 3);

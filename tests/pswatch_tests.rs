@@ -1,0 +1,219 @@
+//! `tuiui ps --watch --json` against the real binary: a private instance,
+//! stand-in tools typed into a real shell. The daemon is killed in `Drop`.
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// Generous: CI machines stall. The product's own promise is a few seconds.
+const LONG: Duration = Duration::from_secs(20);
+
+struct Env {
+    root: PathBuf,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("psw{}{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["home", "tmp", "inst", "bin", "project"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let e = Env { root };
+        // A tool that reads its terminal, as real ones do.
+        e.script("grok", "#!/bin/sh\nwhile read -r l; do :; done\n");
+        e.script("hermes", "#!/usr/bin/env python3\nimport sys\nfor l in sys.stdin: pass\n");
+        // Another name around a tool.
+        e.script("work", "#!/bin/sh\ngrok\n:\n");
+        let out = e.cmd(&["start"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        e
+    }
+
+    fn script(&self, name: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.root.join("bin").join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let path = format!("{}:{}", self.root.join("bin").display(), std::env::var("PATH").unwrap());
+        let mut c = Command::new(env!("CARGO_BIN_EXE_tuiui"));
+        c.arg("--instance")
+            .arg(self.root.join("inst"))
+            .args(args)
+            .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("USER", format!("psw{}", std::process::id()))
+            .env("PATH", path)
+            .env_remove("TUIUI_DEBUG")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.cmd(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Open a plain shell; returns its app id.
+    fn shell(&self) -> String {
+        self.json(&["launch", "--json", "--name", "sh1", "bash", "--norc", "-i"])["app"].to_string()
+    }
+
+    fn type_line(&self, app: &str, line: &str) {
+        let out = self.cmd(&["send", app, "--enter", "--", line]).output().unwrap();
+        assert!(out.status.success(), "{line}: {out:?}");
+    }
+
+    fn watch(&self) -> Stream {
+        let mut child = self.cmd(&["ps", "--watch", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for l in out.lines().map_while(Result::ok) {
+                let _ = tx.send(serde_json::from_str(&l).expect("one JSON object per line"));
+            }
+        });
+        Stream { child, lines }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.cmd(&["kill"]).output();
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Stream {
+    child: Child,
+    lines: Receiver<Value>,
+}
+
+impl Stream {
+    /// The next line for which `want` holds; others are skipped.
+    fn until(&self, what: &str, want: impl Fn(&Value) -> bool) -> Value {
+        let end = Instant::now() + LONG;
+        let mut seen = Vec::new();
+        while let Ok(v) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if want(&v) {
+                return v;
+            }
+            seen.push(v.to_string());
+        }
+        panic!("no line for {what}; got\n{}", seen.join("\n"));
+    }
+
+    fn tool(&self, tool: Option<&str>, state: &str) -> Value {
+        let v = self.until(&format!("{tool:?} {state}"), |v| {
+            v["event"] == "app" && v["app"]["tool"].as_str() == tool && v["app"]["state"] == state
+        });
+        v["app"].clone()
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn kill(row: &Value, signal: &str) {
+    let ok = Command::new("kill").args([signal, &row["tool_pid"].to_string()]).status().unwrap().success();
+    assert!(ok, "kill {signal} {row}");
+}
+
+/// A tool typed by hand into a plain shell appears, follows `Ctrl+Z` and `fg`,
+/// and disappears when it is killed, in front or paused.
+#[test]
+fn a_tool_typed_into_a_shell_is_followed() {
+    let e = Env::new("tool");
+    let s = e.watch();
+    let hello = s.until("hello", |_| true);
+    assert_eq!(hello["event"], "hello", "the first line");
+    assert_eq!(hello["instance"], e.root.join("inst").to_str().unwrap());
+    assert!(hello["server"]["pid"].is_u64() && hello["server"]["started"].is_u64(), "{hello}");
+    s.until("ready", |v| v["event"] == "ready");
+
+    let app = e.shell();
+    let row = s.tool(None, "unknown");
+    assert_eq!(row["id"].to_string(), app);
+    assert!(row["started"].is_u64(), "{row}");
+
+    let project = e.root.join("project").canonicalize().unwrap();
+    e.type_line(&app, &format!("cd '{}'", project.display()));
+    e.type_line(&app, "grok");
+    let first = s.tool(Some("grok"), "unknown");
+    assert_eq!(first["tool_cwd"], project.to_str().unwrap(), "the tool's folder, not the shell's first one");
+    assert_ne!(first["cwd"], first["tool_cwd"]);
+    assert_eq!(e.json(&["ps", "--json"])["apps"][0]["tool"], "grok", "plain ps says the same");
+
+    let out = e.cmd(&["send", &app, "--keys", "C-z"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let paused = s.tool(Some("grok"), "paused");
+    assert_eq!(paused["tool_pid"], first["tool_pid"]);
+    assert_eq!(paused["state_since"], 0);
+    e.type_line(&app, "fg");
+    let again = s.tool(Some("grok"), "unknown");
+    assert_eq!((&again["tool_pid"], &again["tool_started"]), (&first["tool_pid"], &first["tool_started"]));
+    kill(&again, "-KILL");
+    s.tool(None, "unknown");
+
+    // Under python, stopped by a signal from outside, killed while stopped.
+    e.type_line(&app, "hermes");
+    let h = s.tool(Some("hermes"), "unknown");
+    kill(&h, "-STOP");
+    kill(&s.tool(Some("hermes"), "paused"), "-KILL");
+    s.tool(None, "unknown");
+
+    // Inside a wrapper script with another name.
+    e.type_line(&app, "work");
+    s.tool(Some("grok"), "unknown");
+}
+
+/// Apps come and go with a line each, and the end of the app server ends the
+/// stream with its own line and exit code.
+#[test]
+fn apps_and_the_app_server_leave_with_a_line() {
+    let e = Env::new("gone");
+    let app = e.shell();
+    let mut s = e.watch();
+    s.until("hello", |v| v["event"] == "hello");
+    let row = s.until("the shell", |_| true)["app"].clone();
+    assert_eq!(row["id"].to_string(), app, "listed before ready");
+    s.until("ready", |v| v["event"] == "ready");
+
+    assert!(e.cmd(&["kill-app", &app]).output().unwrap().status.success());
+    let gone = s.until("gone", |v| v["event"] == "gone");
+    assert_eq!((&gone["id"], &gone["pid"], &gone["started"]), (&row["id"], &row["pid"], &row["started"]));
+
+    // Another desktop start does not end it; the app server's end does.
+    assert!(e.cmd(&["kill"]).output().unwrap().status.success());
+    s.until("server_gone", |v| v["event"] == "server_gone");
+    assert_eq!(s.child.wait().unwrap().code(), Some(5));
+
+    let out = e.cmd(&["ps", "--watch", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "no app server at the start: {out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn watch_needs_json() {
+    for args in [&["ps", "--watch"][..], &["ps", "--watch", "--json", "x"]] {
+        let dir = std::env::temp_dir().join(format!("psw-usage-{}", std::process::id()));
+        let out = Command::new(env!("CARGO_BIN_EXE_tuiui")).arg("--instance").arg(&dir).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+}

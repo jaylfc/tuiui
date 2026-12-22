@@ -1,5 +1,6 @@
 //! Agent state: a pure mapping from a Claude Code session's status and app
 //! liveness to one of `working`, `idle`, `blocked`, `exited`, `unknown`.
+//! `paused` comes from the system instead: the tool is stopped, e.g. with `Ctrl+Z`.
 //! Never a guess from screen text (see
 //! `docs/superpowers/specs/2026-12-16-default-agent-env.md` section 1).
 //!
@@ -12,7 +13,7 @@ use serde::Serialize;
 /// The agent state of one hosted app.
 ///
 /// Serialises as a lowercase string (`"working"`, `"idle"`, `"blocked"`,
-/// `"exited"`, `"unknown"`).
+/// `"exited"`, `"paused"`, `"unknown"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
@@ -20,6 +21,8 @@ pub enum State {
     Idle,
     Blocked,
     Exited,
+    /// A known coding tool is stopped by the system (`Ctrl+Z`).
+    Paused,
     #[default]
     Unknown,
 }
@@ -32,6 +35,7 @@ impl State {
             State::Idle => "idle",
             State::Blocked => "blocked",
             State::Exited => "exited",
+            State::Paused => "paused",
             State::Unknown => "unknown",
         }
     }

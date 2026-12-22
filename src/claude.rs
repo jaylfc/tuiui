@@ -107,6 +107,10 @@ pub fn descendants(root: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     out
 }
 
+/// Claude's `procStart` is in the unit of [`crate::procs::Proc::started`].
+/// Seen on Linux only; elsewhere its format is not known, so it is not used.
+const PROC_START_IS_OURS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 /// The first of `pids` that Claude registered in `<cfg>/sessions/<pid>.json`.
 pub fn find_session_in(cfg: &Path, pids: &[u32]) -> Option<SessionRef> {
     for &pid in pids {
@@ -115,6 +119,14 @@ pub fn find_session_in(cfg: &Path, pids: &[u32]) -> Option<SessionRef> {
         // The file is keyed by pid; check it really is this process's record.
         if v.get("pid").and_then(|p| p.as_u64()) != Some(pid as u64) {
             continue;
+        }
+        // A file left behind by a crash can name a pid that another program
+        // has now. Without a start time on both sides the pid has to do.
+        let started = v.get("procStart").and_then(|s| s.as_str()?.parse::<u64>().ok());
+        if let (Some(theirs), Some(now)) = (started.filter(|_| PROC_START_IS_OURS), crate::procs::proc(pid)) {
+            if theirs != now.started {
+                continue;
+            }
         }
         let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) else { continue };
         let name = v.get("name").and_then(|n| n.as_str()).map(str::to_string);
@@ -359,6 +371,28 @@ mod tests {
             SessionRef { pid: 4242, session_id: "abc-123".into(), name: Some("Old".into()), status: Some("idle".into()), waiting_for: None, status_at: 0 }
         );
         assert!(find_session_in(&cfg, &[100, 101]).is_none());
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_session_file_of_an_earlier_process_is_ignored() {
+        let cfg = fake_cfg("stale");
+        let me = std::process::id();
+        let started = crate::procs::proc(me).unwrap().started;
+        let write = |start: &str| {
+            let text = format!(r#"{{"pid":{me},"sessionId":"s",{start}"status":"busy"}}"#);
+            std::fs::write(cfg.join(format!("sessions/{me}.json")), text).unwrap();
+        };
+        write(&format!(r#""procStart":"{}","#, started + 1));
+        assert_eq!(find_session_in(&cfg, &[me]), None);
+        write(&format!(r#""procStart":"{started}","#));
+        assert!(find_session_in(&cfg, &[me]).is_some());
+        // Missing or in an unknown format: accepted, as before.
+        write("");
+        assert!(find_session_in(&cfg, &[me]).is_some());
+        write(r#""procStart":"Tue Dec 22","#);
+        assert!(find_session_in(&cfg, &[me]).is_some());
         let _ = std::fs::remove_dir_all(&cfg);
     }
 

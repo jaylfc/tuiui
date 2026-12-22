@@ -6,7 +6,8 @@
 //! - `tuiui attach`     attach to an already-running daemon (refuses while
 //!   another client is attached; `--takeover` / `-d` detaches that client
 //!   first, like `tmux attach -d`).
-//! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`).
+//! - `tuiui ps [--json]` list hosted apps (`--json`: see `tuiui::pslist`);
+//!   `tuiui ps --watch --json` keeps printing every change (`tuiui::pswatch`).
 //! - `tuiui text <app> [--from N] [--count N]` print an app's scrollback as text.
 //! - `tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]` replace an
 //!   app's program in place, keeping its window (apphost proto 7+).
@@ -366,7 +367,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
         Err(_) => return Err(NO_DAEMON.into()),
     }
     wait_apphost(std::time::Instant::now() + Duration::from_secs(3));
-    let (_, before) = query_app_list().map_err(|e| e.to_string())?;
+    let before = query_app_list().map_err(|e| e.to_string())?.apps;
     // A given name is the app's address, so two running apps never share one.
     if la.name.is_some() {
         if let Some(a) = tuiui::pslist::app_targets(&before).iter().find(|a| a.alive && a.launch_name == name) {
@@ -386,7 +387,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     let mut away = false;
     loop {
         let now = match query_app_list() {
-            Ok((_, now)) => now,
+            Ok(l) => l.apps,
             // The app server is being replaced: the desktop opens the app in the
             // next one.
             Err(e) => {
@@ -419,7 +420,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             let mut have = named(&now);
             while !have && std::time::Instant::now() < meta_deadline {
                 std::thread::sleep(Duration::from_millis(50));
-                have = named(&query_app_list().map_err(|e| e.to_string())?.1);
+                have = named(&query_app_list().map_err(|e| e.to_string())?.apps);
             }
             if !have {
                 tuiui::dbg_log(&format!("launch: app {id} not yet named {name:?} after 3s"));
@@ -1072,16 +1073,28 @@ fn busy_or(e: std::io::Error) -> ListError {
     }
 }
 
+/// One app server's answer: its protocol, its process, and its apps.
+struct AppList {
+    proto: u32,
+    server: tuiui::pswatch::Server,
+    apps: Vec<tuiui::apphost::AppListEntry>,
+}
+
 /// [`query_app_list`] for a command that cannot go on without the list: an
 /// error is printed and ends the process with exit 1.
 fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)> {
-    query_app_list().map_err(|e| match e {
+    query_app_list().map(|l| (l.proto, l.apps)).map_err(list_error)
+}
+
+/// Print why there is no list and exit 1; an I/O error is left to `main`.
+fn list_error(e: ListError) -> std::io::Error {
+    match e {
         ListError::Io(e) => e,
         e => {
             eprintln!("{e}");
             std::process::exit(1);
         }
-    })
+    }
 }
 
 /// Connect to the apphost, send one `ListApps` request, and return the
@@ -1092,7 +1105,7 @@ fn fetch_app_list() -> std::io::Result<(u32, Vec<tuiui::apphost::AppListEntry>)>
 /// and drains any non-AppList events that arrive between the request and
 /// reply. Bounded to a small event count so a pre-v2 apphost (which silently
 /// ignores `ListApps`) cannot hang the CLI indefinitely.
-fn query_app_list() -> Result<(u32, Vec<tuiui::apphost::AppListEntry>), ListError> {
+fn query_app_list() -> Result<AppList, ListError> {
     use tuiui::apphost::proto::{send, HostEvt, HostReq};
     // The on-wire variant that introduced ListApps. Kept inline (instead of
     // imported from `PROTO_VERSION`) so the CLI's behavior against a pre-v2
@@ -1101,6 +1114,8 @@ fn query_app_list() -> Result<(u32, Vec<tuiui::apphost::AppListEntry>), ListErro
     const LIST_APPS_MIN_PROTO: u32 = 2;
     let path = tuiui::protocol::apphost_socket_path();
     let s = UnixStream::connect(&path).map_err(ListError::Connect)?;
+    let pid = tuiui::peercred::peer_pid(&s).map(|p| p as u32);
+    let server = tuiui::pswatch::Server { pid, started: pid.and_then(tuiui::procs::proc).map(|p| p.started) };
     // The apphost sends a Roster on every accepted connection before it
     // processes any commands. Read it first so we can:
     //   1. Bail out cleanly against a pre-v2 apphost (one that doesn't
@@ -1150,7 +1165,7 @@ fn query_app_list() -> Result<(u32, Vec<tuiui::apphost::AppListEntry>), ListErro
             Ok(None) => return Err(ListError::Refused("tuiui: apphost closed before replying".into())),
         };
         if let HostEvt::AppList { apps } = evt {
-            return Ok((proto, apps));
+            return Ok(AppList { proto, server, apps });
         }
         // Drop any other event (Frame events for live apps, Gone for exited
         // ones) and keep reading until the AppList arrives.
@@ -1195,12 +1210,19 @@ fn places(args: &[String]) -> std::io::Result<()> {
 
 fn ps(args: &[String]) -> std::io::Result<()> {
     let json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--watch") {
+        if !json || args.len() != 2 {
+            eprintln!("usage: tuiui ps [--json] | tuiui ps --watch --json");
+            std::process::exit(2);
+        }
+        return ps_watch();
+    }
     let (proto, apps) = fetch_app_list()?;
     if json {
         let doc = tuiui::pslist::PsList {
             proto,
             instance: socket_dir(),
-            apps: tuiui::pslist::rows(&apps, tuiui::pslist::claude_lookup()),
+            apps: ps_rows(&apps, &tuiui::pslist::Probe::new()),
         };
         return put_line(&serde_json::to_string(&doc).map_err(std::io::Error::other)?);
     }
@@ -1234,6 +1256,88 @@ fn ps(args: &[String]) -> std::io::Result<()> {
         ))?;
     }
     Ok(())
+}
+
+fn ps_rows(apps: &[tuiui::apphost::AppListEntry], probe: &tuiui::pslist::Probe) -> Vec<tuiui::pslist::PsRow> {
+    tuiui::pslist::rows(apps, |a| probe.look(a))
+}
+
+/// `tuiui ps --watch --json`: print the list, then every change, until the
+/// app server ends (exit 5) or the reader closes the pipe. See
+/// `tuiui::pswatch` for the lines.
+///
+/// It asks the app server once a second on a fresh connection, so it works
+/// with every app server that answers `ps`, and a reader that stops reading
+/// blocks nothing but this process.
+fn ps_watch() -> std::io::Result<()> {
+    use tuiui::pswatch::{Event, Watch};
+    const EVERY: Duration = Duration::from_secs(1);
+    /// The whole process table is read again at least this often.
+    const SCAN_EVERY: Duration = Duration::from_secs(3);
+    const PING_EVERY: Duration = Duration::from_secs(20);
+    /// How long a running app server may fail to answer.
+    const PATIENCE: Duration = Duration::from_secs(15);
+
+    let put = |e: &Event| put_line(&serde_json::to_string(e).map_err(std::io::Error::other)?);
+    let mut list = query_app_list().map_err(list_error)?;
+    let server = list.server;
+    let dir = socket_dir();
+    put(&Event::Hello { proto: list.proto, mode: "poll", instance: &dir, server })?;
+
+    let mut watch = Watch::default();
+    let mut ready = false;
+    let mut last_line = Instant::now();
+    let mut last_answer = Instant::now();
+    let mut probe = tuiui::pslist::Probe::new();
+    let mut scanned = Instant::now();
+    let mut sign: Option<Vec<_>> = None;
+    loop {
+        let mut rows = ps_rows(&list.apps, &probe);
+        // What is in front in each terminal, and the tool found there: cheap
+        // to read, so the full scan is made only when one of them changed.
+        let now_sign: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let of = |pid: Option<u32>| pid.and_then(tuiui::procs::proc).map(|p| (p.pid, p.started, p.front, p.stopped, p.zombie));
+                (r.id, of(r.pid), of(r.tool_pid))
+            })
+            .collect();
+        if sign.as_ref().is_some_and(|s| *s != now_sign) || scanned.elapsed() >= SCAN_EVERY {
+            probe = tuiui::pslist::Probe::new();
+            scanned = Instant::now();
+            rows = ps_rows(&list.apps, &probe);
+        }
+        sign = Some(now_sign);
+
+        for e in watch.step(rows, Instant::now()) {
+            put(&e)?;
+            last_line = Instant::now();
+        }
+        if !std::mem::replace(&mut ready, true) {
+            put(&Event::Ready)?;
+        }
+        if last_line.elapsed() >= PING_EVERY {
+            put(&Event::Ping)?;
+            last_line = Instant::now();
+        }
+
+        list = loop {
+            std::thread::sleep(EVERY);
+            let runs = || server.pid.and_then(tuiui::procs::proc).is_some_and(|p| Some(p.started) == server.started && !p.zombie);
+            match query_app_list() {
+                Ok(l) if l.server == server => break l,
+                // Another app server answers: the apps of ours are gone.
+                Ok(_) => {}
+                // It is only slow, or its socket is being put back.
+                Err(_) if runs() && last_answer.elapsed() < PATIENCE => continue,
+                Err(e) if runs() => return Err(list_error(e)),
+                Err(_) => {}
+            }
+            put(&Event::ServerGone)?;
+            std::process::exit(5);
+        };
+        last_answer = Instant::now();
+    }
 }
 
 /// A bounded request/reply connection to the apphost for the read-only
@@ -1799,12 +1903,8 @@ fn wait_cmd(args: &[String]) -> std::io::Result<()> {
         let (_, apps) = fetch_app_list()?;
         // None: the app left the roster. A listed dead app is handled by wait_step.
         let seen = apps.iter().find(|a| a.app == app).map(|entry| {
-            let session = tuiui::pslist::claude_lookup()(entry);
-            (
-                entry.alive,
-                tuiui::agentstate::state_of(session.as_ref(), entry.alive),
-                tuiui::agentstate::state_since(session.as_ref(), entry.alive),
-            )
+            let (state, since, _) = tuiui::pslist::Probe::new().look(entry).state(entry.alive);
+            (entry.alive, state, since)
         });
         match tuiui::agentstate::wait_step(&states, change, after, &mut previous, seen) {
             WaitStep::Reached(state, since) => return print_wait_result(app, state, since, spec.json),
@@ -1860,7 +1960,7 @@ fn parse_wait_args(args: &[String]) -> Result<WaitSpec, String> {
                 if std::mem::replace(&mut seen_for, true) {
                     return Err("--for given twice (combine states as --for idle,blocked)".into());
                 }
-                let value = args.get(i + 1).ok_or("--for wants idle, blocked, working, exited or change")?;
+                let value = args.get(i + 1).ok_or("--for wants idle, blocked, working, paused, exited or change")?;
                 i += 1;
                 if value == "change" {
                     change = true;
@@ -1872,11 +1972,12 @@ fn parse_wait_args(args: &[String]) -> Result<WaitSpec, String> {
                             "blocked" => list.push(State::Blocked),
                             "working" => list.push(State::Working),
                             "exited" => list.push(State::Exited),
-                            bad => return Err(format!("bad state {bad:?} (want idle, blocked, working, exited, change)")),
+                            "paused" => list.push(State::Paused),
+                            bad => return Err(format!("bad state {bad:?} (want idle, blocked, working, paused, exited, change)")),
                         }
                     }
                     if list.is_empty() {
-                        return Err("--for wants idle, blocked, working, exited or change".into());
+                        return Err("--for wants idle, blocked, working, paused, exited or change".into());
                     }
                     states = Some(list);
                 }
