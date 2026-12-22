@@ -263,7 +263,7 @@ fn screen(core: &tuiui::session::SessionCore) -> String {
 /// Typing into an app that takes nothing must not vanish without a word.
 #[test]
 fn the_desktop_says_when_input_was_not_delivered() {
-    use tuiui::protocol::ClientMsg;
+    use tuiui::session::ClientMsg;
     let env = Env::new("desk");
     let (app, pid) = env.launch("stuck", NEVER_READS);
     let _app = EndOnFailure(pid);

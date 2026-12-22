@@ -694,11 +694,11 @@ fn confirm_dialog_keyboard_other_key_never_reaches_the_app() {
     // (0x78) while the dialog was open. `got:` keeps the check on the app's own
     // line: the menubar shows percentages, and 78% is one of them.
     assert!(
-        wait_frame(&core, "got:79", true),
+        wait_frame(&core, "got: 79", true),
         "the app received the post-dialog 'y' (0x79)"
     );
     assert!(
-        !frame_has(&core, "got:78"),
+        !frame_has(&core, "got: 78"),
         "the app must NEVER receive 'x' (0x78) while the dialog is open"
     );
     core.shutdown();
