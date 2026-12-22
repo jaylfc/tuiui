@@ -173,6 +173,26 @@ mod private_dir {
         false
     }
 
+    /// The repair needs Linux's `O_PATH`; elsewhere the directory is refused,
+    /// left as it is, and the message says how to fix it.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn refuses_our_own_dir_with_no_read_bit_and_suggests_chmod() {
+        if skip_if_root() {
+            return;
+        }
+        let root = fresh("ens-refuse");
+        let d = root.join("tuiui-x");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let err = ensure_private_dir(&d).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let m = err.to_string();
+        assert!(m.contains("chmod 700") && m.contains(&d.display().to_string()), "{m}");
+        assert_eq!(mode(&d), 0o300, "a refused directory is left as it is");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn repairs_our_own_dir_with_no_read_bit_to_0700() {
         if skip_if_root() {
