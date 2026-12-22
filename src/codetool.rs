@@ -58,8 +58,9 @@ pub fn tool_of(argv: &[String]) -> Option<&'static str> {
         return Some(t);
     }
     let shell = SHELLS.contains(&name);
-    // python3, python3.12
-    if !shell && !INTERPRETERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) {
+    // python3, python3.12, and `Python`, as which macOS starts it.
+    let plain = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_ascii_lowercase();
+    if !shell && !INTERPRETERS.contains(&plain.as_str()) {
         return None;
     }
     let mut args = argv[1..].iter();
@@ -170,6 +171,7 @@ mod tests {
             ("node /x/node_modules/command-code/dist/index.mjs", Some("command-code")),
             ("python3 /home/u/.local/bin/hermes", Some("hermes")),
             ("python3.12 -m hermes_cli.main", Some("hermes")),
+            ("/opt/x/Python.app/Contents/MacOS/Python /Users/u/bin/hermes", Some("hermes")),
             ("bash /home/u/bin/devin.sh", Some("devin")),
             // Not a tool: shells, other programs, a tool's name as an argument.
             ("-bash", None),
