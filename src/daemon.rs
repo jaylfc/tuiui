@@ -20,7 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Out-of-band control messages (`tuiui launch/tile/theme/msg`) queued by the
 /// control-socket thread and drained into the session by the render loop.
@@ -462,6 +462,13 @@ fn socket_accepts(path: &std::path::Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
+/// Shortest time between two frames.
+const TICK: Duration = Duration::from_millis(16);
+
+/// An attached desktop is drawn at least this often, for the few things that
+/// only time changes: a notice that ends, the ages in the activity monitor.
+const REDRAW_AT_LEAST: Duration = Duration::from_secs(1);
+
 /// Serve one attached client until it detaches (socket closes) or asks to detach.
 fn serve_client(
     core: &mut SessionCore,
@@ -512,6 +519,8 @@ fn serve_client(
     // cells and kept image placements the incremental diff/delete stream no
     // longer knows about, so only a full re-baseline is trustworthy.
     let mut clear_pending = true;
+    let mut drawn: Option<Instant> = None;
+    let mut sent: Option<(Option<crate::geometry::Point>, crate::protocol::Flags, Vec<crate::protocol::ImagePlacement>)> = None;
 
     loop {
         // Apply all pending input.
@@ -536,6 +545,10 @@ fn serve_client(
             return;
         }
 
+        // Before the pumps: an app event that lands while they run must still
+        // count as new on the next tick.
+        let sources = core.sources_changed();
+
         // The seat restart watch runs before `reap_dead`, so a seat's exit is
         // handled once and the relaunch happens even if the dead window is
         // reaped this same tick (tsk-cednkh, rule 2).
@@ -552,6 +565,14 @@ fn serve_client(
         core.pump_thumbnails();
         core.refresh_activity();
         core.poll_desktop_dir();
+        let leaving = core.quit_requested() || core.reload_requested();
+        let due = drawn.is_none_or(|t| t.elapsed() >= REDRAW_AT_LEAST);
+        // `|`, not `||`: the change must be taken either way.
+        if !(core.take_changed() | sources | clear_pending | leaving | due) {
+            std::thread::sleep(TICK);
+            continue;
+        }
+        drawn = Some(Instant::now());
         let frame = core.build_frame();
         comp.composite(&frame.layers, frame.cursor);
         let changes = comp.diff();
@@ -569,22 +590,34 @@ fn serve_client(
                 }
             }
         }
-        let mut buf = serde_json::to_vec(&FrameMsg {
-            changes,
-            cursor: frame.cursor,
-            flags,
-            images: frame.images.clone(),
-            image_data,
-            clear: clear_pending,
-            switch_to: core.switch_spec(),
-            clipboard: core.take_clipboard(),
-        })
-            .unwrap_or_default();
-        buf.push(b'\n');
-        if writer.write_all(&buf).is_err() {
-            return; // client gone
+        let clipboard = core.take_clipboard();
+        let switch_to = core.switch_spec();
+        let now = (frame.cursor, flags, frame.images);
+        let news = clear_pending
+            || !changes.is_empty()
+            || !image_data.is_empty()
+            || clipboard.is_some()
+            || switch_to.is_some()
+            || sent.as_ref() != Some(&now);
+        if news {
+            let mut buf = serde_json::to_vec(&FrameMsg {
+                changes,
+                cursor: now.0,
+                flags: now.1.clone(),
+                images: now.2.clone(),
+                image_data,
+                clear: clear_pending,
+                switch_to,
+                clipboard,
+            })
+                .unwrap_or_default();
+            buf.push(b'\n');
+            if writer.write_all(&buf).is_err() {
+                return; // client gone
+            }
+            comp.commit();
+            sent = Some(now);
         }
-        comp.commit();
         clear_pending = false;
 
         if core.quit_requested() {
@@ -596,7 +629,7 @@ fn serve_client(
         if core.reload_requested() {
             return; // reload flag delivered; daemon will restart, apphost untouched
         }
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(TICK);
     }
 }
 

@@ -163,6 +163,11 @@ pub trait AppHost: Send {
     /// default for hosts/fakes without scrollback).
     fn scroll_offset(&self, id: AppId) -> u32 { let _ = id; 0 }
 
+    /// A number that rises whenever anything this host reports may have changed
+    /// (a new screen, title, bell, exit). `None`: the host does not count, so
+    /// the caller must assume a change every time it looks.
+    fn change_count(&self) -> Option<u64> { None }
+
     /// Stop the underlying app host process, if any (default no-op for the
     /// in-process host). The frontend calls this on full shutdown.
     fn shutdown_host(&mut self) {}

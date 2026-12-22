@@ -620,6 +620,12 @@ pub struct SessionCore {
     launch_warn: LaunchWarn,
     /// Shared host-state snapshot refreshed by the daemon's `SystemPoller`.
     tray_state: std::sync::Arc<std::sync::RwLock<crate::system::SystemState>>,
+    /// Something in here changed since the last [`take_changed`](Self::take_changed).
+    changed: bool,
+    /// What the host and the tray looked like at the last
+    /// [`sources_changed`](Self::sources_changed).
+    seen_host: Option<u64>,
+    seen_tray: crate::system::SystemState,
     /// The menubar status tray (open popover state + hit-testing).
     tray: crate::tray::Tray,
     /// The OS backend that applies tray control intents (volume/wifi/bluetooth).
@@ -801,6 +807,9 @@ impl SessionCore {
             close_log: Vec::new(),
             launch_warn: LaunchWarn::new(),
             tray_state: std::sync::Arc::new(std::sync::RwLock::new(crate::system::SystemState::default())),
+            changed: true,
+            seen_host: None,
+            seen_tray: crate::system::SystemState::default(),
             tray: crate::tray::Tray::new(),
             backend: crate::system::backend(),
             drag_preview: None,
@@ -856,6 +865,7 @@ impl SessionCore {
     /// Rebuild the desktop icons from the configured pins + saved positions, lay
     /// them out for the current screen, and refresh any image thumbnails.
     fn reload_desktop(&mut self) {
+        self.changed = true;
         // layout() must run first: reload() assigns icons to free grid cells, which
         // needs the real column/row count (else everything piles onto cell (0,0)).
         self.desktop.layout(self.w, self.h);
@@ -1005,6 +1015,7 @@ impl SessionCore {
     }
 
     fn finish_replacement(&mut self, done: Replaced) {
+        self.changed = true;
         // The job may have taken longer than the backoff; start it from here.
         self.note_replace_request();
         match done {
@@ -1054,6 +1065,7 @@ impl SessionCore {
         for r in self.thumb_loader.drain() {
             let id = self.images.store_png(r.png, r.w, r.h);
             self.thumb_ids.insert(r.path, id);
+            self.changed = true;
         }
         self.refresh_desktop_thumbnails();
         self.refresh_fm_thumbnails();
@@ -2027,6 +2039,27 @@ impl SessionCore {
         self.tray_state = state;
     }
 
+    /// Whether an app or the tray changed since the last call. Ask before
+    /// draining the app events of a tick: what arrives after this answer counts
+    /// for the next one.
+    pub fn sources_changed(&mut self) -> bool {
+        let host = self.apphost.change_count();
+        let mut changed = host.is_none() || host != self.seen_host;
+        self.seen_host = host;
+        if let Ok(tray) = self.tray_state.read() {
+            if *tray != self.seen_tray {
+                self.seen_tray = tray.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Whether the session itself changed since the last call.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
     /// Whether `tuiui kill` requested a full daemon shutdown.
     pub fn shutdown_requested(&self) -> bool { self.shutdown }
 
@@ -2422,6 +2455,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// dispatches to private sub-handlers so that none of the internal
     /// machinery (WM, PTY handles, drag state) leaks through the public API.
     pub fn apply(&mut self, msg: ClientMsg) {
+        self.changed = true;
         if !self.quiet_apply
             && !matches!(
                 msg,
@@ -5030,6 +5064,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.handle_seat_exit(*id, now);
         }
         for id in dead {
+            self.changed = true;
             self.close(id, CloseCause::AppExited);
         }
         // A restart scheduled here must survive a daemon restart before the

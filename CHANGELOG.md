@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Changed
+- **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`. Limitations: the app server still looks at every app 60 times a second; that is a separate change.
+
 ## [0.3.1] - 2026-12-22
 
 A fix release: the five steps that 0.3.0 asked you to do by hand are gone, and an app that hangs no longer freezes the others.
