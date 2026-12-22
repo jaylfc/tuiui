@@ -237,6 +237,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
         );
         return Ok(1);
     }
+    let (tx, rx) = mpsc::channel::<HostEvt>();
     // A numeric target is an id as-is; a name needs the app list (the roster
     // has no commands or titles), so ask for it and resolve like the other
     // commands do.
@@ -255,7 +256,11 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                         listed = Some(apps);
                         break;
                     }
-                    Ok(Some(_)) => {}
+                    // The picture of an app that draws nothing more comes only
+                    // once, and can come before the list.
+                    Ok(Some(evt)) => {
+                        let _ = tx.send(evt);
+                    }
                     _ => break,
                 }
             }
@@ -302,7 +307,6 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     crate::dbg_log(&format!("view: app {} resize={do_resize} read_only={}", app, opts.read_only));
 
     // Apphost events → channel.
-    let (tx, rx) = mpsc::channel::<HostEvt>();
     std::thread::spawn(move || {
         while let Ok(Some(evt)) = recv::<HostEvt, _>(&mut r) {
             if tx.send(evt).is_err() {

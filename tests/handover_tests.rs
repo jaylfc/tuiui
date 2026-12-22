@@ -7,6 +7,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use tuiui::apphost::proto::HostEvt;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tuiui");
 
@@ -33,12 +34,14 @@ fn tuiui(dir: &Path, instance: &str, args: &[&str]) -> Output {
         .expect("run tuiui")
 }
 
-/// Ends the real daemon of `next`, also when the test fails.
+/// Ends the daemons of `next` and `now`, also when the test fails.
 struct Next(PathBuf);
 
 impl Drop for Next {
     fn drop(&mut self) {
-        let _ = tuiui(&self.0, "next", &["kill"]);
+        for instance in ["next", "now"] {
+            let _ = tuiui(&self.0, instance, &["kill"]);
+        }
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -124,7 +127,12 @@ fn view_by_name_shows_an_app_that_draws_nothing_more() {
             let _ = writeln!(w, "{}", serde_json::json!({"Roster": {"apps": [{"app": 1, "meta": []}], "proto": 10}}));
             for line in BufReader::new(s).lines().map_while(Result::ok) {
                 if line.contains("ListApps") {
-                    let _ = writeln!(w, "{}", serde_json::json!({"Frame": {"app": 1, "grid": grid, "placements": [], "images": [], "alive": true}}));
+                    let picture = HostEvt::Frame {
+                        app: 1, grid: grid.clone(), placements: vec![], images: vec![], alive: true,
+                        mouse: Default::default(), bells: 0, clip: None, title: None,
+                        cursor: None, bracketed_paste: false, scroll_offset: 0,
+                    };
+                    let _ = tuiui::apphost::proto::send(&mut w, &picture);
                     let app = serde_json::json!({"app": 1, "cmd": "quiet", "args": [], "pid": null, "cols": 40,
                         "rows": 5, "age_secs": 1, "alive": true});
                     let _ = writeln!(w, "{}", serde_json::json!({"AppList": {"apps": [app]}}));

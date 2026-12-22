@@ -889,7 +889,20 @@ fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
 /// `None` when no daemon answers (none running, or one that predates the
 /// `AttachStatus` query).
 fn attach_status() -> Option<bool> {
-    let mut s = UnixStream::connect(tuiui::protocol::daemon_ctl_path()).ok()?;
+    daemon_status().1
+}
+
+/// `attach_status`, with the pid of the process that holds the control socket.
+/// The pid is there also when that process does not answer; it is `None` when
+/// nothing listens, or when the system cannot tell.
+fn daemon_status() -> (Option<libc::pid_t>, Option<bool>) {
+    match UnixStream::connect(tuiui::protocol::daemon_ctl_path()) {
+        Ok(s) => (tuiui::peercred::peer_pid(&s), ask_attached(s)),
+        Err(_) => (None, None),
+    }
+}
+
+fn ask_attached(mut s: UnixStream) -> Option<bool> {
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = serde_json::to_vec(&tuiui::session::ClientMsg::AttachStatus).ok()?;
@@ -905,6 +918,7 @@ fn attach_status() -> Option<bool> {
 /// Tell a running daemon to reload its frontend (apps keep running via the
 /// apphost). An attached client reconnects on its own.
 fn reload() -> std::io::Result<()> {
+    let old = daemon_status().0;
     if !send_control(&tuiui::session::ClientMsg::Reload)? {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
@@ -914,12 +928,29 @@ fn reload() -> std::io::Result<()> {
     // `attach_status` is unreliable (a wake poke briefly reads as attached),
     // so wait for the old daemon to exit, give a client a moment to bring
     // the new one up, and respawn it ourselves if nobody did.
+    // A client can do that within a few milliseconds, so the moment without a
+    // daemon is easily missed: another process on the socket also means that
+    // the old one is gone. Without a pid, only the answers count.
     let until = |up: bool, d: Duration| {
+        let reached = || {
+            let (pid, answer) = daemon_status();
+            let still_old = pid.is_some() && pid == old;
+            if up {
+                answer.is_some() && !still_old
+            } else {
+                !still_old && (answer.is_none() || (pid.is_some() && old.is_some()))
+            }
+        };
         let deadline = std::time::Instant::now() + d;
-        while attach_status().is_some() != up && std::time::Instant::now() < deadline {
+        loop {
+            if reached() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        attach_status().is_some() == up
     };
     if !until(false, Duration::from_secs(5)) {
         eprintln!("tuiui: the daemon did not exit for the reload within 5s");
