@@ -4,7 +4,7 @@
 //!
 //! ```json
 //! {"event":"hello","proto":12,"mode":"poll","instance":"/run/user/1000/tuiui-jay","server":{"pid":410,"started":88123}}
-//! {"event":"app","app":{"id":3,"cmd":"bash", ...the whole `ps --json` row}}
+//! {"event":"app","app":{"id":3,"cmd":"bash", ...the `ps --json` row without `args`}}
 //! {"event":"ready"}
 //! {"event":"gone","id":3,"pid":4100,"started":90210}
 //! {"event":"ping"}
@@ -34,7 +34,8 @@ pub struct Server {
 pub enum Event<'a> {
     /// First line. A reader forgets every row it had of this instance.
     Hello { proto: u32, mode: &'static str, instance: &'a Path, server: Server },
-    /// A new or changed app: always the whole row.
+    /// A new or changed app: always the whole row, but for its launch
+    /// arguments, which can hold secrets.
     App { app: Box<PsRow> },
     /// Every app that existed at the start has been listed.
     Ready,
@@ -71,6 +72,7 @@ impl Watch {
             stays
         });
         for mut row in rows {
+            row.args = None;
             let Some(s) = self.sent.iter_mut().find(|s| s.row.id == row.id) else {
                 out.push(Event::App { app: Box::new(row.clone()) });
                 self.sent.push(Sent { row, title_at: None });

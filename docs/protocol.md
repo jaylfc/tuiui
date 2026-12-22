@@ -618,7 +618,9 @@ is known only for Claude Code, and `unknown` for every other running tool.
 
 Not seen: a tool on another machine or in a container that the terminal is
 connected to, one inside `tmux` or `screen`, one in the background, and one
-that runs under another name. Clients should accept new names and states.
+that runs under another name. Another program with exactly a tool's name counts
+as the tool. `app_title`, `label` and `name` end after 1 KB. Clients should
+accept new names and states.
 
 ### Live list (`tuiui ps --watch --json`)
 
@@ -627,7 +629,7 @@ pipe:
 
 ```
 {"event":"hello","proto":12,"mode":"poll","instance":DIR,"server":{"pid":410,"started":88123}}
-{"event":"app","app":{ ...one row of `ps --json`... }}
+{"event":"app","app":{ ...one row of `ps --json`, without `args`... }}
 {"event":"ready"}
 {"event":"gone","id":3,"pid":4100,"started":90210}
 {"event":"ping"}
@@ -636,7 +638,8 @@ pipe:
 
 - `hello` comes first: forget every row of that instance. `server` names one run
   of the app server; app ids start from 1 again in the next.
-- `app` is always the whole row, new or changed. After one line for every
+- `app` is always the whole row, new or changed, only without `args`: launch
+  arguments can hold secrets. After one line for every
   present app comes `ready`.
 - `gone`: the app left the list. A tool that ends in a shell that stays open is
   not `gone`: the row comes again with `tool` `null`.

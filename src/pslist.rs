@@ -142,6 +142,12 @@ impl Seen {
     }
 }
 
+/// The first [`TITLE_MAX`] bytes, without half a letter at the end.
+fn cut(mut s: String) -> String {
+    s.truncate(s.floor_char_boundary(TITLE_MAX));
+    s
+}
+
 /// Build the rows; `look` says what runs in an app (pure callers/tests pass a
 /// stub, the real one is [`Probe::look`]).
 pub fn rows(apps: &[AppListEntry], look: impl Fn(&AppListEntry) -> Seen) -> Vec<PsRow> {
@@ -163,6 +169,7 @@ pub fn rows(apps: &[AppListEntry], look: impl Fn(&AppListEntry) -> Seen) -> Vec<
                 .filter(|l| !l.is_empty())
                 .or(from_title)
                 .unwrap_or_else(|| group.clone());
+            let label = cut(label);
             let name = [&label, &group, &base]
                 .into_iter()
                 .find(|s| !s.trim().is_empty())
@@ -184,7 +191,7 @@ pub fn rows(apps: &[AppListEntry], look: impl Fn(&AppListEntry) -> Seen) -> Vec<
                 launch_name: group.clone(),
                 group,
                 label,
-                app_title: a.title.clone(),
+                app_title: a.title.clone().map(cut),
                 user_renamed: meta.as_ref().map(|m| m.user_renamed).unwrap_or(false),
                 on_desktop: meta.is_some(),
                 minimized: meta.as_ref().map(|m| m.minimized).unwrap_or(false),

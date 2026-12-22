@@ -118,11 +118,11 @@ pub fn serve(listener: &RebindListener, local: &SharedHost) {
         let flag = Arc::clone(&shutdown);
         let wake_path = listener.path().to_path_buf();
         std::thread::spawn(move || {
-            serve_frontend(&local, stream, &flag);
+            let only_asked = serve_frontend(&local, stream, &flag);
             if flag.load(Ordering::SeqCst) {
                 // Unblock the accept loop so it sees the flag and exits.
                 let _ = UnixStream::connect(&wake_path);
-            } else {
+            } else if !only_asked {
                 crate::dbg_log("apphost: frontend detached; apps stay alive");
             }
         });
@@ -185,9 +185,11 @@ impl ConnState {
 }
 
 /// Serve a single connected frontend until it disconnects or any frontend
-/// requests `Shutdown` (which sets `shutdown`).
-fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &AtomicBool) {
-    let Ok(reader_stream) = stream.try_clone() else { return };
+/// requests `Shutdown` (which sets `shutdown`). Returns whether it was a
+/// command that asked for no app's screen, such as `tuiui ps`: `ps --watch`
+/// connects every second, too often for a line in the log each time.
+fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &AtomicBool) -> bool {
+    let Ok(reader_stream) = stream.try_clone() else { return false };
     let mut writer = stream;
 
     // Frontend → channel on a reader thread.
@@ -234,7 +236,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         // Drain commands. Each one holds the host lock only while it runs;
         // replies are written after the lock is released, so a slow peer can
@@ -243,12 +245,13 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             let req = match rx.try_recv() {
                 Ok(req) => req,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return, // frontend gone
+                // Frontend gone.
+                Err(mpsc::TryRecvError::Disconnected) => return st.watch.is_some_and(|w| w.is_empty()),
             };
             let reply = match req {
                 HostReq::Shutdown => {
                     shutdown.store(true, Ordering::SeqCst);
-                    return;
+                    return false;
                 }
                 // tsk-b7wpsh: the daemon asks this app server to exit when it
                 // owns no running app (it runs another build). The decision is
@@ -261,7 +264,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     let _ = send(&mut writer, &evt);
                     if replaced {
                         // Exiting: no more frames to stream on this connection.
-                        return;
+                        return false;
                     }
                     None
                 }

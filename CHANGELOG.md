@@ -7,15 +7,16 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Added
-- **`tuiui ps --watch --json`: the app list as a live stream.** Why: a program that shows your running sessions somewhere else had to ask again and again. What: it prints every app, then one JSON line for each change (new, changed, gone), and says so when the app server ends. How: run `tuiui ps --watch --json`; the lines are described in `docs/protocol.md`. It is a command for scripts, so there is no key or setting for it.
+- **`tuiui ps --watch --json`: the app list as a live stream.** Why: a program that shows your running sessions somewhere else had to ask again and again. What: it prints every app, then one JSON line for each change (new, changed, gone), and says so when the app server ends. How: run `tuiui ps --watch --json`; the lines are described in `docs/protocol.md`. They leave out an app's launch arguments, which can hold a password or token; `tuiui ps --json` still has them. It is a command for scripts, so there is no key or setting for it.
 - **`tuiui ps --json` names the coding tool in each terminal, also one you typed into a shell yourself.** New fields: `tool` (14 known tools, else `null`), `tool_pid`, `tool_started`, `tool_cwd` (the tool's own folder) and `started`.
   - **How it knows:** it asks the system which program is in front in that terminal, also under `node`, `python` or a wrapper script. It never reads the screen.
   - **New state `paused`:** a tool stopped with `Ctrl+Z` keeps its name and is `paused` until you type `fg`. `tuiui wait <app> --for paused` waits for it.
-  - **Upgrade:** nothing to restart, it works with the app server you are running. A script that lists every possible `state` should accept `paused`.
+  - **Upgrade:** nothing to restart, it works with the app server you are running. An app server started by an older version writes a line to `~/tuiui-debug.log` for every look of `ps --watch` (about 5 MB a day, and the log is emptied at 4 MB); that ends when it is next started anew. A script that lists every possible `state` should accept `paused`.
   - **Rollback:** reinstall the previous version; the fields and `--watch` are gone, nothing is stored.
-  - **Limitations:** not seen are tools on another machine or in a container the terminal is connected to, inside `tmux` or `screen`, in the background, or under another name. The state is known for Claude Code only; other tools are `unknown` while they run.
+  - **Limitations:** not seen are tools on another machine or in a container the terminal is connected to, inside `tmux` or `screen`, in the background, or under another name. Another program with exactly a tool's name, such as Debian's `pi`, is taken for the tool. The state is known for Claude Code only; other tools are `unknown` while they run.
 
 ### Changed
+- **Titles, labels and names in `tuiui ps --json` end after 1 KB.** A program can set a title of any length, and each change of it is printed again. Nothing to set; rollback: reinstall the previous version.
 - **`state` in `tuiui ps --json` and `tuiui wait` belongs to the tool in front.** With another coding tool in front of a Claude Code session in the same terminal it is now `unknown`; it was the state of that Claude session.
 
 ### Fixed

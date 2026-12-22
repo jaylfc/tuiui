@@ -8,25 +8,30 @@
 
 use crate::procs::Proc;
 
-/// Tool name, the program names it runs under, and the folders (npm packages,
-/// install folders) its script lies in when that script has a general name.
+/// Tool name, the program names it runs under, and where its script lies when
+/// that script has a general name: npm packages, and install folders with their
+/// parent, so that a source folder of the same name does not count.
 const TOOLS: &[(&str, &[&str], &[&str])] = &[
-    ("claude", &["claude"], &["@anthropic-ai/claude-code"]),
-    ("kilo", &["kilo", "kilocode"], &["@kilocode/cli"]),
-    ("grok", &["grok"], &["@xai-official/grok"]),
+    ("claude", &["claude"], &["node_modules/@anthropic-ai/claude-code"]),
+    ("kilo", &["kilo", "kilocode"], &["node_modules/@kilocode/cli"]),
+    ("grok", &["grok"], &["node_modules/@xai-official/grok"]),
     ("antigravity", &["agy"], &[]),
     ("hermes", &["hermes", "hermes-agent"], &[]),
-    ("codex", &["codex"], &["@openai/codex"]),
+    ("codex", &["codex"], &["node_modules/@openai/codex"]),
     // Cursor also installs itself as `agent`, too general a name on its own.
-    ("cursor", &["cursor-agent"], &["cursor-agent"]),
-    ("opencode", &["opencode"], &["opencode-ai"]),
-    ("pi", &["pi"], &["@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent"]),
+    ("cursor", &["cursor-agent"], &["cursor-agent/versions"]),
+    ("opencode", &["opencode"], &["node_modules/opencode-ai"]),
+    (
+        "pi",
+        &["pi"],
+        &["node_modules/@mariozechner/pi-coding-agent", "node_modules/@earendil-works/pi-coding-agent"],
+    ),
     // Also installed as `cmd`, too general a name on its own.
-    ("command-code", &["command-code", "commandcode", "cmdc"], &["command-code"]),
+    ("command-code", &["command-code", "commandcode", "cmdc"], &["node_modules/command-code"]),
     ("devin", &["devin"], &[]),
     ("muse-code", &["muse"], &[]),
-    ("amp", &["amp"], &["@ampcode/cli", "@sourcegraph/amp"]),
-    ("copilot", &["copilot"], &["@github/copilot"]),
+    ("amp", &["amp"], &["node_modules/@ampcode/cli", "node_modules/@sourcegraph/amp"]),
+    ("copilot", &["copilot"], &["node_modules/@github/copilot"]),
 ];
 
 /// Programs that run a script, so the script is what counts.
@@ -66,10 +71,9 @@ pub fn tool_of(argv: &[String]) -> Option<&'static str> {
     let mut args = argv[1..].iter();
     while let Some(a) = args.next() {
         match a.as_str() {
-            // `python -m hermes_cli`: the module's first name part.
+            // The one tool that is started this way.
             "-m" if !shell => {
-                let module = args.next()?.split('.').next()?;
-                return by_name(module.trim_end_matches("_cli"));
+                return (args.next()?.split('.').next() == Some("hermes_cli")).then_some("hermes");
             }
             // A command text, not a file. What it starts is a process of its own.
             "-c" | "-e" | "--eval" | "-p" | "--print" if !shell => return None,
@@ -78,11 +82,8 @@ pub fn tool_of(argv: &[String]) -> Option<&'static str> {
                 args.next();
             }
             a if a.starts_with('-') => {}
-            script => {
-                let name = base(script);
-                let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
-                return by_name(name).or_else(|| by_name(stem)).or_else(|| by_folder(script));
-            }
+            // The whole name: anybody's `pi.py` is not `pi`.
+            script => return by_name(base(script)).or_else(|| by_folder(script)),
         }
     }
     None
@@ -106,7 +107,10 @@ pub struct ToolRun {
 pub fn find(root: u32, procs: &[Proc], argv: impl Fn(u32) -> Vec<String>) -> Option<ToolRun> {
     let by_pid = |pid: u32| procs.iter().find(|p| p.pid == pid && !p.zombie);
     let app = by_pid(root)?;
-    let here = |p: &&Proc| !p.zombie && (p.pid == root || (app.tty != 0 && p.tty == app.tty));
+    // The terminal's number alone is not enough: a container counts from 0
+    // again. A terminal belongs to one session, so that must be the same too.
+    let ours = |p: &Proc| app.tty != 0 && p.tty == app.tty && app.sid != 0 && p.sid == app.sid;
+    let here = |p: &&Proc| !p.zombie && (p.pid == root || ours(p));
     // From a process up to the app's first one; itself first.
     let line = |p: &Proc| -> Vec<Proc> {
         let mut out = vec![*p];
