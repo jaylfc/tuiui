@@ -128,6 +128,7 @@ mod tests {
         assert!(terminfo_exists("xterm-kitty", &env));
         // a different term absent from both $TERMINFO and the system defaults
         assert!(!terminfo_exists("tuiui-fake-term-xyz", &env));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -152,6 +153,7 @@ mod tests {
         std::fs::write(root.join("78").join("xterm-kitty"), b"").unwrap();
         let env = env_of(&[("TERMINFO", root.to_str().unwrap())]);
         assert!(terminfo_exists("xterm-kitty", &env));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -162,6 +164,7 @@ mod tests {
         std::fs::write(root.join(".terminfo").join("f").join("foot"), b"").unwrap();
         let env = env_of(&[("HOME", root.to_str().unwrap())]);
         assert!(terminfo_exists("foot", &env));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

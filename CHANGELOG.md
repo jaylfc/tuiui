@@ -11,6 +11,10 @@ carry user-visible feature work and the occasional breaking config change.
   - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
   - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.
   - **Upgrade:** `tuiui reload` after the update; your apps keep running. If that one reload has no effect, run it again. **Rollback:** reinstall the previous version, nothing is stored.
+- **A Claude Code session that waits for you while its background shell runs now shows as `idle`.**
+  - **What was wrong:** `tuiui ps`, `tuiui wait` and programs that read `tuiui ps --json` showed `unknown` for it, so `tuiui wait <app> --for idle` never ended. Renaming its window did not rename the session until the shell was done.
+  - **Now:** it counts as `idle`, because you can type the next message. The background shell may still be working.
+  - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
 
 ## [0.3.3] - 2026-12-22
 
