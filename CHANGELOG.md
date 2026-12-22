@@ -46,6 +46,17 @@ Upgrade notes:
   - **Upgrade:** the program path and environment stored in your files are kept. A unit installed by 0.2.x still takes `USER`, `XDG_RUNTIME_DIR` and the like from systemd, as it did before. To store the values of your current shell instead, run `tuiui service install` (with systemd this also opens missing seats right away).
   - **Rollback:** older versions do not undo the change. Going back to 0.2.18 or newer needs nothing. 0.2.17 and older have no `tuiui start`, so before going back to one of those, either run `tuiui service uninstall` (on macOS and systemd this closes the desktop and its apps) and then install the service again with the old version, or remove the seats part by hand: `systemctl --user disable tuiui-seats.service`, delete `~/Library/LaunchAgents/co.uk.janlabs.tuiui-seats.plist`, or delete the tuiui block in `~/.profile`.
   - **Limitations:** nothing is started or restarted, so a new seats unit or LaunchAgent acts from your next boot or login. A file you edited or symlinked is left as it is (`tuiui service status` names it; `tuiui service install` replaces it), and so is a file written by an unreleased development build. A service that runs another copy of tuiui than the one starting is not touched. A disabled seats unit stays disabled. The files are checked when the desktop starts, not while it runs.
+- **`tuiui reload` no longer reports a failure for a reload that worked.** With a desktop attached, it could say "the daemon did not exit for the reload within 5s" and exit 1, although the new daemon was already running.
+  - **Why:** the attached desktop starts the next daemon within milliseconds, and the command waited to see the moment without one.
+  - **What:** it now succeeds when a different process answers. It still exits 1 when the old daemon stays, or when no new one comes up.
+  - **How:** nothing to set; this is in the `tuiui reload` command, and it also works when the running daemon is an older version.
+  - **Rollback:** reinstall the previous version; nothing is stored.
+  - **Limitations:** on a system that does not tell which process owns a socket (neither Linux, Android nor macOS), it works as before.
+- **`tuiui view <name>` shows an app that is not drawing anything at the moment.** The screen could stay blank until the app drew again; `tuiui view <id>` was not affected.
+  - **Why:** the app server sends the current picture once, and the viewer dropped it when it came while the name was still being looked up.
+  - **What:** the viewer keeps what arrives during the lookup and shows it.
+  - **How:** nothing to set; this is in the `tuiui view` command, so it also works with an app server that still runs an older version.
+  - **Rollback:** reinstall the previous version; nothing is stored.
 
 ## [0.3.0] - 2026-12-21
 
