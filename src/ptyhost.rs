@@ -796,7 +796,8 @@ mod tests {
 
     #[test]
     fn an_enter_queued_behind_a_text_does_not_follow_it_at_once() {
-        struct Timed(Arc<Mutex<Vec<(Vec<u8>, Instant)>>>);
+        type Writes = Arc<Mutex<Vec<(Vec<u8>, Instant)>>>;
+        struct Timed(Writes);
         impl Write for Timed {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().push((buf.to_vec(), Instant::now()));
