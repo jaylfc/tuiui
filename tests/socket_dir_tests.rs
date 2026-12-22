@@ -248,8 +248,8 @@ mod private_dir {
     #[test]
     fn unreadable_refusal_handles_an_unknown_owner() {
         // When the owner cannot be read (stat failed), still name the directory
-        // and do not claim an owner; suggest chmod only if we could not prove
-        // otherwise is treated as ours? No: unknown owner -> do not suggest chmod.
+        // and do not claim an owner. An unknown owner is not treated as ours,
+        // so the message must not suggest chmod either.
         let m = tuiui::protocol::unreadable_dir_message(
             std::path::Path::new("/run/user/1000/tuiui-jay"),
             u32::MAX,

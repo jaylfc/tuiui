@@ -426,10 +426,12 @@ fn repair_private_dir(dir: &Path) -> std::io::Result<()> {
         .open(dir)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    // Owner and mode from the path itself (`symlink_metadata`, no read bit
-    // needed): the verdict decides whether a chmod is needed and whether the
-    // directory is ours to fix.
-    let meta = std::fs::symlink_metadata(dir)?;
+    // Owner and mode from the open handle (`fstat` on the `O_PATH` descriptor,
+    // which needs no read bit): the verdict decides whether a chmod is needed
+    // and whether the directory is ours to fix. This is the very object the
+    // magic link below leads to, so the check and the mode change cannot land
+    // on two different directories.
+    let meta = f.metadata()?;
     let needs = private_dir_verdict(
         meta.file_type().is_symlink(),
         meta.file_type().is_dir(),
