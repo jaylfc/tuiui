@@ -234,6 +234,9 @@ tuiui text <app>  # print an app's scrollback as plain text (--from N --count N)
 tuiui view <app>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --resize fits its PTY to this terminal if no desktop window shows it
                  # --read-only watches without sending input or resizing (numeric id only)
+tuiui bridge --app <app>  # pipe ONE app's protocol over stdin/stdout for a gateway
+                 # (--read-only: watch only). No authentication of its own:
+                 # whoever starts it decides who may use it. See docs/protocol.md
 tuiui capture <app>  # print the last N lines of an app's screen (--lines N, --json)
 tuiui send <app> [--enter] [--keys] <text>  # type into an app (--keys reads names like C-c Up Enter)
 tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, same window

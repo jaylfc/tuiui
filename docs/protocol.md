@@ -419,6 +419,9 @@ its apps keep running, and the client may re-attach (section 10).
 The `tuiui` binary doubles as a scripting CLI; none of these need a terminal
 except `tuiui view`, which renders full-screen in the current one.
 
+- `tuiui bridge --app <app> [--read-only]`: a filtered pipe to one app (see
+  section 14).
+
 - `tuiui view [--resize|--force-resize] [--read-only] <app>`: subscribe to one
   app and render it full-screen in the current terminal. `--read-only` makes
   the viewer a watch-only sink: it forwards only `Watch` and `ReadText`
@@ -578,7 +581,8 @@ and `tuiui view` are interactive: with stdin not a TTY they exit 2 at once with
 `tuiui: needs a terminal (stdin is not a TTY); use tuiui start / tuiui launch
 from scripts`, before spawning a daemon or connecting to anything. Every other
 subcommand reads and writes its sockets with a 3 second timeout, so it cannot
-hang.
+hang. The exception is `tuiui bridge` (section 14), which runs for as long as
+its pipe is open.
 
 Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
 busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
@@ -726,3 +730,77 @@ side of a wide char still match as one row (`tuiui launch --answer`). Real
 spaces the app wrote are not spacers and stay. The field is empty (no spacers)
 when omitted, which is the old behaviour, so an older apphost and an older
 reader keep working; `MIN_COMPAT` is unchanged.
+
+## 14. Bridge
+
+`tuiui bridge --app <app> [--read-only]` (`src/bridge.rs`) connects to the
+apphost and pipes its wire protocol, scoped to one app: `HostReq` lines on
+stdin, `HostEvt` lines on stdout, diagnostics on stderr only. It is meant to be
+run by a carrier that has already authenticated the person at the other end.
+**The bridge does no authentication**, and opens no network listener: whoever
+starts it decides who may use it. The far end of stdin is untrusted. There is
+no desktop mode yet.
+
+`<app>` is an id or the exact launch name (`launch_name` in `tuiui ps --json`).
+Unlike other commands the bridge takes no current title and no prefix: when the
+granted app is not there, a carrier that connects again gets exit 1, not another
+app. Several running apps with that launch name are refused with exit 2. Prefer the name: ids start from 1 again after an app server restart. The first stdout line is
+the `Roster`, cut to that app, with the apphost's `proto` and `build`. The bridge sends
+`Watch` for the app itself. It needs apphost protocol v3 or newer.
+
+**Requests** (default deny; a line that does not parse is dropped):
+
+| Request | Interactive | `--read-only` |
+| --- | --- | --- |
+| `Watch` | rewritten to the granted app | same |
+| `ListApps` | passed (reply cut to the app) | same |
+| `ReadText` | the app only (apphost v4+) | same |
+| `Input` | the app only, at most 192 KiB + 12 bytes | dropped |
+| `Resize` | the app only, 2..=500 cols, 1..=200 rows, at most 50000 cells | dropped |
+| `Scroll` | the app only, `lines` clamped to +-10000 | dropped |
+| `Spawn`, `Kill`, `Respawn`, `SetMeta`, `ReplaceIfIdle`, `Shutdown` | dropped | dropped |
+
+A request line over 16 MiB (`MAX_HOST_LINE`) ends the bridge.
+
+An app that stops reading its input holds up only itself: the apphost queues at
+most 1 MiB for it and drops the rest (section 13, `InputDone`). The bridge answers
+nothing itself, so a request it drops gets no reply. An apphost older than v12 has
+no queue: there such an app would stall every connection, so the bridge exits 1
+with a message unless `--read-only` is given.
+
+**Events:** `Frame`, `Gone`, `Text`, `Respawned` and `InputDone` pass for the
+granted app only; `Roster` and `AppList` are cut to it; `Spawned`, `SpawnFailed` and
+`ReplaceResult` are dropped.
+
+**Backpressure:** one thread reads the apphost into a queue and another writes
+stdout, so the apphost is always read. Only the newest unwritten `Frame` is
+kept, and it moves to the end of the queue, so it stays in order with
+`Respawned` and `Gone`. What a frame carries only once moves into its
+replacement: `images` blobs (a newer blob with the same id wins), `bells`
+(added) and `clip` (the newer one, else the older). An image the newer frame
+does not place is still carried, since it can be placed again and is not
+resent. Carried blobs are limited to 64 MiB of base64; over that, unplaced ones
+are dropped first, oldest first, and are lost to this connection. Other events
+queue in order. While more than 64 requests are unanswered, or more than 64
+non-frame events wait, stdin is left unread. After 64 requests (a
+`ListApps` counts for 8, a `ReadText` for more the more lines it asks for), and
+after every `Resize` or 5000-line `ReadText`, the bridge sends a `ListApps` of its own and reads stdin again when it is answered (that answer is
+not passed on) and four more times as long as the answer took have passed, at
+most 3 seconds. So a far end that floods waits for itself, and the other apps
+keep most of the app server's time.
+
+**End:**
+
+- Stdin EOF, stdout closed, or `SIGTERM`, `SIGHUP` or `SIGINT`: detach, exit 0.
+  Nothing is stopped.
+- The app exits: `Gone` is written, exit 0.
+- The apphost closes, or a write to it fails: the queue is written, a message
+  goes to stderr, exit 1.
+- After the app or apphost is gone, stdout gets 10 seconds to take the rest.
+- On detach, a size the remote changed is put back, unless the newest frame has
+  a size the remote never asked for. This is best effort: the apphost does not
+  confirm it, a resize by another client that no frame has shown yet is
+  overwritten, and after `SIGKILL` nothing is put back. The scroll position
+  stays as the remote left it.
+- Exit codes before attaching are those of `tuiui view`: 1 for no apphost, a
+  busy or old one, or an unknown app; 2 for a usage error or an ambiguous name.

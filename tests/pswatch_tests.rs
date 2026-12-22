@@ -266,11 +266,11 @@ fn a_silent_app_server_is_waited_for_then_given_up() {
 fn a_reader_that_stops_holds_up_only_itself() {
     let e = Env::new("reader");
     let app = e.shell();
-    // More than a pipe holds, so that the first list already blocks.
+    // Long names: the lines leave out launch arguments, and cut titles.
     let pad = "x".repeat(12 * 1024);
     for i in 0..8 {
-        let name = format!("pad{i}");
-        let out = e.cmd(&["launch", "--json", "--name", &name, "sh", "-c", "read -r l", &pad]).output().unwrap();
+        let name = format!("{i}{pad}");
+        let out = e.cmd(&["launch", "--json", "--name", &name, "sh", "-c", "read -r l"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     }
     let mut child = e.cmd(&["ps", "--watch", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
@@ -278,6 +278,8 @@ fn a_reader_that_stops_holds_up_only_itself() {
     assert!(child.try_wait().unwrap().is_none(), "it waits for its reader");
     let list = e.json(&["ps", "--json"]);
     assert_eq!(list["apps"].as_array().unwrap().len(), 9, "others are served");
+    let names: usize = list["apps"].as_array().unwrap().iter().map(|a| a["launch_name"].as_str().unwrap().len()).sum();
+    assert!(names > 64 * 1024, "more than a pipe holds, so that the first list already blocks: {names}");
     assert!(e.cmd(&["kill-app", &app]).output().unwrap().status.success());
 
     // The app server is slow just as the reader is back.
@@ -302,19 +304,24 @@ fn looking_at_the_list_writes_no_log() {
     let e = Env::new("log");
     let app = e.shell();
     let lines = || {
-        // The app server writes the line after the command has ended.
-        std::thread::sleep(Duration::from_secs(1));
         let log = std::fs::read_to_string(e.root.join("home/tuiui-debug.log")).unwrap();
         log.matches("frontend detached").count()
     };
+    // The app server writes a line after the command has ended.
+    std::thread::sleep(Duration::from_secs(1));
     let before = lines();
     for _ in 0..5 {
         e.json(&["ps", "--json"]);
     }
+    std::thread::sleep(Duration::from_secs(1));
     assert_eq!(lines(), before);
     // A command that asks for an app's screen still leaves its line, as this
     // one does: it looks whether the app takes pasted text.
     e.type_line(&app, ":\n:");
+    let end = Instant::now() + LONG;
+    while lines() == before && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert_eq!(lines(), before + 1);
 }
 

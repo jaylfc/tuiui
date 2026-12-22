@@ -61,6 +61,7 @@ pub mod claude;
 pub mod codetool;
 pub mod procs;
 pub mod viewer;
+pub mod bridge;
 pub mod pslist;
 pub mod pswatch;
 pub mod target;
