@@ -54,16 +54,40 @@ impl Root {
 /// it started (never by name) and reaps them, so a failed assert cannot leak a
 /// spinning server (tuiui-dev 13142).
 struct Servers {
-    apphost: Child,
-    daemon: Child,
+    apphost: ChildGuard,
+    daemon: ChildGuard,
 }
 
 impl Drop for Servers {
     fn drop(&mut self) {
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
-        let _ = self.apphost.kill();
-        let _ = self.apphost.wait();
+        // ChildGuard drop handles kill/wait; this is a no-op but kept for clarity.
+        let _ = self.daemon.try_wait();
+        let _ = self.apphost.try_wait();
+    }
+}
+
+/// A guard that kills a child process on drop. Created immediately after spawn
+/// so an early panic cannot leave the process running.
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(child)
+    }
+
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0.try_wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -178,16 +202,27 @@ fn wait_socket(path: PathBuf, secs: u64) {
 fn idle_daemon_and_apphost_never_pin_a_core() {
     let r = Root::new("ig");
     // Start the app server first so the daemon connects to it and never spawns
-    // its own: exactly two server processes, both ours.
-    let apphost = r.cmd(&["--apphost"]).spawn().expect("spawn apphost");
+    // its own: exactly two server processes, both ours. Guard each child
+    // immediately after spawn so an early panic cannot leave it running.
+    let apphost = ChildGuard::new(r.cmd(&["--apphost"]).spawn().expect("spawn apphost"));
     wait_socket(r.inst().join("apphost.sock"), 8);
-    let daemon = r.cmd(&["--daemon"]).spawn().expect("spawn daemon");
+    let daemon = ChildGuard::new(r.cmd(&["--daemon"]).spawn().expect("spawn daemon"));
     // The control socket answers before the main loop is fully up; that is the
     // same readiness signal `tuiui start` uses, and it never attaches a client.
     wait_socket(r.inst().join("daemon-ctl.sock"), 8);
 
     let (ap, dp) = (apphost.id(), daemon.id());
-    let servers = Servers { apphost, daemon };
+    let mut servers = Servers { apphost, daemon };
+
+    // Verify both processes are still alive before the measuring window.
+    assert!(
+        servers.apphost.try_wait().expect("try_wait apphost").is_none(),
+        "the app server exited before the measuring window"
+    );
+    assert!(
+        servers.daemon.try_wait().expect("try_wait daemon").is_none(),
+        "the daemon exited before the measuring window"
+    );
 
     // Let the start-up burst pass, then measure over a 3 s window.
     std::thread::sleep(Duration::from_secs(1));
@@ -198,6 +233,16 @@ fn idle_daemon_and_apphost_never_pin_a_core() {
     let a1 = cpu_seconds(ap);
     let d1 = cpu_seconds(dp);
     let window_s = t0.elapsed().as_secs_f64();
+
+    // Verify both processes are still alive after the measuring window.
+    assert!(
+        servers.apphost.try_wait().expect("try_wait apphost").is_none(),
+        "the app server exited during the measuring window"
+    );
+    assert!(
+        servers.daemon.try_wait().expect("try_wait daemon").is_none(),
+        "the daemon exited during the measuring window"
+    );
 
     // Stop only the pids this test started, then remove the private root.
     drop(servers);

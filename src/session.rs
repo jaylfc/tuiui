@@ -5545,8 +5545,11 @@ or a remote-side error — its authorized_keys was left untouched)",
         if self.last_saved_watch.as_ref() == Some(&self.seat_watch) {
             return;
         }
-        let dir = match self.seat_watch_dir_override.clone().or_else(|| self.daemon_seat_watch_dir.clone()) {
-            Some(dir) => dir,
+        // Only persist if this is a daemon that loaded the watch (daemon_seat_watch_dir
+        // is set). seat_watch_dir_override only redirects WHERE the daemon writes
+        // (for tests); it does not enable persistence for in-process cores.
+        let dir = match self.daemon_seat_watch_dir.clone() {
+            Some(dir) => self.seat_watch_dir_override.clone().unwrap_or(dir),
             None => return,
         };
         if let Err(e) = seatwatch::save(&dir, &self.seat_watch) {
@@ -6429,10 +6432,10 @@ mod tests {
     ///
     /// 13092: this test used to run against the REAL `socket_dir()` and
     /// `remove_file` the live `seatwatch.toml` at start AND cleanup, so a local
-    /// `cargo test` would wipe a running daemon's restart state. It now points
-    /// the "dir a non-daemon core would write into" at a temp dir, plants a file
-    /// there to prove the old code wiped it, asserts the real socket dir is
-    /// untouched, and never deletes a live path.
+    /// `cargo test` would wipe a running daemon's restart state. It now gives the
+    /// core a private dir via `seat_watch_dir_override`, plants a file with known
+    /// content and mtime there, and asserts both are unchanged after the core
+    /// runs. The real socket dir is never touched.
     #[test]
     fn an_in_process_core_never_writes_the_watch_file() {
         // The real socket dir must stay untouched by this test (13092): record
@@ -6441,17 +6444,16 @@ mod tests {
         let real_state = real_dir.join("seatwatch.toml");
         let real_existed = real_state.exists();
 
-        // A TEMP dir standing in for "the dir a non-daemon core would write
-        // into". Plant a file: the pre-fix test logic (`remove_file` on the
-        // target) would delete it, proving the old code wiped live state.
+        // A private dir for this test. Give it to the core via
+        // seat_watch_dir_override so the core *could* write there if it were a
+        // daemon. Plant a file with known content and record its mtime.
         let dir = std::env::temp_dir().join(format!("seatwatch-inprocess-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("seatwatch.toml");
-        std::fs::write(&state, b"# planted by the test\n").unwrap();
-        // The pre-fix test would `remove_file` this. Assert it is NOT deleted
-        // merely by an in-process core running (the core must not write here).
-        assert!(state.exists(), "the planted file must exist before the core runs");
+        let planted = b"# planted by the test\n";
+        std::fs::write(&state, planted).unwrap();
+        let planted_mtime = std::fs::metadata(&state).unwrap().modified().unwrap();
 
         let mut seats = crate::seats::Seats::default();
         seats.seats.push(crate::seats::Seat {
@@ -6471,6 +6473,9 @@ mod tests {
         let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
         // NO load_seat_watch call: this core is in-process (like a test).
         core.seat_source_override = Some(seats);
+        // Give the core the test dir so it *could* persist there if it were a
+        // daemon. An in-process core must still not write.
+        core.seat_watch_dir_override = Some(dir.clone());
         let win = WindowId(1);
         core.contents.insert(win, WinContent::App(aid));
         core.app_keys.insert(win, "sleeper".into());
@@ -6488,13 +6493,19 @@ mod tests {
             core.seat_watch_for_test("sleeper").map(|e| e.0).unwrap().is_some(),
             "the crash must still schedule a restart in memory"
         );
-        // The in-process core must not have written into the temp dir either:
-        // the planted file is still there (unchanged), and the real socket dir
-        // is untouched (13092).
-        assert!(
-            state.exists(),
-            "an in-process core must not write into the watch dir: {} must survive",
-            state.display()
+        // The in-process core must not have written into the test dir: the
+        // planted file's content and mtime must be unchanged.
+        let content = std::fs::read(&state).unwrap();
+        assert_eq!(
+            content,
+            planted,
+            "an in-process core must not overwrite the watch file content"
+        );
+        let mtime = std::fs::metadata(&state).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime,
+            planted_mtime,
+            "an in-process core must not modify the watch file mtime"
         );
         assert_eq!(
             real_state.exists(),
@@ -6503,15 +6514,12 @@ mod tests {
             real_state.display()
         );
 
-        // Negative control: a core WITH the daemon's dir still writes it, so
-        // the test above would notice if persistence stopped working entirely.
+        // Negative control: a core WITH load_seat_watch (daemon-like) still
+        // writes the watch, so the test above would notice if persistence
+        // stopped working entirely.
         let dir2 = std::env::temp_dir().join(format!("seatwatch-daemon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir2);
         std::fs::create_dir_all(&dir2).unwrap();
-        let mut host2 = SeatTestHost::new();
-        let aid2 = host2.spawn_app();
-        let mut core2 = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host2));
-        core2.seat_watch_dir_override = Some(dir2.clone());
         let mut seats2 = crate::seats::Seats::default();
         seats2.seats.push(crate::seats::Seat {
             name: "sleeper".into(),
@@ -6524,14 +6532,19 @@ mod tests {
             enabled: true,
             instance: None,
         });
+        let mut host2 = SeatTestHost::new();
+        let aid2 = host2.spawn_app();
+        let mut core2 = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host2));
         core2.seat_source_override = Some(seats2);
+        // Simulate a daemon that loaded the watch: this enables persistence.
+        core2.load_seat_watch(&dir2);
         let win2 = WindowId(1);
         core2.contents.insert(win2, WinContent::App(aid2));
         core2.app_keys.insert(win2, "sleeper".into());
         core2.step_seat_watch_at(2000);
         assert!(
             dir2.join("seatwatch.toml").exists(),
-            "a core with the daemon's dir must still persist the watch"
+            "a core with load_seat_watch must still persist the watch"
         );
         let _ = std::fs::remove_dir_all(&dir2);
         // Cleanup touches ONLY the temp dir this test created (13092): never
@@ -6605,6 +6618,8 @@ mod tests {
             let ctl = host.ctl();
             let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
             core.seat_watch_dir_override = Some(dir.clone());
+            // Simulate a daemon that loaded the watch: this enables persistence.
+            core.load_seat_watch(&dir);
             core.seat_source_override = Some(seats.clone());
             let win = WindowId(1);
             core.contents.insert(win, WinContent::App(aid));
