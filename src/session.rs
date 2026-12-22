@@ -1174,7 +1174,7 @@ impl SessionCore {
                 self.host_app_count()
             ));
             self.compat_dialog = true;
-            self.apphost_outdated = true;
+            self.set_apphost_outdated(true);
             return;
         }
         // tsk-b7wpsh review item 4: a remote app server that declares protocol
@@ -1188,7 +1188,7 @@ impl SessionCore {
                 "compat: apphost proto {proto} < {} - Settings shows it is on the older version",
                 crate::apphost::proto::REPLACE_IF_IDLE_PROTO
             ));
-            self.apphost_outdated = true;
+            self.set_apphost_outdated(true);
             return;
         }
         // Another build that was not replaced (busy, or too old to answer the
@@ -1201,7 +1201,18 @@ impl SessionCore {
                     "compat: apphost build {build} != this build {} - Settings shows it is on the older version",
                     crate::VERSION
                 ));
-                self.apphost_outdated = true;
+                self.set_apphost_outdated(true);
+            }
+        }
+    }
+
+    /// Set the flag and the open Settings panel's copy of it together, so the
+    /// "Restart app server" row never outlives its reason.
+    fn set_apphost_outdated(&mut self, outdated: bool) {
+        self.apphost_outdated = outdated;
+        for c in self.contents.values_mut() {
+            if let WinContent::Settings(panel) = c {
+                panel.set_apphost_outdated(outdated);
             }
         }
     }
@@ -1242,7 +1253,7 @@ impl SessionCore {
         }
         self.last_app_input.clear();
         self.app_image_ids.clear();
-        self.apphost_outdated = false;
+        self.set_apphost_outdated(false);
         // tsk-b7wpsh review item 9: the replacement app server counts app ids
         // from 1 again, so a seat's remembered `running_app` / `handled_app` can
         // match its NEW app by accident (the old server's id 2 vs the new
