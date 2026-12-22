@@ -1100,8 +1100,9 @@ impl Desktop {
     }
 }
 
-/// A repaint slower than this means the desktop waited for the app server.
-const USABLE: Duration = Duration::from_millis(1500);
+/// A repaint slower than this means the desktop waited for the app server: those
+/// waits take 5 s and more, a repaint on a loaded machine up to about 1.6 s.
+const USABLE: Duration = Duration::from_secs(3);
 
 /// Start on a busy old server and attach. The app then ends, and the old server
 /// exits for the replacement but leaves a DIRECTORY at the socket path, so every
@@ -1142,9 +1143,9 @@ fn desktop_with_a_failing_bringup(root: &Root) -> Desktop {
     desktop
 }
 
-/// Start a real app server and wait until the daemon launches an app on it,
-/// without a reload.
-fn a_late_server_is_adopted(root: &Root) {
+/// Start a real app server and wait until the daemon has an app on it, without a
+/// reload. `ask`: launch one, instead of waiting for one asked for earlier.
+fn a_late_server_is_adopted(root: &Root, ask: bool) {
     let mut late = root.spawn(&["--apphost"]);
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut launch = None;
@@ -1154,7 +1155,9 @@ fn a_late_server_is_adopted(root: &Root) {
             "the daemon must adopt the server that appears later; launch={}",
             launch.as_ref().map(show).unwrap_or_default()
         );
-        launch = Some(root.run(&["launch", "--json", "sh", "-c", "sleep 60"]));
+        if ask {
+            launch = Some(root.run(&["launch", "--json", "sh", "-c", "sleep 60"]));
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
     let _ = late.kill();
@@ -1162,12 +1165,23 @@ fn a_late_server_is_adopted(root: &Root) {
 }
 
 /// A failed bring-up holds nothing up, the first one included, leaves no dead
-/// process behind, and the daemon adopts a server that appears later.
+/// process behind, and the daemon adopts a server that appears later. An app
+/// launched while there was none opens in it.
 #[test]
 fn a_failed_bringup_adopts_a_server_that_appears_later() {
     let root = Root::new("stranded-bringup");
     let daemon = {
         let mut desktop = desktop_with_a_failing_bringup(&root);
+        let launch = ClientMsg::Launch {
+            name: "early".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: None,
+            maximized: false,
+            answers: vec![],
+            answer_timeout: 0,
+        };
+        send(&mut desktop.s, &launch).expect("send a launch");
         let worst = desktop.worst_repaint(Duration::from_secs(16));
         assert!(worst < USABLE, "a repaint waited {worst:?} for a failing bring-up");
         tuiui::peercred::peer_pid(&desktop.s).expect("daemon pid")
@@ -1189,7 +1203,7 @@ fn a_failed_bringup_adopts_a_server_that_appears_later() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = std::fs::remove_dir(root.apphost_sock());
-    a_late_server_is_adopted(&root);
+    a_late_server_is_adopted(&root, false);
 }
 
 /// A listener at the socket path that is not a working app server (it says
@@ -1226,5 +1240,5 @@ fn a_server_without_a_roster_is_not_adopted() {
     }
     drop(desktop);
     let _ = std::fs::remove_dir(&sock);
-    a_late_server_is_adopted(&root);
+    a_late_server_is_adopted(&root, true);
 }

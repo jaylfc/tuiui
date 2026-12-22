@@ -372,7 +372,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             return Err(format!("tuiui launch: app {} already has the launch name {name}; pick another --name", a.id));
         }
     }
-    let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
+    let known: std::collections::HashMap<u64, Option<u32>> = before.iter().map(|a| (a.app, a.pid)).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
     let msg = ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized, answers: la.answers.clone(), answer_timeout: la.answer_timeout };
@@ -382,11 +382,26 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     // The daemon spawns asynchronously: poll the apphost for the new app.
     let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut away = false;
     loop {
-        let (_, now) = query_app_list().map_err(|e| e.to_string())?;
+        let now = match query_app_list() {
+            Ok((_, now)) => now,
+            // The app server is being replaced: the desktop opens the app in the
+            // next one.
+            Err(e) => {
+                away = true;
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("{e}\ntuiui launch: the app opens as soon as the app server is back; do not launch it again"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         // Prefer a new app running our command; the daemon may wrap a catalog
         // CLI tool in a shell, so a single new app of any command is ours too.
-        let fresh: Vec<_> = now.iter().filter(|a| !known.contains(&a.app)).collect();
+        // The next app server counts its apps from 1 again.
+        let is_new = |a: &tuiui::apphost::AppListEntry| known.get(&a.app).is_none_or(|pid| away && *pid != a.pid);
+        let fresh: Vec<_> = now.iter().filter(|a| is_new(a)).collect();
         let found = fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None });
         if let Some(app) = found {
             // The window meta (and so the launch name app targets use) reaches
@@ -411,7 +426,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             return Ok(Launched { app: id, pid: app.pid, name });
         }
         if std::time::Instant::now() >= deadline {
-            return Err("tuiui launch: no new app appeared within 5s (is the command valid?)".into());
+            return Err("tuiui launch: no new app appeared within 5s (is the command valid? If the app server is just being replaced, the app still opens)".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }

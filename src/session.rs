@@ -15,6 +15,7 @@ use crate::chrome::{
 };
 use crate::powermenu::{PowerClick, PowerMenu, PowerOutcome};
 use crate::confirmclose::{CloseAction, ConfirmClose};
+use crate::launchqueue::{Launch, LaunchQueue, Waiting, ASSISTANT};
 use crate::launchwarn::LaunchWarn;
 use crate::compositor::Layer;
 use crate::config::{AppEntry, Config};
@@ -35,10 +36,6 @@ use std::collections::HashMap;
 /// 5 s spaces the attempts out while still replacing an idle old-build server
 /// promptly.
 const REPLACE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How long a launch waits for an app server that is being replaced: less than
-/// the 5 s after which `tuiui launch` reports that no app appeared.
-const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How a replacement of the app server ended.
 pub enum Replaced {
@@ -727,6 +724,8 @@ pub struct SessionCore {
     /// The old app server has exited and no replacement is connected yet: the
     /// next job skips the request, which only a dead connection would get.
     replace_owed: bool,
+    /// Launches that wait for the next app server.
+    launch_queue: LaunchQueue,
     /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
     /// this daemon life. When the server that came up after it STILL reports
     /// another build (the service runs a different binary), the pump must not
@@ -826,6 +825,7 @@ impl SessionCore {
             replace_state: None,
             replace_job: None,
             replace_owed: false,
+            launch_queue: LaunchQueue::default(),
             replace_attempted: false,
         };
         core.generate_role_icons();
@@ -984,6 +984,7 @@ impl SessionCore {
     pub fn poll_replacement(&mut self) {
         if let Some(done) = self.wait_for_replacement(std::time::Duration::ZERO) {
             self.finish_replacement(done);
+            self.open_waiting_launches();
         }
     }
 
@@ -1025,11 +1026,21 @@ impl SessionCore {
         }
     }
 
-    /// An app launched while the app server is being replaced belongs in the new
-    /// one; the old one would lose it. Normally that is a fraction of a second.
-    fn settle_replacement(&mut self) {
-        if let Some(done) = self.wait_for_replacement(LAUNCH_WAIT) {
-            self.finish_replacement(done);
+    /// The app server is being replaced: a launch belongs in the next one, and
+    /// the old one would lose it.
+    fn between_servers(&self) -> bool {
+        self.replacement_running() || self.replacement_owed()
+    }
+
+    fn open_waiting_launches(&mut self) {
+        if self.between_servers() {
+            return;
+        }
+        for launch in self.launch_queue.take() {
+            match launch {
+                Waiting::App(l) => self.open_app(l),
+                Waiting::Assistant { command, args, dir } => self.start_assistant(command, args, dir),
+            }
         }
     }
 
@@ -2421,21 +2432,8 @@ or a remote-side error — its authorized_keys was left untouched)",
                 } else {
                     (command, args)
                 };
-                let win = self.launch_in(name, command, args, cwd.map(std::path::PathBuf::from), maximized);
-                // `--answer` rules: pending until they fire, time out, or the
-                // person types into the app. Off unless asked for; no built-ins.
-                if let Some(win) = win {
-                    if !answers.is_empty() {
-                        let secs = crate::autoanswer::timeout_secs(answer_timeout);
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-                        let mut rules = Vec::with_capacity(answers.len());
-                        for spec in answers {
-                            crate::dbg_log(&format!("autoanswer: pending {:?}", spec.text));
-                            rules.push(crate::autoanswer::AnswerRule::new(spec, deadline));
-                        }
-                        self.auto_answers.insert(win, rules);
-                    }
-                }
+                let cwd = cwd.map(std::path::PathBuf::from);
+                self.open_app(Launch { name, command, args, cwd, maximized, answers, answer_timeout });
             }
             ClientMsg::MouseDown(p) => {
                 self.cursor = p;
@@ -3258,7 +3256,14 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.cfg.assistant_mode,
             dir.display()
         ));
-        self.settle_replacement();
+        self.start_assistant(command, args, dir);
+    }
+
+    fn start_assistant(&mut self, command: String, args: Vec<String>, dir: std::path::PathBuf) {
+        if self.between_servers() {
+            self.launch_queue.push(Waiting::Assistant { command, args, dir });
+            return;
+        }
         // "panel": right-docked, full work height, 2/5 width (clamped readable).
         // "window": a regular floating window — the popped-out mode. Either way
         // it's a normal WM window, so the user can drag/resize/maximize it.
@@ -3270,19 +3275,20 @@ or a remote-side error — its authorized_keys was left untouched)",
             let panel_w = (self.w * 2 / 5).clamp(34.min(self.w), 70);
             Rect::new((self.w - panel_w).max(0), 1, panel_w, (self.h - 2).max(4))
         };
-        let id = self.wm.add_window("Assistant".into(), rect);
+        let id = self.wm.add_window(ASSISTANT.into(), rect);
         let content = self.wm.get(id).unwrap().content_rect();
         match self.apphost.spawn(&command, &args, Some(&dir), content.w.max(1), content.h.max(1)) {
             Ok(app_id) => {
-                self.app_keys.insert(id, "Assistant".into());
+                self.app_keys.insert(id, ASSISTANT.into());
                 self.contents.insert(id, WinContent::App(app_id));
-                self.titles.push((id, "Assistant".into()));
+                self.titles.push((id, ASSISTANT.into()));
                 if self.simple {
                     self.sync_app_size(id);
                 }
             }
             Err(e) => {
                 crate::dbg_log(&format!("assistant: spawn '{command}' failed: {e}"));
+                self.launch_queue.note_failed(ASSISTANT);
                 self.wm.close(id);
             }
         }
@@ -3834,9 +3840,8 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Spawn a new PTY-backed window.
     ///
-    /// If spawning fails, the window is removed and no dock entry
-    /// is added (silently drops the launch request — the caller can surface an
-    /// error later via a `CoreMsg` notification once that protocol exists).
+    /// If spawning fails, the window is removed, no dock entry is added and a
+    /// line on the desktop names the app.
     fn launch(&mut self, name: String, command: String, args: Vec<String>) {
         self.launch_in(name, command, args, None, false);
     }
@@ -3855,9 +3860,19 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Spawn a new PTY-backed window, starting the child in `cwd` (or the user's
     /// home when `None`).
-    fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) -> Option<WindowId> {
-        crate::dbg_log(&format!("launch_in {} cmd={}", name, command));
-        self.settle_replacement();
+    fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) {
+        self.open_app(Launch { name, command, args, cwd, maximized, answers: Vec::new(), answer_timeout: 0 });
+    }
+
+    /// Open an app window, or keep the launch while no app server can take it.
+    fn open_app(&mut self, launch: Launch) {
+        if self.between_servers() {
+            crate::dbg_log(&format!("launch {}: waits for the next app server", launch.name));
+            self.launch_queue.push(Waiting::App(launch));
+            return;
+        }
+        let Launch { name, command, args, cwd, maximized, answers, answer_timeout } = launch;
+        crate::dbg_log(&format!("launch {} cmd={}", name, command));
         // Cascade new windows with a generous offset so each one is clearly
         // visible (not buried under the previous window), clamped so the whole
         // window stays on-screen within the work area.
@@ -3886,11 +3901,23 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if self.simple {
                     self.sync_app_size(id);
                 }
-                Some(id)
+                // `--answer` rules: pending until they fire, time out, or the
+                // person types into the app. Off unless asked for; no built-ins.
+                if !answers.is_empty() {
+                    let secs = crate::autoanswer::timeout_secs(answer_timeout);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                    let mut rules = Vec::with_capacity(answers.len());
+                    for spec in answers {
+                        crate::dbg_log(&format!("autoanswer: pending {:?}", spec.text));
+                        rules.push(crate::autoanswer::AnswerRule::new(spec, deadline));
+                    }
+                    self.auto_answers.insert(id, rules);
+                }
             }
-            Err(_) => {
+            Err(e) => {
+                crate::dbg_log(&format!("launch {name}: failed: {e}"));
+                self.launch_queue.note_failed(&name);
                 self.wm.close(id);
-                None
             }
         }
     }
@@ -4679,6 +4706,7 @@ or a remote-side error — its authorized_keys was left untouched)",
         // would otherwise hide it. (Panel-sized layers give precise rects; the
         // full-screen desktop-overlay layer above is handled via overlay_rect().)
         let overlay_start = layers.len();
+        layers.extend(self.launch_queue.render(self.w, self.h));
 
         // Dock group chooser popup (above dock, below the floating menus).
         if self.dock_popup.is_some() {
@@ -4871,6 +4899,7 @@ or a remote-side error — its authorized_keys was left untouched)",
 
         // Overlays that must still work in simple mode.
         let overlay_start = layers.len();
+        layers.extend(self.launch_queue.render(self.w, self.h));
         layers.extend(self.launcher.render(self.w, self.h).layers);
         {
             let st = self.tray_state.read().unwrap();
@@ -5070,7 +5099,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// `take_exit_code`.
     pub fn step_seat_watch(&mut self) {
         // Without an app server a restart could only fail; it runs on the next one.
-        if self.replacement_running() || self.replacement_owed() {
+        if self.between_servers() {
             return;
         }
         self.step_seat_watch_at(epoch_now())
@@ -7616,5 +7645,28 @@ mod tests {
         core.apply(launch_msg("nosuch", "/nonexistent/nosuch"));
         assert_eq!(core.window_count(), 0);
         assert!(on_screen(&core, "Could not start nosuch"), "a failed launch must not be silent");
+    }
+
+    /// Twice on the button while there is no app server is still one assistant.
+    #[test]
+    fn the_assistant_waits_for_the_new_server_too() {
+        let (mut core, tx) = core_in_a_swap();
+        for _ in 0..2 {
+            core.start_assistant("sh".into(), vec![], std::env::temp_dir());
+        }
+        assert!(on_screen(&core, "Starting Assistant"));
+        assert_eq!(core.window_count(), 0);
+        end_swap(&mut core, tx, new_server());
+        assert_eq!(core.window_count(), 1);
+        assert!(core.assistant_window().is_some_and(|id| core.wm.focused() == Some(id)));
+    }
+
+    /// When the old server is kept after all, it takes the launch.
+    #[test]
+    fn a_launch_opens_in_the_old_server_when_that_is_kept() {
+        let (mut core, tx) = core_in_a_swap();
+        core.apply(launch_msg("btop", "sh"));
+        end_swap(&mut core, tx, Replaced::Kept);
+        assert_eq!(core.window_count(), 1);
     }
 }
