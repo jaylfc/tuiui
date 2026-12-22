@@ -11,14 +11,15 @@ carry user-visible feature work and the occasional breaking config change.
 A fix release: the five steps that 0.3.0 asked you to do by hand are gone, and an app that hangs no longer freezes the others.
 
 Upgrade notes:
+- **Before you update from 0.3.0 on Linux:** an attached desktop may close during the reload. That is a fault in 0.3.0, fixed here. Your apps keep running; run `tuiui` to attach again. The `tuiui reload` command of 0.3.0 may also say "the daemon did not exit for the reload within 5s" although the reload worked.
 - Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
 - **One last time** two parts have to be restarted by hand, because the versions that are running now cannot do it themselves:
   - **The app server.** Until it is restarted it keeps the 0.3.0 code, without the fix for hanging apps. Save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.** Settings → Updates shows whether it is still on the older version. From the next update on, an idle app server is replaced on its own.
   - **The client you are attached with.** Detach (`Ctrl+Space` then `q`) and run `tuiui` again. Later updates do this for you.
 - **If a hanging app has already frozen everything** (0.3.0 and older): `tuiui kill` alone leaves the app server running, and ending the hanging app does not help. Run `tuiui kill`, find the app server with `pgrep -af -- --apphost`, end that process with `kill <pid>`, then run `tuiui start`. This closes every app of that desktop.
 - **Start at boot on systemd:** run `tuiui service install` once more if you want it turned on for you.
-- Roll back by reinstalling 0.3.0 over the binary you run (`command -v tuiui`), then `tuiui reload`. The app server keeps the 0.3.1 code until you restart it: save your work, run `tuiui kill`, then `tuiui` (this closes every running app). Before you go back, read the rollback line of the entries below.
-- **Not tested for this release:** a real reboot, a real logout, and a real update from Settings. The automatic tests ran on Linux and macOS with stand-ins for the system services.
+- Roll back by reinstalling 0.3.0 over the binary you run (`command -v tuiui`), then `tuiui reload`. The two faults of 0.3.0 named above can show up again there; `tuiui` attaches again. The app server keeps the 0.3.1 code until you restart it: save your work, run `tuiui kill`, then `tuiui` (this closes every running app). Before you go back, read the rollback line of the entries below.
+- **Tested for this release:** a real update from the published 0.3.0 to this build and back, on Linux and macOS, with running apps: the file replaced, then `tuiui reload`. **Not tested:** the update button in Settings, a real reboot and a real logout. The automatic tests ran on Linux and macOS with stand-ins for the system services.
 
 ### Changed
 - **`tuiui service install` now turns on the start at boot itself (Linux / WSL with systemd).** A start at boot needs systemd lingering, and tuiui only printed the command for you to run.
