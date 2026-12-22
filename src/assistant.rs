@@ -68,14 +68,19 @@ pub fn agent_available(command: &str) -> bool {
     }
 }
 
-/// The assistant's working directory (`$XDG_DATA_HOME` aware). The instruction
-/// pack lives here and the agent CLI starts here, so its context-file
-/// convention picks the briefing up automatically.
-pub fn workdir() -> Option<PathBuf> {
+/// tuiui's data folder (`$XDG_DATA_HOME` aware).
+pub fn data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))?;
-    Some(base.join("tuiui").join("assistant"))
+    Some(base.join("tuiui"))
+}
+
+/// The assistant's working directory. The instruction pack lives here and the
+/// agent CLI starts here, so its context-file convention picks the briefing up
+/// automatically.
+pub fn workdir() -> Option<PathBuf> {
+    Some(data_dir()?.join("assistant"))
 }
 
 /// Markdown table of the user's saved systems for the SYSTEMS guide, or a
