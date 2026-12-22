@@ -339,7 +339,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
         loop {
             match rx.try_recv() {
                 Ok(HostEvt::Frame { app: fa, grid: g, mouse: m, cursor: c, .. }) if fa == app => {
-                    if original.is_none() {
+                    if resized_to.is_none() {
                         original = Some((g.width(), g.height()));
                     }
                     grid = Some(g);
