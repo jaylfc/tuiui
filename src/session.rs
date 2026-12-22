@@ -7420,6 +7420,28 @@ mod tests {
         assert_eq!(core.window_count(), 1, "only the app window is dropped by the swap");
     }
 
+    /// A Settings window that is open across the swap must follow the flag.
+    /// Its "Restart app server (closes apps)" row stayed after the idle server
+    /// was replaced, and using it closed the apps opened since.
+    #[test]
+    fn an_open_settings_panel_follows_the_outdated_flag() {
+        let shows = |core: &SessionCore| {
+            let id = core.settings_win.expect("Settings is open");
+            match core.contents.get(&id) {
+                Some(WinContent::Settings(p)) => p.apphost_outdated(),
+                _ => panic!("no Settings panel"),
+            }
+        };
+        let host = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.apply(ClientMsg::OpenSettings);
+        core.check_apphost_compat();
+        assert!(shows(&core), "an open panel must gain the row");
+        core.set_apphost(Box::new(ReplaceTestHost::new(Some(crate::VERSION.to_string()), 11)));
+        core.check_apphost_compat();
+        assert!(!shows(&core), "the row must go once the current build is up");
+    }
+
     /// tsk-b7wpsh review item 4 (RED on 8f22ffc): a remote app server that
     /// declares protocol < 11 (a 0.3.0 server: it reports no build) must still
     /// raise the Settings "older version" row. The old `check_apphost_compat`

@@ -87,6 +87,12 @@ impl Settings {
         self.apphost_outdated = outdated;
     }
 
+    /// Whether the "Restart app server" row is showing.
+    #[cfg(test)]
+    pub fn apphost_outdated(&self) -> bool {
+        self.apphost_outdated
+    }
+
     /// Jump to the Updates section (used to reopen there after an update reload).
     pub fn show_updates_section(&mut self) {
         if let Some(i) = SECTIONS.iter().position(|s| *s == "Updates") {

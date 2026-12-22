@@ -1119,12 +1119,15 @@ fn a_failed_bringup_adopts_a_server_that_appears_later() {
     // resize is answered with a repaint, not held up by the retries.
     std::thread::sleep(Duration::from_secs(7));
     let mut client = UnixStream::connect(root.daemon_sock()).expect("attach client");
-    let mut frames = client.try_clone().unwrap();
+    let frames = client.try_clone().unwrap();
+    // Only a full repaint counts, by its size: ordinary frames keep coming even
+    // when a resize is not handled.
     let (seen, got) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = [0u8; 65536];
-        while matches!(frames.read(&mut buf), Ok(n) if n > 0) {
-            if seen.send(()).is_err() {
+        for line in BufReader::new(frames).lines() {
+            let Ok(line) = line else { break };
+            let f: tuiui::protocol::FrameMsg = serde_json::from_str(&line).expect("a frame");
+            if f.clear && seen.send(f.changes.iter().map(|c| c.x).max().unwrap_or(-1) + 1).is_err() {
                 break;
             }
         }
@@ -1133,11 +1136,16 @@ fn a_failed_bringup_adopts_a_server_that_appears_later() {
     let mut slow = 0;
     for i in 0..12 {
         std::thread::sleep(Duration::from_millis(400));
-        while got.try_recv().is_ok() {}
         send(&mut client, &ClientMsg::Resize { w: 90 + i, h: 30 }).expect("send a resize");
-        if got.recv_timeout(Duration::from_millis(1500)).is_err() {
+        let sent = Instant::now();
+        loop {
+            let w = got.recv_timeout(Duration::from_secs(20)).expect("a repaint in the end");
+            if w == 90 + i {
+                break;
+            }
+        }
+        if sent.elapsed() > Duration::from_millis(1500) {
             slow += 1;
-            got.recv_timeout(Duration::from_secs(20)).expect("a repaint in the end");
         }
     }
     drop(client);
