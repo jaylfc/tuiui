@@ -16,6 +16,12 @@ carry user-visible feature work and the occasional breaking config change.
   - **Rollback:** reinstall the previous version; the command is gone and nothing is stored.
   - **Limitations:** one app per bridge; there is no whole-desktop mode yet. `Resize` outside 2 to 500 columns or 1 to 200 rows, or to more than 50,000 cells, is ignored, and so is one input request over 192 KiB. After a resize, a long read of the text, or 64 smaller requests, the bridge takes nothing more for four times as long as the app server needed, at most 3 seconds, so that other apps stay quick; typing over the bridge waits that long too. At most 1 MiB of input waits for an app that is not reading; the rest is dropped and the far end is told (`InputDone`, app server of 0.3.1 or newer). A bridge ended by `SIGKILL` does not put the size back (`SIGTERM`, `SIGHUP` and `SIGINT` do), and the scroll position stays where the far end left it. If someone else resizes the app in the same moment the bridge ends, the bridge's restore can win. Over a slow link, more than 64 MiB of images from skipped screens are dropped and not sent again. A peer that sends over 64 requests and then reads nothing is only noticed once it closes stdout.
 
+### Fixed
+- **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
+  - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
+  - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.
+  - **Upgrade:** `tuiui reload` after the update; your apps keep running. If that one reload has no effect, run it again. **Rollback:** reinstall the previous version, nothing is stored.
+
 ## [0.3.3] - 2026-12-22
 
 A security fix for the debug log. Please update.
