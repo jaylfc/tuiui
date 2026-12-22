@@ -6,6 +6,12 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Fixed
+- **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
+  - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
+  - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.
+  - **Upgrade:** `tuiui reload` after the update; your apps keep running. If that one reload has no effect, run it again. **Rollback:** reinstall the previous version, nothing is stored.
+
 ## [0.3.3] - 2026-12-22
 
 A security fix for the debug log. Please update.

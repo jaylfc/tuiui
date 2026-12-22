@@ -386,7 +386,7 @@ fn the_debug_log_holds_no_typed_text_and_no_launch_arguments() {
         let deadline = Instant::now() + Duration::from_secs(10);
         for sock in ["daemon-ctl.sock", "apphost.sock"] {
             while std::os::unix::net::UnixStream::connect(env.root.join("inst").join(sock)).is_ok() {
-                assert!(Instant::now() < deadline, "{sock} still answers");
+                assert!(Instant::now() < deadline, "{sock} still answers:\n{}", read());
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -438,4 +438,37 @@ fn the_debug_log_holds_no_typed_text_and_no_launch_arguments() {
     std::fs::remove_file(&path).unwrap();
     assert!(env.run(&["start"]).0.status.success());
     assert_eq!(mode(), 0o600, "{:o}", mode());
+}
+
+/// Start a server nobody attaches to, and give it `msg` on the control socket
+/// only. The CLI also pokes the main socket to wake the daemon at once, but
+/// that poke can be lost, and then the message had no effect.
+fn control_without_poke(tag: &str, msg: &str, done: impl Fn(&Env) -> bool) {
+    use std::io::{Read, Write};
+    let env = Env::new(tag);
+    assert!(env.run(&["start"]).0.status.success());
+    let mut s = std::os::unix::net::UnixStream::connect(env.root.join("inst/daemon-ctl.sock")).unwrap();
+    writeln!(s, "{msg}").unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let _ = s.read(&mut [0u8; 8]); // until the daemon has it
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(&env) {
+        let log = std::fs::read_to_string(env.root.join("home/tuiui-debug.log")).unwrap_or_default();
+        assert!(Instant::now() < deadline, "{msg} had no effect:\n{log}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_launch_works_without_the_wake_poke() {
+    control_without_poke("pokel", r#"{"Launch":{"name":"unpoked","command":"sleep","args":["60"]}}"#, |env| {
+        String::from_utf8_lossy(&env.run(&["ps", "--json"]).0.stdout).contains("unpoked")
+    });
+}
+
+#[test]
+fn a_shutdown_works_without_the_wake_poke() {
+    control_without_poke("pokes", "\"Shutdown\"", |env| {
+        std::os::unix::net::UnixStream::connect(env.root.join("inst/daemon-ctl.sock")).is_err()
+    });
 }

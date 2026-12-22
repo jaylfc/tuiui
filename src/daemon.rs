@@ -148,10 +148,9 @@ pub fn run() -> std::io::Result<()> {
     core.reopen_ui_from_hint();
     let mut comp = Compositor::new(w, h);
 
-    // While unattached, the loop blocks in `accept()`; a control message can't be
-    // seen until a client connects. So `tuiui kill`/`reload` ALSO poke the main
-    // socket (a no-op connection) to wake this accept — see `main.rs`. Either way
-    // we re-check the control flag on each wake.
+    // While unattached, the loop waits in `accept()`. `tuiui kill`/`reload` poke
+    // the main socket (a no-op connection) to wake it at once, see `main.rs`. A
+    // poke can be lost, so each poll tick (1 s) looks for a control message too.
     //
     // While `--answer` rules are pending the loop also wakes on each accept
     // tick (no client needed) and steps them, so an unattended launch gets
@@ -162,7 +161,11 @@ pub fn run() -> std::io::Result<()> {
     // client attached.
     let mut reloading = false;
     loop {
-        let stream = match listener.accept_tick(|| true, || {
+        let no_ctl = || {
+            ctl.load(Ordering::SeqCst) == CTL_NONE
+                && ctl_queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        };
+        let stream = match listener.accept_tick(no_ctl, || {
             // The 300 ms tick is for pending `--answer` rules (tsk-4v3kbc review
             // B) and for the seconds a replacement job runs. The seat watch (tsk-cednkh) keeps its 1 s tick. The
             // deferred apphost replace (tsk-b7wpsh review item 3) keeps a 1 s
@@ -203,7 +206,21 @@ pub fn run() -> std::io::Result<()> {
                 }
                 continue;
             }
-            crate::rebind::AcceptOutcome::Stop => break,
+            // A control message without its poke; a late poke is served below
+            // as a client that leaves at once.
+            crate::rebind::AcceptOutcome::Stop => {
+                apply_ctl(&ctl, &ctl_queue, &mut core);
+                core.sync_app_meta();
+                core.clear_quit();
+                if core.shutdown_requested() {
+                    break;
+                }
+                if core.reload_requested() {
+                    reloading = true;
+                    break;
+                }
+                continue;
+            }
         };
         let ctl_handled = apply_ctl(&ctl, &ctl_queue, &mut core);
         // Headless launches (`tuiui launch` with no client) create windows here;
