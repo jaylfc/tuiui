@@ -84,21 +84,18 @@ pub const REPO_URL: &str = "https://github.com/jaylfc/tuiui";
 const DBG_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// First line of a log started by 0.3.3 or newer.
 const DBG_LOG_HEADER: &str = "=== tuiui debug log ===";
-/// How a daemon before 0.3.3 announced itself in the log.
-const OLD_DAEMON_BANNER: &str = "=== tuiui session start (";
 
-/// Whether an older version wrote to this log: it logged typed text (also a
-/// password) and launch arguments. True again after a rollback to one, or when
-/// one was still running for another instance.
+/// Whether a version before 0.3.3 wrote to this log: it logged typed text (also
+/// a password) and launch arguments. Its lines start `<ms> `, ours `<ms>: `, so
+/// each one is told apart, also one added after the log was emptied (a rollback,
+/// or an old daemon still running for another instance). Lines of an old app
+/// server do not count: it holds no such text, and may run on for weeks.
 fn log_is_from_older_version(log: &[u8]) -> bool {
-    let has = |b: &[u8]| log.windows(b.len()).any(|w| w == b);
-    // What the old lines with content look like: `apply PowerFormChar('x')`,
-    // `ctl: queued Key([1, 2])`, `apply Launch { name: "a", command: "b", ...`.
-    let old_lines = ["Char('", "Key([", "\", command: \""];
-    !log.is_empty()
-        && (!log.starts_with(DBG_LOG_HEADER.as_bytes())
-            || has(OLD_DAEMON_BANNER.as_bytes())
-            || old_lines.iter().any(|l| has(l.as_bytes())))
+    let old_line = |l: &[u8]| {
+        let digits = l.iter().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && l[digits..].starts_with(b" ") && !l[digits..].starts_with(b" apphost: ")
+    };
+    !log.is_empty() && (!log.starts_with(DBG_LOG_HEADER.as_bytes()) || log.split(|b| *b == b'\n').any(old_line))
 }
 
 /// Make an existing log readable for its owner only, and empty it if an older
@@ -146,7 +143,7 @@ pub fn dbg_log(msg: &str) {
         if f.metadata().is_ok_and(|m| m.len() == 0) {
             let _ = writeln!(f, "{DBG_LOG_HEADER}");
         }
-        let _ = writeln!(f, "{ms} {msg}");
+        let _ = writeln!(f, "{ms}: {msg}");
     }
 }
 
@@ -197,7 +194,7 @@ pub fn dbg_init() {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "?".into());
-    dbg_log(&format!("=== tuiui daemon start (v{VERSION}, git {GIT_SHA}, exe {exe}) ==="));
+    dbg_log(&format!("=== tuiui session start (v{VERSION}, git {GIT_SHA}, exe {exe}) ==="));
 }
 pub mod protocol;
 pub mod daemon;
@@ -209,15 +206,29 @@ mod tests {
 
     #[test]
     fn a_log_with_lines_of_an_older_version_is_recognised() {
-        let new = |line: &str| log_is_from_older_version(format!("{DBG_LOG_HEADER}\n1 {line}\n").as_bytes());
+        let with = |line: &str| log_is_from_older_version(format!("{DBG_LOG_HEADER}\n1797964362421: ours\n{line}\n").as_bytes());
         assert!(!log_is_from_older_version(b""));
-        assert!(!new("=== tuiui daemon start (v0.3.3) ==="));
-        assert!(!new("apply PowerFormChar"));
-        assert!(!new(r#"apply Launch { name: "a", cwd: None, maximized: false, 1 arguments, 0 answers }"#));
-        assert!(log_is_from_older_version(b"1 apply PowerFormCommit\n"), "no header");
-        assert!(new("=== tuiui session start (v0.3.2, git x, exe y) ==="));
-        assert!(new("apply PowerFormChar('x')"));
-        assert!(new("ctl: queued Key([115, 51])"));
-        assert!(new(r#"apply Launch { name: "a", command: "b", args: ["--token=x"], cwd: None }"#));
+        assert!(log_is_from_older_version(b"1797964362421: no header\n"));
+        for ours in [
+            "1797964362421: === tuiui session start (v0.3.3, git x, exe y) ===",
+            "1797964362421: apply PowerFormChar",
+            r#"1797964362421: apply Launch { name: "Key([ Char('", cwd: Some("/a, command: \"/b") }"#,
+            "update: install -> /home/u/.local/bin",
+            "1797964362421 apphost: frontend detached; apps stay alive",
+        ] {
+            assert!(!with(ours), "{ours}");
+        }
+        for old in [
+            "1797964362421 === tuiui session start (v0.3.2, git x, exe y) ===",
+            "1797964362421 apply PowerFormChar('x')",
+            "1797964362421 ctl: queued Key([115, 51])",
+            r#"1797964362421 apply Launch { name: "a", command: "b", args: ["--token=x"], cwd: None }"#,
+            r#"1797964362421 launch --place p: ssh ["--token=x"]"#,
+            r#"1797964362421 places: running ["list", "--token=x"]"#,
+            r#"1797964362421 autoanswer: expired "a question""#,
+            "1797964362421 proto: skipping unparseable line (invalid type)",
+        ] {
+            assert!(with(old), "{old}");
+        }
     }
 }

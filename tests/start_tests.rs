@@ -423,10 +423,17 @@ fn the_debug_log_holds_no_typed_text_and_no_launch_arguments() {
         assert!(!log.contains(private), "{private:?} is in the log:\n{log}");
     }
 
+    // A daemon of an older version, still running for another instance, adds to it.
+    stop();
+    let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(f, "3 autoanswer: expired \"Pin-question?\"").unwrap();
+    assert!(env.run(&["start"]).0.status.success());
+    assert!(!read().contains("Pin-question"), "{}", read());
+
     // A log of this version is kept, and one it creates is private from the start.
     stop();
     assert!(env.run(&["start"]).0.status.success());
-    assert!(read().contains("apply DesktopChar"), "{}", read());
+    assert_eq!(read().matches("=== tuiui session start").count(), 2, "{}", read());
     stop();
     std::fs::remove_file(&path).unwrap();
     assert!(env.run(&["start"]).0.status.success());
