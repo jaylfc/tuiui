@@ -83,18 +83,17 @@ impl LocalAppHost {
 
     /// Queue input for `id` and say what became of it. Never blocks.
     pub fn try_input(&mut self, id: AppId, bytes: &[u8]) -> InputOutcome {
-        match self.apps.get_mut(&id) {
-            Some(app) if app.is_alive() => {
-                if app.write_input(bytes) {
-                    return InputOutcome::Queued;
-                }
-                if self.full_logged.insert(id) {
-                    crate::dbg_log(&format!("apphost: app {} is not reading its input; dropping new input for it (logged once)", id.0));
-                }
-                InputOutcome::Full
-            }
-            _ => InputOutcome::Gone,
+        let Some(app) = self.apps.get_mut(&id) else { return InputOutcome::Gone };
+        if !app.is_alive() {
+            return InputOutcome::Gone;
         }
+        if app.write_input(bytes) {
+            return InputOutcome::Queued;
+        }
+        if self.full_logged.insert(id) {
+            crate::dbg_log(&format!("apphost: app {} is not reading its input; dropping new input for it (logged once)", id.0));
+        }
+        InputOutcome::Full
     }
 
     /// The working directory the app was spawned in, if known.

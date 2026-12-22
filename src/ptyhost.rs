@@ -71,9 +71,15 @@ impl PtyWriter {
             return true;
         }
         // One step, so a message that is refused never takes room another needs.
-        let room = |p: usize| p.checked_add(n).filter(|p| *p <= MAX_PENDING_INPUT);
-        if self.pending.fetch_update(Relaxed, Relaxed, room).is_err() {
-            return false;
+        let mut now = self.pending.load(Relaxed);
+        loop {
+            if n > MAX_PENDING_INPUT.saturating_sub(now) {
+                return false;
+            }
+            match self.pending.compare_exchange_weak(now, now + n, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(other) => now = other,
+            }
         }
         let _ = self.queue.send(bytes);
         true
