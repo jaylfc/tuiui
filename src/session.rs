@@ -7525,4 +7525,96 @@ mod tests {
              apphost_replace_pending() must be false so the pump does not ask again"
         );
     }
+
+    fn launch_msg(name: &str, command: &str) -> ClientMsg {
+        ClientMsg::Launch {
+            name: name.into(),
+            command: command.into(),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: None,
+            maximized: false,
+            answers: vec![],
+            answer_timeout: 0,
+        }
+    }
+
+    fn on_screen(core: &SessionCore, text: &str) -> bool {
+        core.build_frame().layers.iter().any(|l| {
+            (0..l.buf.height()).any(|y| {
+                (0..l.buf.width()).filter_map(|x| l.buf.get(x, y)).map(|c| c.ch).collect::<String>().contains(text)
+            })
+        })
+    }
+
+    /// A session whose app server is being replaced; the replacement ends with
+    /// what the test sends.
+    fn core_in_a_swap() -> (SessionCore, std::sync::mpsc::Sender<Replaced>) {
+        let old = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
+        let mut core = SessionCore::with_apphost(100, 30, Config::default(), Box::new(old));
+        let tx = swap(&mut core);
+        (core, tx)
+    }
+
+    fn swap(core: &mut SessionCore) -> std::sync::mpsc::Sender<Replaced> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        core.start_replacement(move || rx.recv().expect("the test ends the swap"));
+        tx
+    }
+
+    fn end_swap(core: &mut SessionCore, tx: std::sync::mpsc::Sender<Replaced>, done: Replaced) {
+        tx.send(done).unwrap_or_else(|_| panic!("the worker is gone"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while core.replacement_running() {
+            assert!(std::time::Instant::now() < deadline, "the swap never ended");
+            core.poll_replacement();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn new_server() -> Replaced {
+        Replaced::Up(Box::new(ReplaceTestHost::new(Some(crate::VERSION.to_string()), 11)))
+    }
+
+    #[test]
+    fn a_launch_during_a_swap_does_not_hold_up_the_desktop() {
+        let (mut core, _tx) = core_in_a_swap();
+        let asked = std::time::Instant::now();
+        core.apply(launch_msg("btop", "sh"));
+        assert!(asked.elapsed() < std::time::Duration::from_secs(2), "the launch waited {:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn a_launch_during_a_swap_is_shown_and_opens_in_the_new_server() {
+        let (mut core, tx) = core_in_a_swap();
+        core.apply(ClientMsg::OpenSettings);
+        core.apply(launch_msg("btop", "sh"));
+        assert!(on_screen(&core, "Starting btop"), "the desktop must say that the app is starting");
+        assert!(core.focused_is_settings(), "the focus stays until the window is there");
+        end_swap(&mut core, tx, new_server());
+        assert_eq!(core.window_count(), 2, "Settings and the app");
+        assert!(!core.focused_is_settings(), "the new window has the focus");
+        assert!(!on_screen(&core, "Starting btop"), "the line goes once the app is open");
+    }
+
+    #[test]
+    fn launches_wait_through_a_failed_bring_up() {
+        let (mut core, tx) = core_in_a_swap();
+        end_swap(&mut core, tx, Replaced::Failed(std::io::Error::other("no server")));
+        for name in ["one", "two", "three"] {
+            core.apply(launch_msg(name, "sh"));
+        }
+        assert!(on_screen(&core, "Starting one"), "the desktop must say that the apps are starting");
+        let tx = swap(&mut core);
+        end_swap(&mut core, tx, new_server());
+        let titles: Vec<&str> = core.titles.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(titles, ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn an_app_that_cannot_start_is_named_on_the_screen() {
+        let mut core = SessionCore::new(100, 30, Config::default());
+        core.apply(launch_msg("nosuch", "/nonexistent/nosuch"));
+        assert_eq!(core.window_count(), 0);
+        assert!(on_screen(&core, "Could not start nosuch"), "a failed launch must not be silent");
+    }
 }
