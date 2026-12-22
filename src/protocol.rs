@@ -261,12 +261,45 @@ pub fn private_dir_verdict(
     Ok(mode & 0o777 != 0o700)
 }
 
+/// The refusal message for a socket directory that is not readable by its owner
+/// and that this platform cannot repair (tsk-w4xkem review 13464 item 2).
+///
+/// It names the directory and its owner, and suggests `chmod 700` ONLY when the
+/// directory is ours: another user's `0700` directory also fails the open with
+/// `EACCES`, and telling them to chmod a directory they do not own would be
+/// wrong. `owner` is `u32::MAX` when it could not be read (the stat failed); an
+/// unknown owner gets no chmod suggestion either. Pure, so Linux CI tests the
+/// choice of message too.
+pub fn unreadable_dir_message(dir: &Path, owner: u32, me: u32) -> String {
+    let owner_part = if owner == u32::MAX {
+        "whose owner could not be read".to_string()
+    } else {
+        format!("owned by uid {owner}")
+    };
+    let repair = if owner != u32::MAX && owner == me {
+        format!("; run `chmod 700 {}`", dir.display())
+    } else {
+        String::new()
+    };
+    format!(
+        "socket directory {} is not readable by its owner and this system cannot repair it ({owner_part}){repair}",
+        dir.display()
+    )
+}
+
 /// Create (if needed) and verify the private socket directory.
 ///
 /// The directory is opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and
 /// verified and tightened through the open file descriptor (`fstat`/`fchmod`),
 /// so there is no time-of-check-to-time-of-use window: a symlink or a regular
 /// file at `dir` is refused without ever being followed or chmodded.
+///
+/// A directory of our own that the open refuses with `EACCES` (no read bit for
+/// us) is repaired on Linux through an `O_PATH` handle (see
+/// [`repair_private_dir`]) and then verified through a fresh open: the check
+/// and the chmod cannot land on different objects. The socket bind that
+/// follows uses the path again, though, and relies on the parent directory
+/// being sticky or private.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -279,7 +312,18 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
             .open(dir)
     };
 
-    let f = match open_dir() {
+    let opened = open_dir();
+    // Our own directory without a read bit: repair it once through a handle,
+    // then open it again.
+    #[cfg(target_os = "linux")]
+    let opened = match opened {
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+            repair_private_dir(dir)?;
+            open_dir()
+        }
+        other => other,
+    };
+    let f = match opened {
         Ok(f) => f,
         Err(e) => match e.raw_os_error() {
             Some(libc::ENOENT) => {
@@ -287,15 +331,37 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
                 match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-                    Ok(()) => open_dir()?,
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => open_dir()?,
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
                 }
+                // Opened once after the create, as before: a failure here
+                // is the caller's problem.
+                open_dir()?
             }
             Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     format!("socket directory {} is a symlink or not a directory", dir.display()),
+                ));
+            }
+            // No handle-based repair here: name the directory and its owner,
+            // and suggest `chmod 700` only when the directory is ours (tsk-
+            // w4xkem review 13464 item 2; another user's 0700 directory also
+            // gives EACCES, and telling them to chmod it would be wrong).
+            #[cfg(not(target_os = "linux"))]
+            Some(libc::EACCES) => {
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let me = unsafe { libc::geteuid() };
+                // Owner from `symlink_metadata` (no read bit needed) for the
+                // message only; unknown owner gets no chmod suggestion.
+                use std::os::unix::fs::MetadataExt;
+                let owner = std::fs::symlink_metadata(dir)
+                    .map(|m| m.uid())
+                    .unwrap_or(u32::MAX);
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    unreadable_dir_message(dir, owner, me),
                 ));
             }
             _ => return Err(e),
@@ -325,6 +391,85 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
         }
+    }
+    Ok(())
+}
+
+/// Repair a directory of our own that the normal open refused with `EACCES`:
+/// it carries no read bit for us, so the owner cannot even open it to tighten
+/// it. We reach it through an `O_PATH` handle, which needs no read permission
+/// and follows no symlink, and change the mode with `chmod(2)` on the handle's
+/// magic link `/proc/self/fd/<n>` WITHOUT opening that link: the magic link
+/// leads to the very object the handle holds, and `chmod(2)` checks only
+/// ownership, so the missing read bit does not block it. glibc emulates
+/// `AT_SYMLINK_NOFOLLOW` the same way, and this works on every kernel (the
+/// `fchmodat(AT_EMPTY_PATH)` alternative needs Linux 6.6+ and returns `EINVAL`
+/// below that, e.g. Ubuntu 22.04 / Debian 12), so the tested path is the shipped
+/// path. `fchmod` straight on an `O_PATH` handle returns `EBADF`, and re-OPENING
+/// `/proc/self/fd/<n>` re-checks the very permission bits that made the normal
+/// open fail, so neither is used. If `/proc` is missing the directory is refused,
+/// naming it and `chmod 700 DIR`. A directory owned by anyone else is refused
+/// without a chmod, with a message that names it and its owner.
+#[cfg(target_os = "linux")]
+fn repair_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    // Rust's `OpenOptions` demands an access flag, so `.read(true)` rides
+    // along; the kernel ignores it when `O_PATH` is set.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    // Owner and mode from the open handle (`fstat` on the `O_PATH` descriptor,
+    // which needs no read bit): the verdict decides whether a chmod is needed
+    // and whether the directory is ours to fix. This is the very object the
+    // magic link below leads to, so the check and the mode change cannot land
+    // on two different directories.
+    let meta = f.metadata()?;
+    let needs = private_dir_verdict(
+        meta.file_type().is_symlink(),
+        meta.file_type().is_dir(),
+        meta.uid(),
+        me,
+        meta.mode(),
+    )
+    .map_err(|why| {
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!("socket directory {} {why} (uid {})", dir.display(), meta.uid()),
+        )
+    })?;
+    if needs {
+        // chmod(2) on the handle's magic link, WITHOUT opening it. The link
+        // resolves to the object the descriptor holds; chmod checks only
+        // ownership, so the missing read bit does not block it.
+        //
+        // No `/proc` means no magic link and no repair (tsk-w4xkem review
+        // 13464 item 1): refuse and name the directory and the manual command.
+        if !std::path::Path::new("/proc/self/fd").exists() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                unreadable_dir_message(dir, meta.uid(), me),
+            ));
+        }
+        let magic = std::ffi::OsString::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+        std::fs::set_permissions(&magic, std::fs::Permissions::from_mode(0o700))?;
+    }
+    // Verify through a fresh open: same device and inode, owner us, mode 0700.
+    let g = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let after = g.metadata()?;
+    if (meta.dev(), meta.ino()) != (after.dev(), after.ino()) || after.uid() != me || after.mode() & 0o777 != 0o700 {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("socket directory {} changed while it was repaired", dir.display()),
+        ));
     }
     Ok(())
 }
