@@ -731,6 +731,8 @@ pub struct SessionCore {
     /// took the path) and keeps the dead handle forever: apps cannot start
     /// until a reload.
     bring_up_owed: bool,
+    /// Retries of an owed bring-up so far.
+    bring_up_tries: u32,
 }
 
 impl SessionCore {
@@ -821,6 +823,7 @@ impl SessionCore {
             replace_state: None,
             replace_attempted: false,
             bring_up_owed: false,
+            bring_up_tries: 0,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -967,6 +970,13 @@ impl SessionCore {
     /// old server has exited and the first `connect_after_replacement` failed).
     pub fn note_bring_up_owed(&mut self) {
         self.bring_up_owed = true;
+        self.bring_up_tries = 0;
+    }
+
+    /// The number of this retry of an owed bring-up, from 0.
+    pub fn next_bring_up_try(&mut self) -> u32 {
+        self.bring_up_tries += 1;
+        self.bring_up_tries - 1
     }
 
     /// tsk-b7wpsh review 13573 item 2: clear the owed bring-up (a server was

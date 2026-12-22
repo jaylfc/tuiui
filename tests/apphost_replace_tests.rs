@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tuiui::session::ClientMsg;
 use tuiui::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq, RosterEntry};
 
 struct Root {
@@ -1114,12 +1115,38 @@ fn a_failed_bringup_adopts_a_server_that_appears_later() {
         "the fake must leave a directory at the socket path so the first bring-up fails"
     );
 
-    // Let the daemon attempt (and fail) the bring-up so it is in the retry state,
-    // then clear the obstruction and start a REAL current-build app server on the
+    // While every bring-up fails, an attached desktop must stay usable: a
+    // resize is answered with a repaint, not held up by the retries.
+    std::thread::sleep(Duration::from_secs(7));
+    let mut client = UnixStream::connect(root.daemon_sock()).expect("attach client");
+    let mut frames = client.try_clone().unwrap();
+    let (seen, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while matches!(frames.read(&mut buf), Ok(n) if n > 0) {
+            if seen.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    got.recv_timeout(Duration::from_secs(20)).expect("the first repaint");
+    let mut slow = 0;
+    for i in 0..12 {
+        std::thread::sleep(Duration::from_millis(400));
+        while got.try_recv().is_ok() {}
+        send(&mut client, &ClientMsg::Resize { w: 90 + i, h: 30 }).expect("send a resize");
+        if got.recv_timeout(Duration::from_millis(1500)).is_err() {
+            slow += 1;
+            got.recv_timeout(Duration::from_secs(20)).expect("a repaint in the end");
+        }
+    }
+    drop(client);
+    assert_eq!(slow, 0, "repaints held up by the bring-up retries, of 12");
+
+    // The daemon has failed the bring-up and is in the retry state: now clear the obstruction and start a REAL current-build app server on the
     // path. The daemon must adopt it and accept a launch without a reload. On
     // f82808c the daemon keeps the dead handle and every launch fails (the RED
     // signal); with the fix the daemon adopts the late server.
-    std::thread::sleep(Duration::from_secs(7));
     let _ = std::fs::remove_dir(&sock);
     let mut late = root.spawn(&["--apphost"]);
 

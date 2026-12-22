@@ -507,6 +507,8 @@ fn pump_apphost_replace(core: &mut SessionCore) -> bool {
             // dead handle and stranding on it). Keep `replace_state` so the tick
             // stays alive, and the backoff spaces the retries out.
             core.note_bring_up_owed();
+            // The failed bring-up took longer than the backoff; start it now.
+            core.note_replace_request();
             crate::dbg_log(&format!("daemon: deferred apphost replace: replacement failed: {e}; a bring-up is owed, retrying"));
             return false;
         }
@@ -536,26 +538,33 @@ fn pump_apphost_replace(core: &mut SessionCore) -> bool {
     true
 }
 
-/// tsk-b7wpsh review 13573 item 2: a bring-up is owed (the old server exited but
-/// the current build is not swapped in yet). Skip the `ReplaceIfIdle` request
-/// and go straight to adoption. If the socket already accepts, a server is there
-/// (the supervisor started one, or a late server appeared on this path): connect
-/// to it instead of spawning a duplicate (two servers on one socket is exactly
-/// the stranding this prevents). Otherwise bring the current build up, then
-/// connect. Clears the owed flag on a successful swap; on a failed bring-up it
-/// stays owed so the next pass retries (the backoff still spaces the attempts).
+/// The old app server exited and the first bring-up failed. Retry without
+/// holding up the desktop: at most once per backoff, and never wait for a
+/// socket here. If one accepts, a server is there (whoever started it), so
+/// adopt it. Otherwise start one and look again after the next backoff.
 fn pump_owed_bringup(core: &mut SessionCore) -> bool {
-    let path = crate::protocol::apphost_socket_path();
-    // Never spawn when the socket already accepts: a server is there, connect.
-    if !socket_accepts(&path) {
-        wait_for_socket_gone(&path);
+    if !core.replace_backoff_elapsed() {
+        return false;
     }
-    let replacement = match connect_after_replacement(&path) {
+    core.note_replace_request();
+    let path = crate::protocol::apphost_socket_path();
+    if !socket_accepts(&path) {
+        // The service first, so its app server owns the apps; every second try
+        // directly, in case the service brings nothing up.
+        let by_service = core.next_bring_up_try() % 2 == 0
+            && crate::protocol::is_default_instance()
+            && crate::service::ensure_started();
+        if !by_service {
+            if let Err(e) = spawn_detached_apphost() {
+                crate::dbg_log(&format!("daemon: owed bring-up: cannot start an app server: {e}"));
+            }
+        }
+        return false;
+    }
+    let replacement = match crate::apphost::RemoteAppHost::connect(&path) {
         Ok(r) => r,
         Err(e) => {
-            crate::dbg_log(&format!(
-                "daemon: owed bring-up failed: {e}; still owed, retrying after the backoff"
-            ));
+            crate::dbg_log(&format!("daemon: owed bring-up failed: {e}; retrying after the backoff"));
             return false;
         }
     };
