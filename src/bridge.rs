@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 /// hosts every other app, and a huge grid would exhaust its memory.
 const MAX_COLS: i32 = 1000;
 const MAX_ROWS: i32 = 500;
-/// Longest `Input`: a full paste with its markers. The apphost writes it to the
-/// PTY in one blocking write while it holds the lock every app shares.
+/// Longest `Input`: a full paste with its markers. An apphost older than v12
+/// writes it to the PTY while it holds the lock every app shares.
 const MAX_INPUT_BYTES: usize = crate::paste::MAX_PASTE_BYTES + 12;
 /// Largest scroll step either way (the emulator keeps 10k lines).
 const MAX_SCROLL: i32 = 10_000;
