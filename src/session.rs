@@ -710,6 +710,15 @@ pub struct SessionCore {
     /// connect on later ticks instead of leaving the dead host in place until
     /// a reload. Cleared on a successful swap.
     replace_state: Option<std::time::Instant>,
+    /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
+    /// this daemon life. When the server that came up after it STILL reports
+    /// another build (the service runs a different binary), the pump must not
+    /// ask again; it would loop about every backoff window until the
+    /// supervisor's start limit stopped it. This flag makes `apphost_replace_pending()`
+    /// ignore the build check after the first replacement, so the loop's gate
+    /// goes false (no more asks, no 1 s tick) while the server is kept and the
+    /// Settings row still shows it is on another build.
+    replace_attempted: bool,
 }
 
 impl SessionCore {
@@ -798,6 +807,7 @@ impl SessionCore {
             seats_cache: std::cell::RefCell::new(None),
             quiet_apply: false,
             replace_state: None,
+            replace_attempted: false,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -883,6 +893,15 @@ impl SessionCore {
             // failed and must be retried: keep waking until it clears.
             return true;
         }
+        // tsk-b7wpsh review 13436 item B: a replacement has already been
+        // performed this daemon life. If the server that came up after it STILL
+        // reports another build (the service runs a different binary), do not
+        // ask again; the pump would loop about every backoff window. The
+        // server is kept and Settings still shows it is on another build
+        // (`check_apphost_compat` is independent of this predicate).
+        if self.replace_attempted {
+            return false;
+        }
         match self.apphost.build_version() {
             // A host that reports no build (in-process, or an app server too
             // old to say) is not replaceable: no wake.
@@ -897,6 +916,16 @@ impl SessionCore {
     /// only after [`REPLACE_BACKOFF`].
     pub fn note_replace_request(&mut self) {
         self.replace_state = Some(std::time::Instant::now());
+    }
+
+    /// tsk-b7wpsh review 13436 item B: record that a replacement has been
+    /// performed this daemon life (the pump decided to ask and acted on it, or
+    /// the startup replace ran). After this the pending predicate ignores the
+    /// build check, so a server that still reports another build does not start
+    /// a replace loop. Called BEFORE the request is sent, so a failed bring-up
+    /// retry also cannot re-ask.
+    pub fn note_replace_attempted(&mut self) {
+        self.replace_attempted = true;
     }
 
     /// tsk-b7wpsh review item 7: whether the backoff after an unanswered (or
@@ -1136,6 +1165,14 @@ impl SessionCore {
     /// `restore_windows_from_host` if anything is still listed.
     pub fn set_apphost(&mut self, apphost: Box<dyn AppHost>) {
         self.apphost = apphost;
+        // tsk-b7wpsh review 13436 item B: `set_apphost` is only ever called to
+        // swap in a replacement after an old-build app server has exited, so a
+        // swap means a replacement has been performed this daemon life. Record
+        // it here so `apphost_replace_pending()` stops the replace loop when the
+        // server that came up STILL reports another build (the service runs a
+        // different binary): log it once (done by the pump), keep it, show the
+        // Settings row, and do not ask again for the life of this daemon.
+        self.replace_attempted = true;
         // tsk-b7wpsh review item 1: drop ONLY the app windows. The old
         // wholesale `contents.clear()` also removed the built-in panels
         // (Settings/Store/Files/Logs/Activity), but their wm windows stayed, so
@@ -7316,5 +7353,39 @@ mod tests {
         let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
         core.check_apphost_compat();
         assert!(!core.apphost_outdated_for_test(), "the current-proto host is not outdated");
+    }
+
+    /// tsk-b7wpsh review 13436 item B (RED on 4ef748d): when the server that
+    /// comes up after a replacement STILL reports another build (the service
+    /// runs a different binary), the daemon must NOT ask again for the life of
+    /// this daemon. The loop is driven by `apphost_replace_pending()`: on
+    /// 4ef748d a replaced-to server that reports another build keeps the pending
+    /// predicate true (the `Some(b) => b != VERSION` arm), so the 1 s tick keeps
+    /// waking and `pump_apphost_replace` re-asks about every backoff window. The
+    /// fix marks "a replacement already happened" and gates the build-check on
+    /// it, so the predicate goes false after the first replacement.
+    #[test]
+    fn a_replacement_that_still_reports_another_build_stops_the_replace_loop() {
+        // Start on an idle old-build server (proto 11).
+        let host = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        assert!(core.apphost_replace_pending(), "precondition: an idle old-build server is pending");
+
+        // The daemon asks it to exit and brings up a replacement. Model the
+        // swap the pump performs (note_replace_request + set_apphost +
+        // clear_replace_state), but the replacement STILL reports another build
+        // (the service started a different binary). `set_apphost` is the swap
+        // that follows a replacement, so it records that a replacement happened.
+        core.note_replace_request();
+        core.set_apphost(Box::new(ReplaceTestHost::new(Some("0.0.0-other".to_string()), 11)));
+        core.clear_replace_state();
+
+        // The loop's gate must now be false: no more asks, no 1 s tick. On
+        // 4ef748d the build-check arm keeps this true, so the pump re-asks.
+        assert!(
+            !core.apphost_replace_pending(),
+            "a replacement that still reports another build must stop the replace loop; \
+             apphost_replace_pending() must be false so the pump does not ask again"
+        );
     }
 }

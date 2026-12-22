@@ -276,7 +276,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                         match other {
                             HostReq::Spawn { req_id, .. } | HostReq::Respawn { req_id, .. } => Some(HostEvt::SpawnFailed {
                                 req_id,
-                                error: "app server is exiting for a replacement; the launch is lost".to_string(),
+                                error: "the app server is being replaced after an update; try again in a moment".to_string(),
                             }),
                             _ => handle_req(&mut host, other),
                         }

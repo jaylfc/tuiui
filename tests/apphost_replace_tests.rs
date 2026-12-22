@@ -24,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -200,13 +200,17 @@ fn serve_idle_conn(mut s: UnixStream, build: Option<String>, sock: PathBuf) {
 /// `replaced: false`. Once the test flips `go_idle`, the next connection (or the
 /// held one) is told the app exited (`Gone`), `ReplaceIfIdle` is answered
 /// `replaced: true`, and the server exits + releases its socket so the daemon can
-/// spawn the current build. Each connection is served on its own thread.
+/// spawn the current build. If `vanish` is true the server instead removes its
+/// socket and closes WITHOUT answering `ReplaceIfIdle` (review 13436 item A).
+/// Each connection is served on its own thread.
+#[allow(clippy::too_many_arguments)]
 fn fake_busy_apphost(
     root: &Root,
     build: Option<String>,
     app_pid: u32,
     busy: Arc<AtomicBool>,
     go_idle: Arc<AtomicBool>,
+    vanish: Arc<AtomicBool>,
     hold: Duration,
 ) -> std::thread::JoinHandle<()> {
     let listener = bind_fake(root);
@@ -221,7 +225,8 @@ fn fake_busy_apphost(
             let sock = sock.clone();
             let busy = Arc::clone(&busy);
             let go_idle = Arc::clone(&go_idle);
-            std::thread::spawn(move || serve_busy_conn(s, build, app_pid, busy, go_idle, sock));
+            let vanish = Arc::clone(&vanish);
+            std::thread::spawn(move || serve_busy_conn(s, build, app_pid, busy, go_idle, vanish, sock));
         }
     })
 }
@@ -234,6 +239,7 @@ fn serve_busy_conn(
     app_pid: u32,
     busy: Arc<AtomicBool>,
     go_idle: Arc<AtomicBool>,
+    vanish: Arc<AtomicBool>,
     sock: PathBuf,
 ) {
     let roster_apps = if busy.load(Ordering::SeqCst) {
@@ -262,6 +268,13 @@ fn serve_busy_conn(
         }
         match recv::<HostReq, _>(&mut reader) {
             Ok(Some(HostReq::ReplaceIfIdle { req_id })) => {
+                if vanish.load(Ordering::SeqCst) {
+                    // Review 13436 item A: remove the socket and close WITHOUT
+                    // answering. The daemon must probe, see the socket gone, and
+                    // treat the server as exited.
+                    let _ = std::fs::remove_file(&sock);
+                    break;
+                }
                 if go_idle.load(Ordering::SeqCst) {
                     let _ = send(&mut s, &HostEvt::ReplaceResult { req_id, replaced: true, reason: None });
                     let _ = s.flush();
@@ -301,6 +314,69 @@ fn serve_busy_conn(
             Ok(None) => break,
             // A read timeout is NOT a disconnect: keep looping so the go_idle
             // flip is re-checked. Only a real EOF or closed peer ends it.
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// A fake app server that removes its socket and closes WITHOUT answering
+/// `ReplaceIfIdle` (review 13436 item A). The daemon's replace request gets no
+/// reply and the socket is gone, so the server must be treated as exited and
+/// brought up again; on 4ef748d the pump strands on the dead handle and apps
+/// cannot start until a reload. `requests` counts the requests the fake received
+/// so the test can assert the daemon asked exactly once.
+fn fake_socket_vanishing_apphost(
+    root: &Root,
+    build: String,
+    requests: Arc<AtomicU64>,
+    hold: Duration,
+) -> std::thread::JoinHandle<()> {
+    let listener = bind_fake(root);
+    let sock = root.apphost_sock();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + hold;
+        while Instant::now() < deadline {
+            let Ok((s, _)) = listener.accept() else {
+                break;
+            };
+            let build = build.clone();
+            let sock = sock.clone();
+            let requests = Arc::clone(&requests);
+            std::thread::spawn(move || serve_vanishing_conn(s, build, requests, sock));
+        }
+    })
+}
+
+/// Serve one connection of the vanishing fake: roster (the given build), then
+/// on `ReplaceIfIdle` count the request, remove the socket and close WITHOUT
+/// answering. `ListApps` gets an empty list; anything else is read until EOF.
+fn serve_vanishing_conn(mut s: UnixStream, build: String, requests: Arc<AtomicU64>, sock: PathBuf) {
+    let roster = HostEvt::Roster { apps: vec![], proto: 11, build: Some(build) };
+    if send(&mut s, &roster).is_err() {
+        return;
+    }
+    s.set_read_timeout(Some(Duration::from_millis(80))).ok();
+    let mut reader = BufReader::new(s.try_clone().unwrap());
+    let hold_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if Instant::now() > hold_deadline {
+            break;
+        }
+        match recv::<HostReq, _>(&mut reader) {
+            Ok(Some(HostReq::ReplaceIfIdle { .. })) => {
+                // Count, then vanish: no answer, socket removed. The daemon
+                // must treat the server as exited and bring up the current build.
+                requests.fetch_add(1, Ordering::SeqCst);
+                let _ = std::fs::remove_file(&sock);
+                break;
+            }
+            Ok(Some(HostReq::ListApps)) => {
+                let _ = send(&mut s, &HostEvt::AppList { apps: vec![] });
+                let _ = s.flush();
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => break,
         }
@@ -382,6 +458,7 @@ fn a_busy_other_build_server_keeps_its_app_across_a_reload() {
         app_pid,
         Arc::clone(&busy),
         Arc::clone(&go_idle),
+        Arc::new(AtomicBool::new(false)),
         Duration::from_secs(30),
     );
 
@@ -495,6 +572,7 @@ fn deferred_busy_server_is_replaced_once_idle_unattended() {
         app_pid,
         Arc::clone(&busy),
         Arc::clone(&go_idle),
+        Arc::new(AtomicBool::new(false)),
         Duration::from_secs(45),
     );
 
@@ -542,6 +620,7 @@ fn deferred_busy_server_is_replaced_once_idle_attached() {
         app_pid,
         Arc::clone(&busy),
         Arc::clone(&go_idle),
+        Arc::new(AtomicBool::new(false)),
         Duration::from_secs(45),
     );
 
@@ -591,3 +670,132 @@ fn deferred_busy_server_is_replaced_once_idle_attached() {
     // `client` moved into the drainer; joining closed the connection.
     drop(peer);
 }
+
+/// Review 13436 item A (STARTUP): a fake app server that answers nothing to
+/// `ReplaceIfIdle` and removes its socket. The daemon's startup replace gets no
+/// answer, so on 4ef748d `ensure_apphost` returns the DEAD handle and apps
+/// cannot start until a reload. With the fix the daemon probes the socket, sees
+/// it gone, treats the server as exited and brings up the current build, so a
+/// launch must succeed. RED on 4ef748d: the launch fails (no live apphost).
+#[test]
+fn a_startup_replace_with_no_answer_still_bring_up_the_current_build() {
+    let root = Root::new("vanish-startup");
+    let requests = Arc::new(AtomicU64::new(0));
+    // The fake keeps listening but its ReplaceIfIdle handler vanishes the socket
+    // without answering. It must outlive the startup replace so `start` succeeds.
+    let peer = fake_socket_vanishing_apphost(
+        &root,
+        "0.0.0-old".to_string(),
+        Arc::clone(&requests),
+        Duration::from_secs(30),
+    );
+
+    let out = root.run(&["start"]);
+    assert!(out.status.success(), "start: {out:?}");
+
+    // The daemon must have probed, seen the socket gone, and brought up the
+    // current build: a launch must reach a live app server.
+    let launch = root.run(&["launch", "--json", "sh", "-c", "sleep 60"]);
+    let mut alive = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(live) = root.live() {
+            if !live.is_empty() {
+                alive = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        alive,
+        "after a no-answer startup replace the daemon must bring up the current \
+         build and accept a launch; launch={}",
+        show(&launch)
+    );
+    drop(peer);
+}
+
+/// Review 13436 item A (DEFERRED): a no-answer replace reached through the
+/// deferred pump. The server is another build and BUSY at startup, so
+/// `ensure_apphost` keeps it (it answers `replaced: false`); the deferred pump
+/// asks later, and the server removes its socket and closes WITHOUT answering.
+/// The pump must probe the socket, see it gone, treat the server as exited and
+/// bring up the current build, so a launch must succeed. RED on 4ef748d: the
+/// pump strands on the dead handle and the launch fails.
+#[test]
+fn a_deferred_replace_with_no_answer_still_bring_up_the_current_build() {
+    let root = Root::new("vanish-deferred");
+    // A real `sleep` child stands in for the busy app the roster lists.
+    let mut app = Command::new("sleep")
+        .arg("120")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sleep child");
+    let app_pid = app.id();
+    let busy = Arc::new(AtomicBool::new(true));
+    let go_idle = Arc::new(AtomicBool::new(false));
+    let vanish = Arc::new(AtomicBool::new(false));
+    let peer = fake_busy_apphost(
+        &root,
+        Some("0.0.0-old".to_string()),
+        app_pid,
+        Arc::clone(&busy),
+        Arc::clone(&go_idle),
+        Arc::clone(&vanish),
+        Duration::from_secs(40),
+    );
+
+    let out = root.run(&["start"]);
+    assert!(out.status.success(), "start: {out:?}");
+    // Busy: the startup replace is refused, the old build is kept.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(apphost_build(&root).as_deref(), Some("0.0.0-old"));
+
+    // The app exits (busy -> idle) and the server will vanish without answering
+    // the pump's next request. Nobody is attached: the unattended tick pumps.
+    busy.store(false, Ordering::SeqCst);
+    go_idle.store(true, Ordering::SeqCst);
+    vanish.store(true, Ordering::SeqCst);
+    let _ = app.kill();
+    let _ = app.wait();
+
+    // The pump must probe, see the gone socket, and bring up the current build;
+    // then a launch must reach a live app server.
+    let current = env!("CARGO_PKG_VERSION");
+    let mut alive = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if apphost_build(&root).as_deref() == Some(current) {
+            alive = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        alive,
+        "after a no-answer deferred replace the daemon must bring up the current \
+         build; the apphost build never became the current one"
+    );
+    let launch = root.run(&["launch", "--json", "sh", "-c", "sleep 60"]);
+    let mut launched = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(live) = root.live() {
+            if !live.is_empty() {
+                launched = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        launched,
+        "after a no-answer deferred replace the daemon must accept a launch; \
+         launch={}",
+        show(&launch)
+    );
+    drop(peer);
+}
+

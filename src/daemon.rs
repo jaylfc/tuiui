@@ -86,8 +86,14 @@ pub fn run() -> std::io::Result<()> {
         Err(_) => cfg.headless_size(),
     };
     crate::dbg_log(&format!("daemon: provisional desktop {w}x{h}"));
-    let apphost = ensure_apphost()?;
+    let (apphost, replaced_at_startup) = ensure_apphost()?;
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
+    // tsk-b7wpsh review 13436 item B: the first replacement can also happen in
+    // `ensure_apphost()` above. Record it so a replacement that STILL reports
+    // another build does not start the replace loop.
+    if replaced_at_startup {
+        core.note_replace_attempted();
+    }
     // Reload the seat watch so a daemon restart does not lose the exit
     // counts, the give-up flag, or a pending restart (tsk-cednkh round-2
     // item 2). Only the daemon does this; in-process cores stay empty.
@@ -242,7 +248,11 @@ pub fn run() -> std::io::Result<()> {
 
 /// Ensure the apphost process is running and return a connected handle. Spawns
 /// `tuiui --apphost` (detached) if its socket is absent, then connects.
-fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
+/// Connect to the app server, replacing an idle old-build one (tsk-b7wpsh).
+/// Returns the app server handle and whether a replacement was performed this
+/// startup, so the caller can record the give-up flag (review 13436 item B:
+/// also when the first replacement happened in `ensure_apphost()`).
+fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
     use crate::protocol::apphost_socket_path;
     let path = apphost_socket_path();
     if UnixStream::connect(&path).is_err() {
@@ -288,16 +298,40 @@ fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
     // on the older build.
     if apphost_is_other_build(&remote)
         && remote.proto_version() >= crate::apphost::proto::REPLACE_IF_IDLE_PROTO
-        && remote.request_replace_if_idle(Duration::from_secs(2)) == Some(true)
     {
-        crate::dbg_log("daemon: app server of another build exited while idle; bringing up the current build");
-        // The old app server is exiting: wait for its socket to drop so the
-        // replacement cannot bind over a live listener, then bring up the
-        // current build (service-aware, never leaving two).
-        wait_for_socket_gone(&path);
-        return connect_after_replacement(&path);
+        // tsk-b7wpsh review 13436 item A: the answer decides what happens next.
+        // `Some(true)` (it exited) and `None` (a timeout or a lost reply, which
+        // may mean the server exited without answering) both go on to the
+        // bring-up; `Some(false)` (busy or refused) keeps the server. Before
+        // item A a `None` answer fell through to `Ok(remote)` and returned the
+        // dead handle, so apps could not start until a reload. Probe the socket
+        // on `None`: if it no longer accepts, the server has exited.
+        let answer = remote.request_replace_if_idle(Duration::from_secs(2));
+        let exited = match answer {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                if socket_accepts(&path) {
+                    false
+                } else {
+                    crate::dbg_log(
+                        "daemon: apphost startup replace: no answer and the socket is gone; \
+                         treating the old server as exited and bringing up the current build",
+                    );
+                    true
+                }
+            }
+        };
+        if exited {
+            crate::dbg_log("daemon: app server of another build exited while idle; bringing up the current build");
+            // The old app server is exiting: wait for its socket to drop so the
+            // replacement cannot bind over a live listener, then bring up the
+            // current build (service-aware, never leaving two).
+            wait_for_socket_gone(&path);
+            return connect_after_replacement(&path).map(|r| (r, true));
+        }
     }
-    Ok(remote)
+    Ok((remote, false))
 }
 
 /// Whether the connected app server runs a DIFFERENT build than this binary.
@@ -373,18 +407,50 @@ fn pump_apphost_replace(core: &mut SessionCore) -> bool {
     // first means an unanswered request (timeout, or a server that died before
     // replying) is not repeated every tick; the marker is set on `core` (not the
     // borrowed host), so the borrow from 1a has already ended.
+    // tsk-b7wpsh review 13436 item C: reap finished seats before the request, so
+    // an app that exited between `step_seat_watch()` / `reap_dead()` and here is
+    // handled (and restarted) once; `set_apphost` closes the exit window without
+    // `handle_seat_exit`, so a lost reap would strand the seat.
+    core.reap_dead();
+    // tsk-b7wpsh review 13436 item B: a replacement is being performed this
+    // daemon life. Set the flag BEFORE the request so even a failed bring-up
+    // cannot re-ask afterwards (the pump would loop about every backoff window).
+    core.note_replace_attempted();
     core.note_replace_request();
-    let exited = core.apphost_mut().request_replace_if_idle(Duration::from_secs(2)) == Some(true);
+    let answer = core.apphost_mut().request_replace_if_idle(Duration::from_secs(2));
+    let path = crate::protocol::apphost_socket_path();
+    let exited = match answer {
+        // It exited and asked us to bring up the replacement.
+        Some(true) => true,
+        // Busy or refused: the server is alive, keep it and retry after the
+        // backoff.
+        Some(false) => false,
+        // No answer (timeout or a lost reply). The server may have exited
+        // without answering (review 13436 item A): probe the socket, and if it
+        // no longer accepts, treat the server as exited and go on to the
+        // bring-up instead of stranding on a dead handle.
+        None => {
+            if socket_accepts(&path) {
+                false
+            } else {
+                crate::dbg_log(
+                    "daemon: deferred apphost replace: no answer and the socket is gone; \
+                     treating the old server as exited and bringing up the current build",
+                );
+                true
+            }
+        }
+    };
     if !exited {
-        // Not replaced: busy, refused, or the request went unanswered. Keep the
-        // backoff marker so the pump waits before asking again; the tick stays
-        // alive while another-build server is up (item 3), so the retry lands.
+        // Not replaced: busy, refused, or a live server that did not exit. Keep
+        // the backoff marker so the pump waits before asking again; the tick
+        // stays alive while another-build server is up (item 3), so the retry
+        // lands.
         return false;
     }
     // Phase 2: it is exiting. Wait for its socket to drop so the replacement
     // cannot bind over a live listener, then bring up the current build (service
     // aware, never leaving two).
-    let path = crate::protocol::apphost_socket_path();
     wait_for_socket_gone(&path);
     let replacement = match connect_after_replacement(&path) {
         Ok(r) => r,
@@ -440,6 +506,18 @@ fn wait_for_socket(path: &std::path::Path) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// tsk-b7wpsh review 13436 item A: whether the apphost socket still accepts a
+/// connection. The server.rs comment "the daemon also probes the socket, so a
+/// lost reply cannot strand it" describes this probe; before item A it did not
+/// exist. Used after a `ReplaceIfIdle` answer that is not `Some(false)` (a
+/// timeout or a lost reply): if the socket no longer accepts, the server has
+/// exited and the caller must go on to the bring-up instead of stranding on a
+/// dead handle. A connection that is accepted and immediately dropped is a live
+/// server, so it returns true.
+fn socket_accepts(path: &std::path::Path) -> bool {
+    UnixStream::connect(path).is_ok()
 }
 
 /// Serve one attached client until it detaches (socket closes) or asks to detach.
