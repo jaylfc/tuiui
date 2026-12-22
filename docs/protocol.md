@@ -495,6 +495,8 @@ except `tuiui view`, which renders full-screen in the current one.
   exits at once can vanish before it is seen); exit 2 on a usage error. It
   works with no client attached.
 - `tuiui ps --json`: list hosted apps.
+- `tuiui ps --watch --json`: the list as a live stream, see
+  [below](#live-list-tuiui-ps---watch---json).
 - `tuiui text <app> [--from N] [--count N]`: print an app's scrollback as text.
 - `tuiui capture <app> [--lines N] [--json]`: print the last N lines of an
   app's screen (default: the app's current rows), trailing blank lines
@@ -544,14 +546,15 @@ except `tuiui view`, which renders full-screen in the current one.
 - `tuiui kill-app <app|all>`: close one hosted app (`all` reaps exited apps).
 - `tuiui wait <app> --for STATE[,STATE...]|change [--after MS] [--timeout SECS] [--json]`:
   poll the app's agent state until a requested state is reached, print it,
-  and exit 0. `STATE` is one of `idle`, `blocked`, `working`, `exited`;
+  and exit 0. `STATE` is one of `idle`, `blocked`, `working`, `paused`,
+  `exited`; `paused` has no time, so `--after` never lets it through;
   `change` returns on any state transition. `--after MS` makes a state count
   only once its `state_since` (ms) is greater than MS, which avoids the
   stale-idle trap right after `tuiui send`; without it, a state that already
   holds returns at once. Exit 3 on timeout (default 600 s), exit 4 when the
   app exits (unless `exited` was asked for), exit 1 for no such app or no
   apphost, exit 2 on a usage error. Each poll opens a fresh short-lived
-  apphost connection; none is held open past the 3 s I/O bound. With
+  apphost connection; none is held open past 9 s (3 s without a byte). With
   `--json`, prints `{"app":N,"state":..,"state_since":N}`.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
@@ -602,6 +605,59 @@ unknown); and `waiting_for` is what a `waiting` session is waiting for, or
 `null`. Each row also carries `answers_unmatched`, the `tuiui launch --answer`
 rules that ended without matching (timed out or cancelled by the person), as a
 list of their TEXT; empty for every app that was not launched with `--answer`.
+
+`tool` is the coding tool in the app's terminal now, whether tuiui started it
+or a person typed its name into a shell: `claude`, `kilo`, `grok`,
+`antigravity`, `hermes`, `codex`, `cursor`, `opencode`, `pi`, `command-code`,
+`devin`, `muse-code`, `amp` or `copilot`, else `null`. It comes from the system
+(which program is in front in that terminal), never from screen text.
+`tool_pid` with `tool_started` names one run of it, and `tool_cwd` is its own
+working directory, while `cwd` stays the one the app started in. `started` is
+the start time of the app's own process, `null` once it has exited. Both start times are in the system's
+own unit: compare them for equality only. When the tool is stopped, e.g. with
+`Ctrl+Z`, `state` is `paused` and `state_since` 0. That 0 is no value for
+`wait --after`: text sent now reaches the shell or waits, so send nothing until
+the tool runs again. `state` is that of `tool`; it
+is known only for Claude Code, and `unknown` for every other running tool.
+
+Not seen: a tool on another machine or in a container that the terminal is
+connected to, one inside `tmux` or `screen`, one in the background, and one
+that runs under another name. Another program with exactly a tool's name counts
+as the tool. `app_title`, `label` and `name` end after 1 KB. Clients should
+accept new names and states.
+
+### Live list (`tuiui ps --watch --json`)
+
+One JSON object per line, until the app server ends or the reader closes the
+pipe:
+
+```
+{"event":"hello","proto":12,"mode":"poll","instance":DIR,"server":{"pid":410,"started":88123}}
+{"event":"app","app":{ ...one row of `ps --json`, without `args`... }}
+{"event":"ready"}
+{"event":"gone","id":3,"pid":4100,"started":90210}
+{"event":"ping"}
+{"event":"server_gone"}
+```
+
+- `hello` comes first: forget every row of that instance. `server` names one run
+  of the app server; app ids start from 1 again in the next.
+- `app` is always the whole row, new or changed, only without `args`: launch
+  arguments can hold secrets. After one line for every
+  present app comes `ready`.
+- `gone`: the app left the list. A tool that ends in a shell that stays open is
+  not `gone`: the row comes again with `tool` `null`.
+- `ping` comes after 20 seconds without another line.
+- `server_gone` is the last line, exit 5: start the command again. `tuiui
+  reload` does not end the stream.
+- Every field but `age_secs` counts as a change. Lines for a new title alone
+  come at most every 2 seconds per app.
+
+It looks once a second (`mode` is `poll`) and works with every app server that
+answers `ps`. Exit 1: no app server at the start, or it runs but gives no answer
+for 15 seconds. A reader that stops reading only holds up its own stream and gets
+the present state when it reads again. Exit 2: `--watch` without `--json`, or another argument. A state
+is information only: it approves nothing and does not prove who reported it.
 
 ### Input (`PROTO_VERSION` 12)
 

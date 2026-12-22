@@ -93,7 +93,7 @@ fn unknown(name: &str) -> Failure {
 /// error, because it would make a running seat look stopped.
 fn running() -> Result<Vec<AppListEntry>, String> {
     match query_app_list() {
-        Ok((_, apps)) => Ok(apps),
+        Ok(l) => Ok(l.apps),
         Err(e) if e.no_host() => Ok(Vec::new()),
         Err(e) => Err(bare(e.to_string())),
     }

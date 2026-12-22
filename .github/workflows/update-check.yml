@@ -1,0 +1,52 @@
+# A real update from the newest published release to this build and back, with
+# running apps, on throwaway machines. Three rounds, because the faults it
+# looks for are a matter of milliseconds. Runs when a PR changes the version.
+name: update-check
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - scripts/update_check.py
+      - .github/workflows/update-check.yml
+permissions:
+  contents: read
+concurrency:
+  group: update-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  update:
+    name: ${{ matrix.os }} round ${{ matrix.round }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        round: [1, 2, 3]
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --release --locked --target ${{ matrix.target }}
+          tar -C target/${{ matrix.target }}/release -czf "$RUNNER_TEMP/new.tar.gz" tuiui
+      - name: Update with running apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          new=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          old=$(gh release list --exclude-drafts --exclude-pre-releases -L 5 --json tagName --jq "[.[].tagName | select(. != \"v$new\")][0]")
+          test -n "$new" && test -n "$old"
+          echo "update from $old to $new"
+          gh release download "$old" -p "tuiui-${{ matrix.target }}.tar.gz" -O "$RUNNER_TEMP/old.tar.gz"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" -q install pyte==0.8.2
+          "$RUNNER_TEMP/venv/bin/python" scripts/update_check.py "$RUNNER_TEMP/old.tar.gz" "${old#v}" "$RUNNER_TEMP/new.tar.gz" "$new"
+      - name: Log
+        if: failure()
+        run: tail -n 200 ~/tuiui-debug.log
