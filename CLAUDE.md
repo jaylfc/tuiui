@@ -41,6 +41,11 @@ work. A guard step **fails the build if the release tag and `Cargo.toml`
 version disagree**, so a version-skewed release (which once shipped 0.2.3
 binaries under a `v0.2.4` tag → an in-app update loop) can't ship again.
 
+A PR that changes `Cargo.toml` also runs `.github/workflows/update-check.yml`:
+a real update from the newest published release to the PR's build and back, with
+running apps, three rounds on Linux and macOS (`scripts/update_check.py`). Do
+not merge a version bump while a round fails.
+
 The in-app updater (`update_command` in `session.rs`) has two channels, chosen
 by `config.update_branch`:
 - **main** — downloads the latest prebuilt release via `install.sh` (fast),
