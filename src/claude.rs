@@ -256,7 +256,8 @@ impl PendingRename {
                             w.done.store(true, SeqCst);
                             return;
                         }
-                        w.ready.store(s.status.as_deref() == Some("idle"), SeqCst);
+                        let state = crate::agentstate::state_of(Some(&s), true);
+                        w.ready.store(state == crate::agentstate::State::Idle, SeqCst);
                     }
                     None => {
                         w.ready.store(false, SeqCst);
