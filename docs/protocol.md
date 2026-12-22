@@ -699,19 +699,18 @@ the `Roster`, cut to that app, with the apphost's `proto`. The bridge sends
 | `Input` | the app only, at most 192 KiB + 12 bytes | dropped |
 | `Resize` | the app only, 2..=1000 cols, 1..=500 rows | dropped |
 | `Scroll` | the app only, `lines` clamped to +-10000 | dropped |
-| `Spawn`, `Kill`, `Respawn`, `SetMeta`, `Shutdown` | dropped | dropped |
+| `Spawn`, `Kill`, `Respawn`, `SetMeta`, `ReplaceIfIdle`, `Shutdown` | dropped | dropped |
 
 A request line over 16 MiB (`MAX_HOST_LINE`) ends the bridge.
 
-The apphost writes `Input` to the app's PTY with a blocking write while it holds
-the lock all apps share. An app that stops reading its input can therefore stall
-the apphost for every connection; the per-request limit does not prevent that
-over many requests. An interactive bridge should be given only to someone
-trusted with that.
+An app that stops reading its input holds up only itself: the apphost queues at
+most 1 MiB for it and drops the rest (section 13, `InputDone`). The bridge answers
+nothing itself, so a request it drops gets no reply. An apphost older than v12 has
+no queue: there such an app can stall every connection.
 
-**Events:** `Frame`, `Gone`, `Text` and `Respawned` pass for the granted app
-only; `Roster` and `AppList` are cut to it; `Spawned` and `SpawnFailed` are
-dropped.
+**Events:** `Frame`, `Gone`, `Text`, `Respawned` and `InputDone` pass for the
+granted app only; `Roster` and `AppList` are cut to it; `Spawned`, `SpawnFailed` and
+`ReplaceResult` are dropped.
 
 **Backpressure:** one thread reads the apphost into a queue and another writes
 stdout, so the apphost is always read. Only the newest unwritten `Frame` is

@@ -213,7 +213,7 @@ fn read_only_bridge_changes_nothing_and_shows_one_app() {
     let mut br = Bridge::start(&env, &["--app", &a.to_string(), "--read-only"]);
     br.expect("a frame", is_frame);
     for id in [a, b] {
-        br.send(&HostReq::Input { app: id, bytes: b"intruder\n".to_vec() });
+        br.send(&HostReq::Input { app: id, bytes: b"intruder\n".to_vec(), req_id: 0 });
         br.send(&HostReq::Resize { app: id, cols: 33, rows: 7 });
         br.send(&HostReq::Scroll { app: id, lines: 3 });
         br.send(&HostReq::SetMeta { app: id, meta: b"{}".to_vec() });
@@ -255,7 +255,7 @@ fn interactive_bridge_types_resizes_and_puts_the_size_back() {
     let was = env.settled("aaa");
     let mut br = Bridge::start(&env, &["--app", "aaa"]);
     br.expect("a frame", is_frame);
-    br.send(&HostReq::Input { app: a, bytes: b"typed-here\n".to_vec() });
+    br.send(&HostReq::Input { app: a, bytes: b"typed-here\n".to_vec(), req_id: 0 });
     poll("the input to reach the app", || env.text(a).contains("typed-here").then_some(()));
     br.send(&HostReq::Resize { app: a, cols: 41, rows: 11 });
     br.expect("a resized frame", |e| matches!(e, HostEvt::Frame { grid, .. } if grid.width() == 41 && grid.height() == 11));

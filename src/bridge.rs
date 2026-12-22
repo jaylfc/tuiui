@@ -12,7 +12,7 @@
 //! The bridge never waits for stdout while reading the apphost. Frames are
 //! drop-to-latest (see [`Outbox`]), so a slow link only slows itself.
 
-use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob};
+use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob, INPUT_REPLY_PROTO};
 use crate::protocol::{read_line_capped, MAX_HOST_LINE};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -80,7 +80,7 @@ fn filter_request(mut req: HostReq, app: u64, read_only: bool) -> Option<HostReq
         // The reply is cut to the granted app.
         HostReq::ListApps => true,
         HostReq::ReadText { app: a, .. } => *a == app,
-        HostReq::Input { app: a, bytes } => control(*a) && bytes.len() <= MAX_INPUT_BYTES,
+        HostReq::Input { app: a, bytes, .. } => control(*a) && bytes.len() <= MAX_INPUT_BYTES,
         HostReq::Resize { app: a, cols, rows } => {
             control(*a) && (2..=MAX_COLS).contains(cols) && (1..=MAX_ROWS).contains(rows)
         }
@@ -93,6 +93,7 @@ fn filter_request(mut req: HostReq, app: u64, read_only: bool) -> Option<HostReq
         | HostReq::Kill { .. }
         | HostReq::Respawn { .. }
         | HostReq::SetMeta { .. }
+        | HostReq::ReplaceIfIdle { .. }
         | HostReq::Shutdown => false,
     };
     keep.then_some(req)
@@ -104,6 +105,7 @@ fn filter_event(mut evt: HostEvt, app: u64) -> Option<HostEvt> {
         HostEvt::Frame { app: a, .. }
         | HostEvt::Gone { app: a, .. }
         | HostEvt::Text { app: a, .. }
+        | HostEvt::InputDone { app: a, .. }
         | HostEvt::Respawned { app: a, .. } => *a == app,
         HostEvt::Roster { apps, .. } => {
             apps.retain(|e| e.app == app);
@@ -113,15 +115,17 @@ fn filter_event(mut evt: HostEvt, app: u64) -> Option<HostEvt> {
             apps.retain(|e| e.app == app);
             true
         }
-        // Replies to `Spawn`, which is never forwarded.
-        HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. } => false,
+        // Replies to `Spawn` and `ReplaceIfIdle`, which are never forwarded.
+        HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. } | HostEvt::ReplaceResult { .. } => false,
     };
     keep.then_some(evt)
 }
 
 /// Events waiting for stdout. Only the newest `Frame` of an app is kept, and
 /// it takes its place at the END, so it stays in order with `Respawned` and
-/// `Gone`. Everything else queues in order.
+/// `Gone`. Only the newest `InputDone` nobody asked for (`req_id` 0) is kept
+/// too, or input to an app that is not reading would queue any number of them.
+/// Everything else queues in order.
 #[derive(Default)]
 struct Outbox {
     events: VecDeque<HostEvt>,
@@ -137,12 +141,16 @@ impl Outbox {
                 carry(old, &mut evt);
             }
         }
+        if unasked(&evt) {
+            self.events.retain(|e| !unasked(e));
+        }
         self.events.push_back(evt);
     }
 
     fn pop(&mut self) -> Option<HostEvt> {
         let evt = self.events.pop_front()?;
-        if matches!(evt, HostEvt::Text { .. } | HostEvt::AppList { .. }) {
+        let input = matches!(evt, HostEvt::InputDone { .. }) && !unasked(&evt);
+        if input || matches!(evt, HostEvt::Text { .. } | HostEvt::AppList { .. }) {
             self.owed = self.owed.saturating_sub(1);
         }
         Some(evt)
@@ -159,6 +167,11 @@ impl Outbox {
         let others = self.events.iter().filter(|e| !matches!(e, HostEvt::Frame { .. })).count();
         self.owed > MAX_WAITING || others > MAX_WAITING
     }
+}
+
+/// An `InputDone` for an `Input` without a `req_id`: a notice, not a reply.
+fn unasked(evt: &HostEvt) -> bool {
+    matches!(evt, HostEvt::InputDone { req_id: 0, .. })
 }
 
 /// Move into `new` what a `Frame` carries only once, from the unwritten `old`
@@ -460,6 +473,7 @@ fn read_stdin(
             let mut st = shared.lock();
             match &req {
                 HostReq::ReadText { .. } | HostReq::ListApps => st.outbox.expect_reply(),
+                HostReq::Input { req_id, .. } if *req_id != 0 && proto >= INPUT_REPLY_PROTO => st.outbox.expect_reply(),
                 HostReq::Resize { cols, rows, .. } => st.ask((*cols, *rows)),
                 _ => {}
             }
@@ -560,7 +574,7 @@ pub fn run(opts: BridgeOpts) -> std::io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apphost::proto::{ImgBlob, RosterEntry};
+    use crate::apphost::proto::{ImgBlob, InputOutcome, RosterEntry};
     use crate::apphost::AppListEntry;
     use crate::buffer::CellBuffer;
     use crate::kittygfx::Placement;
@@ -592,7 +606,7 @@ mod tests {
     fn requests(a: u64) -> Vec<HostReq> {
         let all = vec![
             HostReq::Spawn { req_id: 1, cmd: "sh".into(), args: vec![], cwd: None, cols: 80, rows: 24 },
-            HostReq::Input { app: a, bytes: vec![b'x'] },
+            HostReq::Input { app: a, bytes: vec![b'x'], req_id: 3 },
             HostReq::Resize { app: a, cols: 80, rows: 24 },
             HostReq::Scroll { app: a, lines: 3 },
             HostReq::SetMeta { app: a, meta: vec![1] },
@@ -602,6 +616,7 @@ mod tests {
             HostReq::Watch { apps: vec![a] },
             HostReq::ReadText { req_id: 1, app: a, from: 0, count: 10 },
             HostReq::Respawn { req_id: 1, app: a, cmd: None, args: None, cwd: None },
+            HostReq::ReplaceIfIdle { req_id: 1 },
         ];
         for r in &all {
             match r {
@@ -615,6 +630,7 @@ mod tests {
                 | HostReq::Shutdown
                 | HostReq::Watch { .. }
                 | HostReq::ReadText { .. }
+                | HostReq::ReplaceIfIdle { .. }
                 | HostReq::Respawn { .. } => {}
             }
         }
@@ -676,7 +692,7 @@ mod tests {
 
     #[test]
     fn request_filter_bounds_one_input() {
-        let input = |n| filter_request(HostReq::Input { app: 1, bytes: vec![b'a'; n] }, 1, false);
+        let input = |n| filter_request(HostReq::Input { app: 1, bytes: vec![b'a'; n], req_id: 0 }, 1, false);
         let max = crate::paste::MAX_PASTE_BYTES + 12;
         assert!(input(max).is_some(), "a full paste with its markers");
         assert!(input(max + 1).is_none());
@@ -704,6 +720,32 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_does_not_read_cannot_pile_up_input_answers() {
+        let done = |req_id, outcome| HostEvt::InputDone { req_id, app: 1, outcome };
+        let mut out = Outbox::default();
+        for _ in 0..1000 {
+            out.push(done(0, InputOutcome::Full));
+        }
+        out.push(done(0, InputOutcome::EnterHeld));
+        assert_eq!(out.events.len(), 1, "only the newest notice waits");
+        assert!(matches!(out.pop(), Some(HostEvt::InputDone { outcome: InputOutcome::EnterHeld, .. })));
+
+        // Asked-for answers are each kept, and hold stdin back while they are owed.
+        for _ in 0..=MAX_WAITING {
+            out.expect_reply();
+        }
+        assert!(out.is_full());
+        for id in 0..=MAX_WAITING as u64 {
+            out.push(done(id + 1, InputOutcome::Queued));
+        }
+        out.push(done(0, InputOutcome::Full));
+        assert_eq!(out.events.len(), MAX_WAITING + 2);
+        while out.pop().is_some() {}
+        assert_eq!(out.owed, 0, "a notice pays for no reply, each answer for one");
+        assert!(!out.is_full());
+    }
+
+    #[test]
     fn event_filter_passes_only_the_granted_app() {
         const APP: u64 = 7;
         for target in [APP, 8] {
@@ -715,9 +757,11 @@ mod tests {
                 HostEvt::Respawned { req_id: 0, app: target, pid: None },
                 HostEvt::Spawned { req_id: 1, app: target, pid: None },
                 HostEvt::SpawnFailed { req_id: 1, error: "no".into() },
+                HostEvt::ReplaceResult { req_id: 1, replaced: false, reason: None },
+                HostEvt::InputDone { req_id: 1, app: target, outcome: InputOutcome::Full },
             ];
             for evt in events {
-                let keep = own && !matches!(evt, HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. });
+                let keep = own && !matches!(evt, HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. } | HostEvt::ReplaceResult { .. });
                 let what = format!("{evt:?} app={target}");
                 assert_eq!(filter_event(evt, APP).is_some(), keep, "{what}");
             }
