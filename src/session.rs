@@ -4649,7 +4649,8 @@ or a remote-side error — its authorized_keys was left untouched)",
             let mut content = self.contents.get(&w.id)
                 .map(|c| c.render(self.apphost.as_ref(), cr.w, cr.h, Some(w.id) == focused))
                 .unwrap_or_else(|| crate::buffer::CellBuffer::new(cr.w, cr.h));
-            self.draw_input_notice(w.id, &mut content, cr.w, cr.h);
+            // The last row above the dock, if the window reaches below it.
+            self.draw_input_notice(w.id, &mut content, cr.w, cr.h.min(self.h - 1 - cr.y));
             layers.extend(render_window(w, &content, Some(w.id) == focused, self.cfg.window_shadows));
         }
 

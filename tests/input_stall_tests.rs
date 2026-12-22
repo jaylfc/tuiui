@@ -276,10 +276,12 @@ fn the_desktop_says_when_input_was_not_delivered() {
     assert!(!screen(&core).contains("Not delivered"), "{}", screen(&core));
 
     let expect = |core: &mut tuiui::session::SessionCore, text: &str| {
-        poll(text, || {
+        let until = Instant::now() + DEADLINE;
+        while !screen(core).contains(text) {
+            assert!(Instant::now() < until, "no {text:?} on the screen:\n{}", screen(core));
+            std::thread::sleep(Duration::from_millis(50));
             core.pump_app_events();
-            screen(core).contains(text).then_some(())
-        })
+        }
     };
     core.apply(ClientMsg::Key(vec![b'x'; 2000]));
     expect(&mut core, "Not delivered");
