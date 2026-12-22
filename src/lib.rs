@@ -57,6 +57,7 @@ pub mod agentstate;
 pub mod assistant;
 pub mod claude;
 pub mod viewer;
+pub mod bridge;
 pub mod pslist;
 pub mod target;
 pub mod capture;

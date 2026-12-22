@@ -241,6 +241,14 @@ fn run() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         },
+        // No `need_terminal()`: the bridge is a pipe, run with no TTY.
+        Some("bridge") => match tuiui::bridge::parse_args(&rest) {
+            Ok(opts) => std::process::exit(tuiui::bridge::run(opts)?),
+            Err(e) => {
+                eprintln!("tuiui bridge: {e}");
+                std::process::exit(2);
+            }
+        },
         Some("open") => match tuiui::open_mode::parse_mode(&with_cmd("open", &rest)) {
             Some((spawn, takeover)) => {
                 need_terminal();
