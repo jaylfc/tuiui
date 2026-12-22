@@ -685,7 +685,10 @@ run by a carrier that has already authenticated the person at the other end.
 starts it decides who may use it. The far end of stdin is untrusted. There is
 no desktop mode yet.
 
-The app is resolved like other commands (id or name). The first stdout line is
+`<app>` is an id or the exact launch name (`launch_name` in `tuiui ps --json`).
+Unlike other commands the bridge takes no current title and no prefix: when the
+granted app is not there, a carrier that connects again gets exit 1, not another
+app. Prefer the name: ids start from 1 again after an app server restart. The first stdout line is
 the `Roster`, cut to that app, with the apphost's `proto` and `build`. The bridge sends
 `Watch` for the app itself. It needs apphost protocol v3 or newer.
 
@@ -706,7 +709,8 @@ A request line over 16 MiB (`MAX_HOST_LINE`) ends the bridge.
 An app that stops reading its input holds up only itself: the apphost queues at
 most 1 MiB for it and drops the rest (section 13, `InputDone`). The bridge answers
 nothing itself, so a request it drops gets no reply. An apphost older than v12 has
-no queue: there such an app can stall every connection.
+no queue: there such an app would stall every connection, so the bridge exits 1
+with a message unless `--read-only` is given.
 
 **Events:** `Frame`, `Gone`, `Text`, `Respawned` and `InputDone` pass for the
 granted app only; `Roster` and `AppList` are cut to it; `Spawned`, `SpawnFailed` and

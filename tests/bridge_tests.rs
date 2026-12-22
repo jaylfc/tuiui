@@ -17,6 +17,14 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Env {
+        let env = Env::empty(tag);
+        let o = env.run(&["start"]);
+        assert!(o.status.success(), "start: {o:?}");
+        env
+    }
+
+    /// The private directories, with nothing running in them.
+    fn empty(tag: &str) -> Env {
         let user = format!("br{}{}", std::process::id(), tag);
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("bridge-{user}"));
         let _ = std::fs::remove_dir_all(&root);
@@ -27,10 +35,7 @@ impl Env {
         for d in ["home", "tmp", "inst"] {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let env = Env { root, user };
-        let o = env.run(&["start"]);
-        assert!(o.status.success(), "start: {o:?}");
-        env
+        Env { root, user }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -387,6 +392,44 @@ fn refuses_bad_arguments_and_unknown_apps() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(o.stdout.is_empty());
     assert!(String::from_utf8_lossy(&o.stderr).contains("no app 99999"));
+}
+
+/// The bridge is a boundary: when the granted app is not there, a gateway that
+/// connects again must not end up in another one with a similar name or title.
+#[test]
+fn a_name_is_the_exact_launch_name_and_never_a_guess() {
+    let env = Env::new("exact");
+    env.launch("dev-shell", "printf '\\033]0;dev\\007'; echo ready-D; exec sleep 60", "ready-D");
+    poll("the title", || (env.row("dev-shell")?["app_title"] == "dev").then_some(()));
+    for near in ["dev", "dev-", "DEV-SHELL"] {
+        let o = env.run(&["bridge", "--app", near]);
+        assert_eq!(o.status.code(), Some(1), "{near}: {o:?}");
+        assert!(o.stdout.is_empty(), "{near}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains(&format!("no app named {near}")), "{o:?}");
+    }
+    let mut br = Bridge::start(&env, &["--app", "dev-shell"]);
+    br.expect("a frame", is_frame);
+}
+
+/// An app server before v12 has no input queue: one app that is not reading
+/// would let the far end freeze every app. It gets no interactive bridge.
+#[test]
+fn an_app_server_without_input_queues_gets_no_interactive_bridge() {
+    let env = Env::empty("old");
+    let sock = env.root.join("inst").join("apphost.sock");
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let _ = c.unwrap().write_all(b"{\"Roster\":{\"apps\":[],\"proto\":11}}\n");
+        }
+    });
+    let o = env.run(&["bridge", "--app", "7"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--read-only works"), "{o:?}");
+    // Watching is not refused for its version: it gets as far as the app list.
+    let o = env.run(&["bridge", "--app", "7", "--read-only"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no app 7"), "{o:?}");
 }
 
 #[test]

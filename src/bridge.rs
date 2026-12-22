@@ -14,6 +14,7 @@
 
 use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob, INPUT_REPLY_PROTO};
 use crate::protocol::{read_line_capped, MAX_HOST_LINE};
+use crate::target::{resolve_app, AppRef, TargetError};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
@@ -24,8 +25,7 @@ use std::time::{Duration, Instant};
 /// hosts every other app, and a huge grid would exhaust its memory.
 const MAX_COLS: i32 = 1000;
 const MAX_ROWS: i32 = 500;
-/// Longest `Input`: a full paste with its markers. An apphost older than v12
-/// writes it to the PTY while it holds the lock every app shares.
+/// Longest `Input`: a full paste with its markers.
 const MAX_INPUT_BYTES: usize = crate::paste::MAX_PASTE_BYTES + 12;
 /// Largest scroll step either way (the emulator keeps 10k lines).
 const MAX_SCROLL: i32 = 10_000;
@@ -43,7 +43,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Parsed `tuiui bridge` arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeOpts {
-    /// The app target: an id or a name, resolved by `target::resolve_app`.
+    /// The granted app: an id, or its exact launch name. Never a title or a
+    /// prefix, which other commands accept: see [`granted_app`].
     pub app: String,
     pub read_only: bool,
 }
@@ -66,6 +67,14 @@ pub fn parse_args(args: &[String]) -> Result<BridgeOpts, String> {
         }
     }
     app.map(|app| BridgeOpts { app, read_only }).ok_or_else(|| USAGE.to_string())
+}
+
+/// The app a target grants. Whoever starts the bridge again after a lost link
+/// must not reach another app because the granted one is down, so only an id or
+/// the exact launch name counts.
+fn granted_app(target: &str, mut apps: Vec<AppRef>) -> Result<u64, TargetError> {
+    apps.retain(|a| a.launch_name == target);
+    resolve_app(target, &apps)
 }
 
 /// What a remote request becomes on the apphost socket: `None` = dropped.
@@ -327,6 +336,15 @@ fn attach(
         );
         return Ok(Err(1));
     }
+    // Without a queue per app, input to one that is not reading stalls every
+    // app, and the far end is untrusted.
+    if !opts.read_only && proto < INPUT_REPLY_PROTO {
+        eprintln!(
+            "tuiui bridge: the running app server speaks protocol v{proto}; typing through the bridge needs \
+             v{INPUT_REPLY_PROTO}+ (--read-only works; or restart the app server: this closes its apps)"
+        );
+        return Ok(Err(1));
+    }
     // The apphost streams every app until it reads our `Watch`, and never
     // resends an unchanged frame: keep what arrives before the app is known.
     let mut held = Vec::new();
@@ -342,7 +360,7 @@ fn attach(
                     _ => return busy(),
                 }
             };
-            match crate::target::resolve_app(&opts.app, &crate::pslist::app_targets(&apps)) {
+            match granted_app(&opts.app, crate::pslist::app_targets(&apps)) {
                 Ok(id) => id,
                 Err(e) => {
                     eprintln!("{e}");
@@ -476,7 +494,7 @@ fn read_stdin(
             let mut st = shared.lock();
             match &req {
                 HostReq::ReadText { .. } | HostReq::ListApps => st.outbox.expect_reply(),
-                HostReq::Input { req_id, .. } if *req_id != 0 && proto >= INPUT_REPLY_PROTO => st.outbox.expect_reply(),
+                HostReq::Input { req_id, .. } if *req_id != 0 => st.outbox.expect_reply(),
                 HostReq::Resize { cols, rows, .. } => st.ask((*cols, *rows)),
                 _ => {}
             }
