@@ -23,6 +23,7 @@ pub mod powermenu;
 pub mod confirmclose;
 pub mod launchwarn;
 pub mod input;
+pub mod inputnotice;
 pub mod session;
 pub mod config;
 pub mod system;

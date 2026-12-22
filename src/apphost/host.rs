@@ -1,8 +1,9 @@
+use crate::apphost::proto::InputOutcome;
 use crate::apphost::AppHost;
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
 use crate::ptyhost::AppInstance;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 /// Opaque handle to a hosted application. Stable for the app's lifetime; the
@@ -46,12 +47,14 @@ pub struct LocalAppHost {
     /// only when the app's entry is dropped. A `respawn` keeps the `AppId`, so
     /// this is how the daemon learns the run behind a window changed.
     respawns: HashMap<AppId, u64>,
+    /// Apps whose dropped input is in the log already (once per app).
+    full_logged: HashSet<AppId>,
     next: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
@@ -78,9 +81,20 @@ impl LocalAppHost {
         self.cmds.get(&id).map(|(c, a)| (c.as_str(), a.as_slice()))
     }
 
-    /// How many inputs for `id` were dropped because it was not reading.
-    pub fn input_dropped(&self, id: AppId) -> u64 {
-        self.apps.get(&id).map_or(0, |a| a.input_dropped())
+    /// Queue input for `id` and say what became of it. Never blocks.
+    pub fn try_input(&mut self, id: AppId, bytes: &[u8]) -> InputOutcome {
+        match self.apps.get_mut(&id) {
+            Some(app) if app.is_alive() => {
+                if app.write_input(bytes) {
+                    return InputOutcome::Queued;
+                }
+                if self.full_logged.insert(id) {
+                    crate::dbg_log(&format!("apphost: app {} is not reading its input; dropping new input for it (logged once)", id.0));
+                }
+                InputOutcome::Full
+            }
+            _ => InputOutcome::Gone,
+        }
     }
 
     /// The working directory the app was spawned in, if known.
@@ -211,9 +225,7 @@ impl AppHost for LocalAppHost {
     }
 
     fn input(&mut self, id: AppId, bytes: &[u8]) {
-        if let Some(app) = self.apps.get_mut(&id) {
-            app.write_input(bytes);
-        }
+        self.try_input(id, bytes);
     }
 
     fn resize(&mut self, id: AppId, cols: i32, rows: i32) {
@@ -298,6 +310,7 @@ impl AppHost for LocalAppHost {
             }
         }
         self.apps.remove(&id);
+        self.full_logged.remove(&id);
         self.meta.remove(&id);
         self.cmds.remove(&id);
         self.cwds.remove(&id);

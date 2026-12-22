@@ -342,7 +342,6 @@ mod tests {
             meta: Vec::new(),
             title: None,
             cwd: None,
-            input_dropped: 0,
         }
     }
 

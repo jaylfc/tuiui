@@ -38,7 +38,6 @@ struct PtyWriter {
     queue: std::sync::mpsc::Sender<Vec<u8>>,
     /// Bytes queued or being written.
     pending: Arc<std::sync::atomic::AtomicUsize>,
-    logged_drop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PtyWriter {
@@ -56,11 +55,11 @@ impl PtyWriter {
                 // count stays true until the clones are dropped.
                 let _ = pty.write_all(&bytes);
                 let _ = pty.flush();
-                burst_end = (bytes.len() > 1).then(Instant::now);
+                burst_end = (bytes[..] != b"\r"[..]).then(Instant::now);
                 left.fetch_sub(bytes.len(), std::sync::atomic::Ordering::Relaxed);
             }
         });
-        PtyWriter { queue, pending, logged_drop: Arc::default() }
+        PtyWriter { queue, pending }
     }
 
     /// Queue `bytes`. Never blocks, and never delivers part of a message.
@@ -71,12 +70,9 @@ impl PtyWriter {
         if n == 0 {
             return true;
         }
-        // Added before the check, so two callers cannot both pass it.
-        if self.pending.fetch_add(n, Relaxed) + n > MAX_PENDING_INPUT {
-            self.pending.fetch_sub(n, Relaxed);
-            if !self.logged_drop.swap(true, Relaxed) {
-                crate::dbg_log("pty: an app is not reading its input; dropping new input for it (logged once)");
-            }
+        // One step, so a message that is refused never takes room another needs.
+        let room = |p: usize| p.checked_add(n).filter(|p| *p <= MAX_PENDING_INPUT);
+        if self.pending.fetch_update(Relaxed, Relaxed, room).is_err() {
             return false;
         }
         let _ = self.queue.send(bytes);
@@ -208,8 +204,6 @@ pub struct AppInstance {
     term: Arc<Mutex<Term<PtyResponder>>>,
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: PtyWriter,
-    /// Calls to [`write_input`](Self::write_input) dropped over the bound.
-    input_dropped: u64,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     /// Kitty-graphics state captured from the child's output by the reader thread.
     graphics: Arc<Mutex<crate::kittygfx::GraphicsState>>,
@@ -349,7 +343,7 @@ impl AppInstance {
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, input_dropped: 0, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
+        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
     }
 
     /// Bell rings since the last call (drained).
@@ -477,21 +471,15 @@ impl AppInstance {
 
     /// Forward raw input bytes to the child. Any keystroke snaps the view back
     /// to the live bottom of the buffer (like a real terminal), so typing while
-    /// scrolled back doesn't leave you reading stale output.
-    pub fn write_input(&mut self, bytes: &[u8]) {
+    /// scrolled back doesn't leave you reading stale output. False when the
+    /// input was dropped because the app is not reading and its queue is full.
+    pub fn write_input(&mut self, bytes: &[u8]) -> bool {
         if !bytes.is_empty() {
             if let Ok(mut t) = self.term.lock() {
                 t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
             }
         }
-        if !self.writer.push(bytes.to_vec()) {
-            self.input_dropped += 1;
-        }
-    }
-
-    /// How many inputs were dropped because the app was not reading.
-    pub fn input_dropped(&self) -> u64 {
-        self.input_dropped
+        self.writer.push(bytes.to_vec())
     }
 
     /// Scroll the scrollback view by `lines` (positive = back into history).

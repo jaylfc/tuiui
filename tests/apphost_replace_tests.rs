@@ -304,7 +304,6 @@ fn serve_busy_conn(
                         meta: vec![],
                         title: None,
                         cwd: None,
-                        input_dropped: 0,
                     }]
                 } else {
                     vec![]
@@ -1043,7 +1042,6 @@ fn serve_busy_then_adopt_conn(
                         meta: vec![],
                         title: None,
                         cwd: None,
-                        input_dropped: 0,
                     }]
                 } else {
                     vec![]

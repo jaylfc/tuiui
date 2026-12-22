@@ -10,7 +10,7 @@
 //! second connection queued behind the attached daemon forever (so `tuiui ps`
 //! hung while a desktop was attached).
 
-use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry, MAX_READ_LINES};
+use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, InputOutcome, RosterEntry, MAX_READ_LINES};
 use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
 use crate::rebind::RebindListener;
@@ -154,6 +154,9 @@ struct ConnState {
     /// Apps this connection has been streaming (so it can be told `Gone` even
     /// when another connection's thread reaped the app first).
     known: HashSet<AppId>,
+    /// Apps that did not get text this connection sent, with the respawn count
+    /// at that time (a new program never saw the text). See [`input`].
+    text_lost: HashMap<AppId, u64>,
     /// `Some` once the frontend sent `Watch`: only these apps get frames, and
     /// the connection is a viewer (never takes bells / clipboard stores).
     watch: Option<HashSet<u64>>,
@@ -173,6 +176,7 @@ impl ConnState {
         self.clip_seen.remove(&id);
         self.respawn_seen.remove(&id);
         self.known.remove(&id);
+        self.text_lost.remove(&id);
     }
 
     fn watches(&self, id: AppId) -> bool {
@@ -270,6 +274,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     }
                     None
                 }
+                HostReq::Input { app, bytes, req_id } => input(&mut lock(local), &mut st, AppId(app), &bytes, req_id),
                 other => {
                     // tsk-b7wpsh review item 5: `replace_if_idle` sets the
                     // shutdown flag under the host lock on ITS connection, but
@@ -317,6 +322,32 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     }
 }
 
+/// Pass input on to an app and answer its sender (see `HostEvt::InputDone`).
+///
+/// When text was dropped, the Enter that follows it would submit whatever the
+/// app had before, so the next Enter from the same connection is held back once.
+/// Longer text that does arrive lifts that: the Enter then belongs to it.
+fn input(host: &mut LocalAppHost, st: &mut ConnState, id: AppId, bytes: &[u8], req_id: u64) -> Option<HostEvt> {
+    let run = host.respawn_total(id);
+    let enter = bytes == b"\r";
+    let outcome = if enter && host.is_alive(id) && st.text_lost.remove(&id) == Some(run) {
+        InputOutcome::EnterHeld
+    } else {
+        let outcome = host.try_input(id, bytes);
+        let mouse = bytes.starts_with(b"\x1b[<") || bytes.starts_with(b"\x1b[M");
+        // Other escape sequences are keys such as an arrow, not text.
+        let text = bytes.len() > 1 && (bytes[0] != 0x1b || bytes.starts_with(b"\x1b[200~"));
+        if outcome == InputOutcome::Full && !enter && !mouse {
+            st.text_lost.insert(id, run);
+        } else if outcome == InputOutcome::Queued && text {
+            st.text_lost.remove(&id);
+        }
+        outcome
+    };
+    let lost = matches!(outcome, InputOutcome::Full | InputOutcome::EnterHeld);
+    (req_id != 0 || lost).then_some(HostEvt::InputDone { req_id, app: id.0, outcome })
+}
+
 /// Apply one (non-Shutdown/Watch) request to the host; returns the reply, if any.
 fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
     match req {
@@ -326,10 +357,6 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
                 Ok(id) => HostEvt::Spawned { req_id, app: id.0, pid: host.pid(id) },
                 Err(e) => HostEvt::SpawnFailed { req_id, error: e.to_string() },
             })
-        }
-        HostReq::Input { app, bytes } => {
-            host.input(AppId(app), &bytes);
-            None
         }
         HostReq::Resize { app, cols, rows } => {
             host.resize(AppId(app), cols, rows);
@@ -361,7 +388,7 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
         }
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),
         // Handled by the caller (they touch connection / process state).
-        HostReq::Shutdown | HostReq::Watch { .. } => None,
+        HostReq::Shutdown | HostReq::Watch { .. } | HostReq::Input { .. } => None,
         // Handled by the caller: it decides under the host lock whether to exit
         // (tsk-b7wpsh), which this generic path cannot do.
         HostReq::ReplaceIfIdle { .. } => None,
@@ -391,7 +418,6 @@ fn list_apps(host: &mut LocalAppHost) -> Vec<AppListEntry> {
             meta: host.meta(id).unwrap_or_default(),
             title: AppHost::title(host, id),
             cwd: host.cwd(id).map(str::to_string),
-            input_dropped: host.input_dropped(id),
         });
     }
     apps.sort_by_key(|a| a.app);

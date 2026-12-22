@@ -188,7 +188,6 @@ mod tests {
             meta: meta.as_bytes().to_vec(),
             title: title.map(str::to_string),
             cwd: Some("/work/x".into()),
-            input_dropped: 0,
         }
     }
 

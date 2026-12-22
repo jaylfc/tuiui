@@ -119,6 +119,10 @@ pub trait AppHost: Send {
     /// The app's latest OSC-52 clipboard store, if any (drained; default none).
     fn take_clipboard(&mut self, _id: AppId) -> Option<String> { None }
 
+    /// The latest input the app did not get (`Full` or `EnterHeld`) since the
+    /// last call (drained; default none).
+    fn take_input_refused(&mut self, _id: AppId) -> Option<crate::apphost::proto::InputOutcome> { None }
+
     /// Whether the app's child was replaced in place (`respawn`) since the last
     /// call (drained; default false). The daemon reads this to end the window's
     /// pending `--answer` rules and note a new seat start when the app it stands

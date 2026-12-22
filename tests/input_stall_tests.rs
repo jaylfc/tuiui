@@ -111,9 +111,9 @@ fn an_app_that_never_reads_stalls_only_itself() {
     let mut r = c.try_clone().expect("clone the socket");
     std::thread::spawn(move || std::io::copy(&mut r, &mut std::io::sink()));
     let paste = vec![b'a'; tuiui::paste::MAX_PASTE_BYTES];
-    send(&mut c, &HostReq::Input { app: stuck, bytes: paste }).expect("send the paste");
+    send(&mut c, &HostReq::Input { app: stuck, bytes: paste, req_id: 0 }).expect("send the paste");
     // Same connection, so it is applied after the paste.
-    send(&mut c, &HostReq::Input { app: other, bytes: b"still-alive\n".to_vec() }).expect("send to the other app");
+    send(&mut c, &HostReq::Input { app: other, bytes: b"still-alive\n".to_vec(), req_id: 0 }).expect("send to the other app");
 
     poll("the other app to get its input", || env.text(other).contains("still-alive").then_some(()));
     let o = env.run(&["ps"]);
@@ -123,10 +123,10 @@ fn an_app_that_never_reads_stalls_only_itself() {
     let (full, full_pid) = env.launch("full", "stty raw -echo; echo ready; exec sleep 300");
     let _full = EndOnFailure(full_pid);
     for _ in 0..16 {
-        send(&mut c, &HostReq::Input { app: full, bytes: vec![b'a'; 65536] }).expect("fill the queue");
+        send(&mut c, &HostReq::Input { app: full, bytes: vec![b'a'; 65536], req_id: 0 }).expect("fill the queue");
     }
     // Same connection and in order, so once this shows the queue is full.
-    send(&mut c, &HostReq::Input { app: other, bytes: b"queue-full\n".to_vec() }).expect("send to the other app");
+    send(&mut c, &HostReq::Input { app: other, bytes: b"queue-full\n".to_vec(), req_id: 0 }).expect("send to the other app");
     poll("the queue to be full", || env.text(other).contains("queue-full").then_some(()));
     let o = env.run(&["send", "full", "--json", "--enter", "hello"]);
     let err = String::from_utf8_lossy(&o.stderr);
