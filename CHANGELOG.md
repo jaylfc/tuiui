@@ -6,6 +6,21 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+- **`tuiui ps --watch --json`: the app list as a live stream.** Why: a program that shows your running sessions somewhere else had to ask again and again. What: it prints every app, then one JSON line for each change (new, changed, gone), and says so when the app server ends. How: run `tuiui ps --watch --json`; the lines are described in `docs/protocol.md`. It is a command for scripts, so there is no key or setting for it.
+- **`tuiui ps --json` names the coding tool in each terminal, also one you typed into a shell yourself.** New fields: `tool` (14 known tools, else `null`), `tool_pid`, `tool_started`, `tool_cwd` (the tool's own folder) and `started`.
+  - **How it knows:** it asks the system which program is in front in that terminal, also under `node`, `python` or a wrapper script. It never reads the screen.
+  - **New state `paused`:** a tool stopped with `Ctrl+Z` keeps its name and is `paused` until you type `fg`. `tuiui wait <app> --for paused` waits for it.
+  - **Upgrade:** nothing to restart, it works with the app server you are running. A script that lists every possible `state` should accept `paused`.
+  - **Rollback:** reinstall the previous version; the fields and `--watch` are gone, nothing is stored.
+  - **Limitations:** not seen are tools on another machine or in a container the terminal is connected to, inside `tmux` or `screen`, in the background, or under another name. The state is known for Claude Code only; other tools are `unknown` while they run.
+
+### Changed
+- **`state` in `tuiui ps --json` and `tuiui wait` belongs to the tool in front.** With another coding tool in front of a Claude Code session in the same terminal it is now `unknown`; it was the state of that Claude session.
+
+### Fixed
+- **A session file left behind by an earlier Claude Code no longer gives its state or name to another program (Linux).** After a crash the file stays, and the system can give its process number to something else. tuiui now also compares the start time. Nothing to set; rollback: reinstall the previous version. On macOS only the process number is compared, as before.
+
 ## [0.3.1] - 2026-12-22
 
 A fix release: the five steps that 0.3.0 asked you to do by hand are gone, and an app that hangs no longer freezes the others.

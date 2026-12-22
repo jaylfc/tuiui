@@ -27,12 +27,13 @@ tuiui msg '{"Launch":{"name":"btop","command":"btop","args":[]}}'
 Reading and typing into running apps (`<app>` is an id, a `launch_name` or a
 `name` from `tuiui ps --json`; the launch name never changes):
 
-- `tuiui ps --json`                  list hosted apps (id, name, cmd, cwd, state, ...)
+- `tuiui ps --json`                  list hosted apps (id, name, cmd, cwd, tool, state, ...)
+- `tuiui ps --watch --json`          the same, then one line per change, until stopped
 - `tuiui capture <app> [--lines N]`  print the last N lines of an app's screen
 - `tuiui text <app> [--from N] [--count N]`  read an app's scrollback as text
 - `tuiui send <app> [--enter] <text>`  type text into an app
   (`--keys` reads key names like `C-c Up Enter`)
-- `tuiui wait <app> --for idle|blocked|working|exited|change`  wait for a
+- `tuiui wait <app> --for idle|blocked|working|paused|exited|change`  wait for a
   Claude Code app's state (exit 0 reached, 3 timeout, 4 app exited)
 - `tuiui restart <app> [-- <cmd> [args...]]`  replace the program in an
   app's pane, keeping its window
