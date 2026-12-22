@@ -76,7 +76,10 @@ impl Env {
     }
 
     fn watch(&self) -> Stream {
-        let mut child = self.cmd(&["ps", "--watch", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+        Self::read(self.cmd(&["ps", "--watch", "--json"]).stdout(Stdio::piped()).spawn().unwrap())
+    }
+
+    fn read(mut child: Child) -> Stream {
         let out = BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = channel();
         std::thread::spawn(move || {
@@ -133,6 +136,23 @@ impl Drop for Stream {
 fn kill(row: &Value, signal: &str) {
     let ok = Command::new("kill").args([signal, &row["tool_pid"].to_string()]).status().unwrap().success();
     assert!(ok, "kill {signal} {row}");
+}
+
+/// An app server that is stopped, and runs again when this is dropped.
+struct Silent(String);
+
+impl Silent {
+    fn new(hello: &Value) -> Silent {
+        let pid = hello["server"]["pid"].to_string();
+        assert!(Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
+        Silent(pid)
+    }
+}
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").args(["-CONT", &self.0]).status();
+    }
 }
 
 /// A tool typed by hand into a plain shell appears, follows `Ctrl+Z` and `fg`,
@@ -207,6 +227,69 @@ fn apps_and_the_app_server_leave_with_a_line() {
     let out = e.cmd(&["ps", "--watch", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "no app server at the start: {out:?}");
     assert!(out.stdout.is_empty());
+}
+
+/// An app server that gives no answer for a while is waited for; one that stays
+/// silent ends the stream with exit 1, and is not called gone.
+#[test]
+fn a_silent_app_server_is_waited_for_then_given_up() {
+    let e = Env::new("silent");
+    let mut s = e.watch();
+    let hello = s.until("hello", |v| v["event"] == "hello");
+    s.until("ready", |v| v["event"] == "ready");
+
+    let silent = Silent::new(&hello);
+    std::thread::sleep(Duration::from_secs(5));
+    drop(silent);
+    let app = e.shell();
+    s.until("the shell", |v| v["event"] == "app" && v["app"]["id"].to_string() == app);
+
+    let _silent = Silent::new(&hello);
+    let end = Instant::now() + 2 * LONG;
+    let code = loop {
+        if let Some(status) = s.child.try_wait().unwrap() {
+            break status.code();
+        }
+        assert!(Instant::now() < end, "still waiting for a silent app server");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(code, Some(1));
+    let rest: Vec<_> = s.lines.iter().filter(|v| v["event"] != "ping").collect();
+    assert!(!rest.iter().any(|v| v["event"] == "server_gone"), "{rest:?}");
+}
+
+/// A reader that stops reading holds up nobody else, and gets the present state
+/// when it reads again. Its pause does not count as silence of the app server.
+#[test]
+fn a_reader_that_stops_holds_up_only_itself() {
+    let e = Env::new("reader");
+    let app = e.shell();
+    // More than a pipe holds, so that the first list already blocks.
+    let pad = "x".repeat(12 * 1024);
+    for i in 0..8 {
+        let name = format!("pad{i}");
+        let out = e.cmd(&["launch", "--json", "--name", &name, "sh", "-c", "read -r l", &pad]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let mut child = e.cmd(&["ps", "--watch", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(16));
+    assert!(child.try_wait().unwrap().is_none(), "it waits for its reader");
+    let list = e.json(&["ps", "--json"]);
+    assert_eq!(list["apps"].as_array().unwrap().len(), 9, "others are served");
+    assert!(e.cmd(&["kill-app", &app]).output().unwrap().status.success());
+
+    // The app server is slow just as the reader is back.
+    let silent = Silent::new(&serde_json::json!({ "server": { "pid": server_pid(&e) } }));
+    let s = Env::read(child);
+    s.until("ready", |v| v["event"] == "ready");
+    std::thread::sleep(Duration::from_secs(5));
+    drop(silent);
+    s.until("gone", |v| v["event"] == "gone" && v["id"].to_string() == app);
+}
+
+/// The app server's pid, from a watch of its own.
+fn server_pid(e: &Env) -> u64 {
+    e.watch().until("hello", |v| v["event"] == "hello")["server"]["pid"].as_u64().unwrap()
 }
 
 #[test]

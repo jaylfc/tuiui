@@ -646,7 +646,8 @@ pipe:
 
 It looks once a second (`mode` is `poll`) and works with every app server that
 answers `ps`. Exit 1: no app server at the start, or it runs but gives no answer
-for 15 seconds. Exit 2: `--watch` without `--json`, or another argument. A state
+for 15 seconds. A reader that stops reading only holds up its own stream and gets
+the present state when it reads again. Exit 2: `--watch` without `--json`, or another argument. A state
 is information only: it approves nothing and does not prove who reported it.
 
 ### Input (`PROTO_VERSION` 12)

@@ -1287,7 +1287,6 @@ fn ps_watch() -> std::io::Result<()> {
     let mut watch = Watch::default();
     let mut ready = false;
     let mut last_line = Instant::now();
-    let mut last_answer = Instant::now();
     let mut probe = tuiui::pslist::Probe::new();
     let mut scanned = Instant::now();
     let mut sign: Option<Vec<_>> = None;
@@ -1321,6 +1320,9 @@ fn ps_watch() -> std::io::Result<()> {
             last_line = Instant::now();
         }
 
+        // From here, not from the last answer: a reader that paused has held up
+        // the lines above, which says nothing about the app server.
+        let asked = Instant::now();
         list = loop {
             std::thread::sleep(EVERY);
             let runs = || server.pid.and_then(tuiui::procs::proc).is_some_and(|p| Some(p.started) == server.started && !p.zombie);
@@ -1329,14 +1331,16 @@ fn ps_watch() -> std::io::Result<()> {
                 // Another app server answers: the apps of ours are gone.
                 Ok(_) => {}
                 // It is only slow, or its socket is being put back.
-                Err(_) if runs() && last_answer.elapsed() < PATIENCE => continue,
-                Err(e) if runs() => return Err(list_error(e)),
+                Err(_) if runs() && asked.elapsed() < PATIENCE => continue,
+                Err(_) if runs() => {
+                    eprintln!("tuiui: the app server runs, but gave no answer for {} seconds", PATIENCE.as_secs());
+                    std::process::exit(1);
+                }
                 Err(_) => {}
             }
             put(&Event::ServerGone)?;
             std::process::exit(5);
         };
-        last_answer = Instant::now();
     }
 }
 
