@@ -309,8 +309,8 @@ fn attach(
         eprintln!("{}", crate::pslist::BUSY_HINT);
         Ok(Err(1))
     };
-    let (proto, roster) = match recv::<HostEvt, _>(r) {
-        Ok(Some(HostEvt::Roster { apps, proto })) => (proto, apps),
+    let (proto, build, roster) = match recv::<HostEvt, _>(r) {
+        Ok(Some(HostEvt::Roster { apps, proto, build })) => (proto, build, apps),
         Ok(_) => {
             eprintln!("tuiui bridge: unexpected first message from the apphost");
             return Ok(Err(1));
@@ -354,7 +354,7 @@ fn attach(
     }
     send(w, &HostReq::Watch { apps: vec![app] })?;
     let mut state = State::default();
-    state.admit(HostEvt::Roster { apps: roster, proto }, app);
+    state.admit(HostEvt::Roster { apps: roster, proto, build }, app);
     for evt in held {
         state.admit(evt, app);
     }
@@ -771,10 +771,11 @@ mod tests {
     #[test]
     fn event_filter_cuts_roster_and_app_list() {
         let entry = |app| RosterEntry { app, meta: vec![], pid: None };
-        match filter_event(HostEvt::Roster { apps: vec![entry(8), entry(7), entry(9)], proto: 10 }, 7) {
-            Some(HostEvt::Roster { apps, proto }) => {
+        match filter_event(HostEvt::Roster { apps: vec![entry(8), entry(7), entry(9)], proto: 10, build: Some("1.2.3".into()) }, 7) {
+            Some(HostEvt::Roster { apps, proto, build }) => {
                 assert_eq!(apps.iter().map(|a| a.app).collect::<Vec<_>>(), [7]);
                 assert_eq!(proto, 10);
+                assert_eq!(build.as_deref(), Some("1.2.3"));
             }
             other => panic!("{other:?}"),
         }

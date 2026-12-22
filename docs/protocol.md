@@ -686,7 +686,7 @@ starts it decides who may use it. The far end of stdin is untrusted. There is
 no desktop mode yet.
 
 The app is resolved like other commands (id or name). The first stdout line is
-the `Roster`, cut to that app, with the apphost's `proto`. The bridge sends
+the `Roster`, cut to that app, with the apphost's `proto` and `build`. The bridge sends
 `Watch` for the app itself. It needs apphost protocol v3 or newer.
 
 **Requests** (default deny; a line that does not parse is dropped):

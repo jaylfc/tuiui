@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use tuiui::apphost::proto::{HostEvt, HostReq};
+use tuiui::apphost::proto::{HostEvt, HostReq, InputOutcome};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -177,10 +177,11 @@ impl Bridge {
                 HostEvt::Frame { app, .. }
                 | HostEvt::Gone { app, .. }
                 | HostEvt::Text { app, .. }
+                | HostEvt::InputDone { app, .. }
                 | HostEvt::Respawned { app, .. } => vec![app],
                 HostEvt::Roster { apps, .. } => apps.iter().map(|a| a.app).collect(),
                 HostEvt::AppList { apps } => apps.iter().map(|a| a.app).collect(),
-                other @ (HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. }) => panic!("leaked {other:?}"),
+                other @ (HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. } | HostEvt::ReplaceResult { .. }) => panic!("leaked {other:?}"),
             };
             assert!(ids.iter().all(|i| *i == app), "a line names another app than {app}: {ids:?}");
         }
@@ -225,6 +226,7 @@ fn read_only_bridge_changes_nothing_and_shows_one_app() {
     br.send(&HostReq::ListApps);
     br.send(&HostReq::ReadText { req_id: 98, app: b, from: 0, count: 50 });
     br.send_line("this is not a request");
+    br.send(&HostReq::ReplaceIfIdle { req_id: 5 });
     br.send(&HostReq::Shutdown);
     // The requests were processed, not just late: they are applied in order, so
     // this reply comes after all of them; a second one comes a tick later.
@@ -270,6 +272,33 @@ fn interactive_bridge_types_resizes_and_puts_the_size_back() {
 }
 
 #[test]
+fn the_far_end_learns_that_its_input_was_not_delivered() {
+    let env = Env::new("lost");
+    let a = env.launch("aaa", "stty raw -echo; echo ready-A; exec sleep 60", "ready-A");
+    let b = env.launch("bbb", "echo ready-B; exec cat", "ready-B");
+    let mut br = Bridge::start(&env, &["--app", "aaa"]);
+    br.expect("a frame", is_frame);
+    let answer = |br: &mut Bridge, id: u64, bytes: Vec<u8>| {
+        br.send(&HostReq::Input { app: a, bytes, req_id: id });
+        match br.expect("the answer", |e| matches!(e, HostEvt::InputDone { req_id, .. } if *req_id == id)) {
+            HostEvt::InputDone { outcome, .. } => outcome,
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(answer(&mut br, 1, vec![b'x'; 150_000]), InputOutcome::Queued);
+    let full = (2..20).find(|id| answer(&mut br, *id, vec![b'x'; 150_000]) == InputOutcome::Full);
+    assert!(full.is_some(), "the queue never filled");
+    assert_eq!(answer(&mut br, 20, b"\r".to_vec()), InputOutcome::EnterHeld);
+    // Without a `req_id` the far end is told too.
+    br.send(&HostReq::Input { app: a, bytes: vec![b'x'; 150_000], req_id: 0 });
+    br.expect("the notice", |e| matches!(e, HostEvt::InputDone { req_id: 0, outcome: InputOutcome::Full, .. }));
+    br.assert_only(a);
+    // Only that app waits.
+    assert!(env.run(&["send", "bbb", "--enter", "still-here"]).status.success());
+    poll("the other app to read", || env.text(b).contains("still-here").then_some(()));
+}
+
+#[test]
 fn a_static_app_is_shown_by_name_and_by_id() {
     let env = Env::new("st");
     let b = env.launch("bbb", "echo ready-B; exec sleep 60", "ready-B");
@@ -279,7 +308,7 @@ fn a_static_app_is_shown_by_name_and_by_id() {
     for target in ["aaa".to_string(), a.to_string()] {
         let mut br = Bridge::start(&env, &["--app", &target]);
         match br.expect("the first line", |_| true) {
-            HostEvt::Roster { apps, proto } => {
+            HostEvt::Roster { apps, proto, .. } => {
                 assert_eq!(apps.iter().map(|x| x.app).collect::<Vec<_>>(), [a], "{target}");
                 assert!(proto >= 3);
             }
