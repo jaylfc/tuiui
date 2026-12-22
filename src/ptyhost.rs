@@ -19,6 +19,58 @@ const DEFAULT_FG: Rgba = Rgba { r: 200, g: 208, b: 220, a: 255 };
 // cells blend seamlessly into the window rather than showing a mismatched fill.
 const DEFAULT_BG: Rgba = Rgba { r: 17, g: 20, b: 29, a: 255 };
 
+/// Most input bytes waiting for one app that is not reading them. Over it, new
+/// input is dropped whole. Room for several full pastes.
+const MAX_PENDING_INPUT: usize = 1 << 20;
+
+/// Input on its way to one app. A PTY write blocks for as long as the app does
+/// not read, and callers hold a lock (the host's, which every app shares, or
+/// the emulator's), so they only queue; a thread per app does the writing. The
+/// thread ends, and closes its side of the PTY, once every clone is dropped.
+#[derive(Clone)]
+struct PtyWriter {
+    queue: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Bytes queued or being written.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    logged_drop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PtyWriter {
+    fn new(mut pty: Box<dyn Write + Send>) -> PtyWriter {
+        let (queue, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let left = pending.clone();
+        std::thread::spawn(move || {
+            for bytes in rx {
+                // A failed write means the app is gone; keep draining so the
+                // count stays true until the clones are dropped.
+                let _ = pty.write_all(&bytes);
+                let _ = pty.flush();
+                left.fetch_sub(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        PtyWriter { queue, pending, logged_drop: Arc::default() }
+    }
+
+    /// Queue `bytes`. Never blocks, and never delivers part of a message.
+    fn push(&self, bytes: Vec<u8>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = bytes.len();
+        if n == 0 {
+            return;
+        }
+        // Added before the check, so two callers cannot both pass it.
+        if self.pending.fetch_add(n, Relaxed) + n > MAX_PENDING_INPUT {
+            self.pending.fetch_sub(n, Relaxed);
+            if !self.logged_drop.swap(true, Relaxed) {
+                crate::dbg_log("pty: an app is not reading its input; dropping new input for it (logged once)");
+            }
+            return;
+        }
+        let _ = self.queue.send(bytes);
+    }
+}
+
 /// Forwards the embedded terminal's replies back to the child over the PTY.
 ///
 /// Apps that probe the terminal — e.g. `tetris` moving the cursor to `999;999`
@@ -29,7 +81,7 @@ const DEFAULT_BG: Rgba = Rgba { r: 17, g: 20, b: 29, a: 255 };
 /// [`AppInstance::snapshot`]; this only handles the write-back replies.
 #[derive(Clone)]
 struct PtyResponder {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: PtyWriter,
     /// Bell rings since last drain (surfaced as dock/tray notifications).
     bells: Arc<std::sync::atomic::AtomicU32>,
     /// Last OSC-52 clipboard store from the app (forwarded to the host terminal).
@@ -52,12 +104,7 @@ pub struct SharedEvents {
 impl EventListener for PtyResponder {
     fn send_event(&self, event: Event) {
         match event {
-            Event::PtyWrite(text) => {
-                if let Ok(mut w) = self.writer.lock() {
-                    let _ = w.write_all(text.as_bytes());
-                    let _ = w.flush();
-                }
-            }
+            Event::PtyWrite(text) => self.writer.push(text.into_bytes()),
             Event::Bell => {
                 self.bells.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.shared.bell_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -145,7 +192,7 @@ impl ExitCodeOnce {
 pub struct AppInstance {
     term: Arc<Mutex<Term<PtyResponder>>>,
     master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: PtyWriter,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     /// Kitty-graphics state captured from the child's output by the reader thread.
     graphics: Arc<Mutex<crate::kittygfx::GraphicsState>>,
@@ -226,11 +273,11 @@ impl AppInstance {
             .master
             .try_clone_reader()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+        let writer = PtyWriter::new(
             pair.master
                 .take_writer()
                 .map_err(|e| std::io::Error::other(e.to_string()))?,
-        ));
+        );
 
         // The emulator's reply events (DSR/DA responses) are written back to the
         // child over the same PTY writer.
@@ -275,11 +322,8 @@ impl AppInstance {
                             // Answer any `a=q` support queries on the PTY so apps
                             // proceed to actually transmit graphics.
                             if !g.queries.is_empty() {
-                                if let Ok(mut w) = wclone.lock() {
-                                    for q in g.queries.drain(..) {
-                                        let _ = w.write_all(&q);
-                                    }
-                                    let _ = w.flush();
+                                for q in g.queries.drain(..) {
+                                    wclone.push(q);
                                 }
                             }
                         }
@@ -423,10 +467,7 @@ impl AppInstance {
                 t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
             }
         }
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+        self.writer.push(bytes.to_vec());
     }
 
     /// Scroll the scrollback view by `lines` (positive = back into history).
@@ -448,10 +489,7 @@ impl AppInstance {
             },
             Err(_) => return 0,
         };
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(&keys);
-            let _ = w.flush();
-        }
+        self.writer.push(keys);
         0
     }
 
@@ -684,6 +722,83 @@ mod tests {
     }
     use super::*;
     use alacritty_terminal::vte::ansi::Processor;
+
+    /// A PTY that takes 7 bytes per permit and blocks without one, until the
+    /// permits are closed; then it takes everything.
+    struct SlowPty {
+        permits: std::sync::mpsc::Receiver<()>,
+        got: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Write for SlowPty {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = if self.permits.recv().is_ok() { buf.len().min(7) } else { buf.len() };
+            self.got.lock().unwrap().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn slow_writer() -> (PtyWriter, std::sync::mpsc::Sender<()>, Arc<Mutex<Vec<u8>>>) {
+        let (permit, permits) = std::sync::mpsc::channel();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        (PtyWriter::new(Box::new(SlowPty { permits, got: got.clone() })), permit, got)
+    }
+
+    fn wait_until_written(w: &PtyWriter) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while w.pending.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            assert!(Instant::now() < deadline, "the queue never drained");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_slow_app_gets_every_byte_in_order() {
+        let (w, permit, got) = slow_writer();
+        let paste: Vec<u8> = (0..crate::paste::MAX_PASTE_BYTES).map(|i| (i % 251) as u8).collect();
+        w.push(paste.clone());
+        w.push(b"after".to_vec());
+        for _ in 0..10 {
+            permit.send(()).unwrap();
+        }
+        drop(permit);
+        wait_until_written(&w);
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), paste.len() + 5);
+        assert!(got.starts_with(&paste) && got.ends_with(b"after"));
+    }
+
+    #[test]
+    fn input_over_the_bound_is_dropped_whole_and_later_input_still_arrives() {
+        let (w, permit, got) = slow_writer();
+        w.push(vec![b'a'; MAX_PENDING_INPUT - 10]);
+        w.push(vec![b'b'; 11]);
+        w.push(vec![b'c'; 10]);
+        w.push(b"d".to_vec());
+        drop(permit);
+        wait_until_written(&w);
+        w.push(b"e".to_vec());
+        wait_until_written(&w);
+        let got = got.lock().unwrap();
+        let count = |b: u8| got.iter().filter(|x| **x == b).count();
+        assert_eq!(b"abcde".map(count), [MAX_PENDING_INPUT - 10, 0, 10, 0, 1]);
+    }
+
+    #[test]
+    fn the_writer_closes_the_pty_when_the_last_clone_is_dropped() {
+        let (w, permit, _got) = slow_writer();
+        let other = w.clone();
+        drop(w);
+        permit.send(()).expect("still open while a clone lives");
+        drop(other);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while permit.send(()).is_ok() {
+            assert!(Instant::now() < deadline, "the writer thread never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 
     /// Records the emulator's write-back replies.
     #[derive(Clone)]

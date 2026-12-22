@@ -84,14 +84,16 @@ fn poll<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// Ends the stuck app by pid if the test fails, so a frozen app server can
-/// still be stopped by `Env`'s drop.
-struct EndApp(i32);
+/// Stops a process this test started, by pid, if the test fails: a frozen app
+/// server does not answer `tuiui kill`.
+struct EndOnFailure(i32);
 
-impl Drop for EndApp {
+impl Drop for EndOnFailure {
     fn drop(&mut self) {
-        // SAFETY: plain kill(2) on the pid of an app this test launched.
-        unsafe { libc::kill(self.0, libc::SIGKILL) };
+        if std::thread::panicking() {
+            // SAFETY: plain kill(2) on the pid of a process this test started.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
     }
 }
 
@@ -100,9 +102,14 @@ fn an_app_that_never_reads_stalls_only_itself() {
     let env = Env::new("one");
     let (stuck, stuck_pid) = env.launch("stuck", "stty raw -echo; echo ready; exec sleep 300");
     let (other, _) = env.launch("other", "echo ready; exec cat");
-    let _end = EndApp(stuck_pid);
+    let _app = EndOnFailure(stuck_pid);
 
     let mut c = env.connect().expect("app server socket");
+    let server = tuiui::peercred::peer_pid(&c).expect("app server pid");
+    let _server = EndOnFailure(server);
+    // Keep reading what the server sends, or it would wait for this test.
+    let mut r = c.try_clone().expect("clone the socket");
+    std::thread::spawn(move || std::io::copy(&mut r, &mut std::io::sink()));
     let paste = vec![b'a'; tuiui::paste::MAX_PASTE_BYTES];
     send(&mut c, &HostReq::Input { app: stuck, bytes: paste }).expect("send the paste");
     // Same connection, so it is applied after the paste.
@@ -115,5 +122,6 @@ fn an_app_that_never_reads_stalls_only_itself() {
     // `kill` must end the app server while the stuck app still does not read.
     let o = env.run(&["kill"]);
     assert!(o.status.success(), "kill: {o:?}");
-    poll("the app server to exit", || env.connect().is_err().then_some(()));
+    // SAFETY: signal 0 only asks whether the process exists.
+    poll("the app server to exit", || (unsafe { libc::kill(server, 0) } != 0).then_some(()));
 }
