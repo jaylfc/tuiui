@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use tuiui::protocol::FrameMsg;
+use tuiui::session::ClientMsg;
 
 /// A private root for one instance: private HOME / TMPDIR / XDG_CONFIG_HOME and
 /// an instance directory, with XDG_RUNTIME_DIR removed (tuiui-dev 13142). The
@@ -213,4 +215,121 @@ fn idle_daemon_and_apphost_never_pin_a_core() {
         d_pct <= 5.0,
         "the daemon used {d_pct:.1}% of a core while idle (bar 5%); it must not spin"
     );
+}
+
+/// A desktop client without a terminal: keeps the screen the daemon sent.
+struct Client {
+    sock: std::os::unix::net::UnixStream,
+    lines: std::sync::mpsc::Receiver<Vec<u8>>,
+    screen: std::collections::HashMap<(i32, i32), char>,
+    clears: usize,
+}
+
+impl Client {
+    fn attach(r: &Root, w: i32, h: i32) -> Self {
+        let sock = std::os::unix::net::UnixStream::connect(r.inst().join("daemon.sock")).unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        let from = std::io::BufReader::new(sock.try_clone().unwrap());
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::split(from, b'\n').map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut c = Client { sock, lines, screen: Default::default(), clears: 0 };
+        c.send(&ClientMsg::Resize { w, h });
+        c
+    }
+
+    fn send(&mut self, msg: &ClientMsg) {
+        let mut line = serde_json::to_vec(msg).unwrap();
+        line.push(b'\n');
+        std::io::Write::write_all(&mut self.sock, &line).unwrap();
+    }
+
+    /// Take in every frame that arrives within `time`, and count them.
+    fn frames(&mut self, time: Duration) -> usize {
+        let end = Instant::now() + time;
+        let mut n = 0;
+        while let Ok(line) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            let f: FrameMsg = serde_json::from_slice(&line).expect("a frame");
+            if f.clear {
+                self.screen.clear();
+                self.clears += 1;
+            }
+            self.screen.extend(f.changes.iter().map(|c| ((c.x, c.y), c.cell.ch)));
+            n += 1;
+        }
+        n
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        let rows = self.screen.keys().map(|(_, y)| *y).max().unwrap_or(0);
+        (0..=rows).any(|y| {
+            (0..400).map(|x| self.screen.get(&(x, y)).copied().unwrap_or(' ')).collect::<String>().contains(text)
+        })
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !self.shows(text) {
+            assert!(Instant::now() < end, "{text:?} never reached the client");
+            self.frames(Duration::from_millis(50));
+        }
+    }
+}
+
+/// An attached desktop on which nothing happens sends nothing but the tray's
+/// once-a-second numbers. Counted in frames, not in time, so a slow machine
+/// cannot fail it: before the draw-on-change loop it sent about 60 a second.
+/// The picture must be right all the same: typed text, a new size, a new client.
+#[test]
+fn an_idle_attached_desktop_sends_few_frames_and_no_stale_picture() {
+    let r = Root::new("at");
+    let apphost = r.cmd(&["--apphost"]).spawn().expect("spawn apphost");
+    wait_socket(r.inst().join("apphost.sock"), 8);
+    let daemon = r.cmd(&["--daemon"]).spawn().expect("spawn daemon");
+    wait_socket(r.inst().join("daemon-ctl.sock"), 8);
+    let servers = Servers { apphost, daemon };
+
+    let mut c = Client::attach(&r, 100, 30);
+    c.send(&ClientMsg::Launch {
+        name: "echo".into(),
+        command: "cat".into(),
+        args: vec![],
+        cwd: None,
+        maximized: false,
+        answers: vec![],
+        answer_timeout: 0,
+    });
+    c.wait_for("echo");
+    c.frames(Duration::from_secs(2));
+    let idle = c.frames(Duration::from_secs(4));
+
+    // Typed after a quiet spell, so the loop is not drawing anyway.
+    c.send(&ClientMsg::Key(b"marmalade".to_vec()));
+    c.wait_for("marmalade");
+
+    // A new size: one clear, then the whole picture again.
+    c.frames(Duration::from_secs(1));
+    let clears = c.clears;
+    c.send(&ClientMsg::Resize { w: 120, h: 34 });
+    let end = Instant::now() + Duration::from_secs(15);
+    while c.clears == clears {
+        assert!(Instant::now() < end, "no full picture after a resize");
+        c.frames(Duration::from_millis(50));
+    }
+    c.wait_for("marmalade");
+
+    // A client that attaches later gets the whole picture although nothing changed.
+    let _ = c.sock.shutdown(std::net::Shutdown::Both);
+    drop(c);
+    std::thread::sleep(Duration::from_secs(1));
+    let mut c = Client::attach(&r, 120, 34);
+    c.wait_for("marmalade");
+
+    drop(servers);
+    let _ = std::fs::remove_dir_all(&r.dir);
+    assert!(idle <= 40, "{idle} frames in 4 s to a client of an idle desktop; the tray needs about 4");
 }

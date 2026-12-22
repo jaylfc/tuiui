@@ -69,6 +69,8 @@ struct Cache {
     /// says, i.e. an app server older than tsk-b7wpsh). The daemon compares it
     /// against its own to decide whether to replace an idle app server.
     build: Option<String>,
+    /// Rises after every event from the app server (`AppHost::change_count`).
+    changes: u64,
 }
 
 /// How long a fresh connection waits for the app server's roster. Long enough
@@ -157,6 +159,7 @@ fn reader_loop_buffered(
 ) {
     while let Ok(Some(evt)) = recv::<HostEvt, _>(&mut r) {
         apply_evt(evt, &cache, &pending, &pending_replace, &inflight);
+        cache.lock().unwrap().changes += 1;
     }
     // Our connection is closed. Mark it before dropping the reply channels, so
     // a request made right now cannot wait for an answer that never comes.
@@ -352,6 +355,10 @@ impl AppHost for RemoteAppHost {
 
     fn scroll(&mut self, id: AppId, lines: i32) {
         let _ = send(&mut self.writer, &HostReq::Scroll { app: id.0, lines });
+    }
+
+    fn change_count(&self) -> Option<u64> {
+        Some(self.cache.lock().unwrap().changes)
     }
 
     fn proto_version(&self) -> u32 {

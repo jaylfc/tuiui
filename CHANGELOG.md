@@ -14,6 +14,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **Upgrade:** this lives in the app server, and an update never ends your apps. A running app server of 0.3.1 or newer is replaced on its own once no app runs in it; until then it works as before. To have it at once, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.**
   - **Rollback:** reinstall the previous version; nothing is stored.
   - **Limitations:** it still looks 60 times a second whether something changed; that look is now cheap.
+- **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`. Limitations: the app server still looks at every app 60 times a second; that is a separate change.
 
 ### Fixed
 - **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
@@ -28,6 +29,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **`tuiui kill` also works at once while tuiui is still starting.**
   - **What was wrong:** the daemon did not look at a `kill` that came during its start. If its app server was stopped by that same `kill`, or did not answer, the daemon went on waiting for it, for 5 to 10 seconds or more. A `tuiui start` in that time said "already running", and nothing was running soon after.
   - **Now:** the daemon gives up its start within about a second, and stops the app server it was starting. If the installed service (`tuiui service install`) is starting it, the daemon waits until it is up and stops it then, at most 15 seconds. If no app server comes up, `~/tuiui-debug.log` says why.
+  - **Limitations:** an app server that the service needs more than about 5 seconds to start is not stopped; run `tuiui kill` again then. While the daemon waits, `tuiui start` can still say "already running".
   - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
 
 ## [0.3.3] - 2026-12-22
