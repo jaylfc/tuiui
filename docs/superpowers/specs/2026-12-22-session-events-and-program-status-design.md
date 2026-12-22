@@ -47,7 +47,9 @@ One JSON object per line, flushed per line:
   the app's process (`/proc/<pid>/stat` field 22 on Linux, the kernel start
   time on macOS, `null` if unknown), and `tool` (Part 2). App ids start from 1
   again when the app server restarts and process ids are reused, so
-  (`server`, `id`, `pid`, `started`) names one run; no part of it does alone.
+  (`server`, `id`, `pid`, `started`) names one run of the APP; no part does
+  alone. A run of a TOOL is `tool_pid` with `tool_started` (Part 2): two tools
+  started one after the other in one shell share the app, not the run.
 - There is no replay. A client that reconnects gets the full list again, and
   what is missing from it is gone.
 - The app server ends: one `{"event":"server_gone"}` line, exit 5. The client
@@ -116,16 +118,27 @@ Read, not measured: Codex (openai/codex#52725), OpenCode (#71422) and Hermes
 have it upstream. Hermes has an open bug where `blocked` stays after a question
 was answered (NousResearch/hermes-agent#173256).
 
-So one mechanism covers Grok, Antigravity, Hermes, Codex, OpenCode and Claude
-Code, and any other program that adopts it, with no module per tool.
+So the expectation, not yet the proof, is one mechanism for Grok, Antigravity,
+Hermes, Codex, OpenCode and Claude Code with no module per tool. **Entry gate
+for piece D:** one real turn with a permission question in each installed tool,
+recorded in the test terminal. The mapping table below is corrected to what
+that shows.
 
-**Kilo stays `unknown`** until it sends reports (request: Kilo-Org/kilocode#14973;
-its parent project already has it). Considered and rejected for now:
+**Kilo is an open decision.** The string is absent from 7.8.40 and from the
+newest release, 7.10.0 (read from the binary, not run). The request is
+Kilo-Org/kilocode#14973; its parent project has it, so it may arrive by itself.
+Routes:
+1. wait, and show `unknown` until then (this design's default);
+2. offer the change to the Kilo project;
+3. a small Kilo plugin that reports its session status to the terminal. Its
+   plugin interface does expose that status, but this adds a file to the
+   person's Kilo setup, so it needs the owner's yes.
+
+Rejected for Kilo:
 - its database: nothing in it names the process a session runs in, two Kilos in
   one folder look the same, and the file can be tens of gigabytes;
 - OSC 9;4 progress: it cannot say "waiting for you", so a waiting Kilo would
-  show as working or idle;
-- a Kilo plugin: works, but changes the person's Kilo setup. The owner decides.
+  show as working or idle.
 
 ### Reading it
 
@@ -168,15 +181,23 @@ terminal. It only observes; the bytes reach the emulator unchanged.
 A blocked child counts, although the root may say `working`: something waits
 for the person, and a client that sends text must see that.
 
-Order of sources: program status, then Claude Code's session file, then
-`unknown`. **Exception:** if Claude Code's file says `waiting`, the state is
-`blocked` whatever its report says, because it has a known dialog that sends no
-report (anthropics/claude-code#111941). A wrong `blocked` costs a look; a wrong
-`idle` lets a client type into a question.
+**Two sources for Claude Code.** Its session file works today, and once tuiui
+answers the query it reports as well. When both know a state, the more cautious
+one wins: `blocked`, then `working`, then `idle`. Otherwise a report of `idle`
+while the file says `busy` would make `tuiui wait --for idle` return in the
+middle of a turn. It also covers the known dialog that sends no report
+(anthropics/claude-code#111941). A wrong `blocked` costs a look; a wrong `idle`
+lets a client type into a question.
+
+That rule trusts the file more than today's lookup deserves: it matches on the
+process id only, and files of ended sessions stay behind, some still saying
+`waiting`. Piece P comes first: a file counts only if its `procStart` and
+`pidDomain` match the live process. Its status `shell` stays `unknown`.
 
 New row fields, all additive: `state_source` (`program`, `claude`, `none`),
-`outcome`, `status_msg` (the tool's one line; it can hold a command or a
-question, so it is never written to the debug log), and `tool`.
+`outcome`, `tool`, `tool_pid`, `tool_started`, `status_msg` (the tool's one line; it can hold a command or a
+question, so it is never written to the debug log). `state_source` names the
+source that decided.
 
 `state_since` is when the app server saw the state change, not the report: a
 repeated `working` does not move it.
@@ -188,7 +209,8 @@ repeated `working` does not move it.
 keys (`claude`, `codex`, `opencode`, `kilo`, `grok`, `antigravity`, `hermes`,
 `cursor`, `pi`, `command-code`, `devin`, `muse`, `amp`, `copilot`). It looks at
 the app's process and its descendants, also through `node` and `python`
-launchers, and takes the one nearest the app. No match: `null`. Each name is
+launchers, and takes the one nearest the app. `tool_pid` and `tool_started` are
+that process and its start time. No match: all three `null`. Each name is
 checked against the real program before it enters the table; `pi` and `amp` are
 short enough to need more than the name.
 
@@ -200,6 +222,13 @@ another. So a state is a display and a brake, never a permission: a client may
 refuse to type because of it, but may not approve because of it. The limits
 above bound the memory. A program that reports as fast as it can write causes
 at most ten list lines a second.
+
+### Through `tuiui bridge`
+
+The bridge gives one app only. Its filter lists every request by name, so
+`WatchList` does not build until someone decides, and the decision is: refused.
+A list through a bridge is cut to the granted app, as now, so another app's
+`status_msg` never passes. It does carry the granted app's own.
 
 ### Older app servers
 
@@ -231,6 +260,10 @@ Part 2:
 - a hosted script that reports `working` and is killed by signal inside a plain
   shell ends as not `working`;
 - root `working` with a `blocked` child gives `blocked`;
+- report `idle` with a Claude file `busy` gives `working`; a file whose
+  `procStart` does not match is ignored;
+- two tools one after the other in one shell give two different tool runs;
+- a bridge refuses `WatchList` and never shows another app's `status_msg`;
 - by hand before release, each installed tool through one real turn with a
   permission question: `working`, `blocked`, `working`, `idle`. A tool that
   fails this is named in the notes, not in the supported list.
@@ -239,15 +272,17 @@ Part 2:
 
 | # | Piece | Depends on |
 |---|---|---|
+| P | Claude session file: check `procStart` and `pidDomain` | none |
 | A | `ps --watch` in poll mode, `started`, change rules | none |
 | B | protocol 13: change counter, `WatchList`, push mode | A |
 | C | `StatusTap`: parser and records, pure | none |
 | D | records in the app server, query answer, lifetimes, `status` field | B, C |
-| E | row mapping, `state_source`, `outcome`, `status_msg`, `tool` | A, D |
+| E | row mapping, `state_source`, `outcome`, `status_msg`, `tool` and its run | P, A, D |
 | F | `tuiui wait` on the stream | B |
 
 A alone already gives a client a usable stream without an app server restart.
-B and D ship in ONE release, so that people restart the app server once.
+B and D ship in ONE release, so that people restart the app server once. That
+restart closes their apps, so that release needs the owner's yes.
 
 ## Not in this design
 
