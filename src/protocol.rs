@@ -312,62 +312,60 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
             .open(dir)
     };
 
-    // The repair below runs at most once; the flag exists only where it is read.
+    let opened = open_dir();
+    // Our own directory without a read bit: repair it once through a handle,
+    // then open it again.
     #[cfg(target_os = "linux")]
-    let mut repaired = false;
-    let f = loop {
-        match open_dir() {
-            Ok(f) => break f,
-            Err(e) => match e.raw_os_error() {
-                Some(libc::ENOENT) => {
-                    if let Some(parent) = dir.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(e),
-                    }
-                    // Opened once after the create, as before: a failure here
-                    // is the caller's problem, not a reason to loop.
-                    break open_dir()?;
-                }
-                Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
-                    return Err(Error::new(
-                        ErrorKind::PermissionDenied,
-                        format!("socket directory {} is a symlink or not a directory", dir.display()),
-                    ));
-                }
-                // Our own directory without a read bit: repair it once through
-                // a handle, then the open above is tried again.
-                #[cfg(target_os = "linux")]
-                Some(libc::EACCES) if !repaired => {
-                    repair_private_dir(dir)?;
-                    repaired = true;
-                    continue;
-                }
-                // No handle-based repair here: name the directory and its owner,
-                // and suggest `chmod 700` only when the directory is ours (tsk-
-                // w4xkem review 13464 item 2; another user's 0700 directory also
-                // gives EACCES, and telling them to chmod it would be wrong).
-                #[cfg(not(target_os = "linux"))]
-                Some(libc::EACCES) => {
-                    // SAFETY: geteuid has no preconditions and cannot fail.
-                    let me = unsafe { libc::geteuid() };
-                    // Owner from `symlink_metadata` (no read bit needed) for the
-                    // message only; unknown owner gets no chmod suggestion.
-                    use std::os::unix::fs::MetadataExt;
-                    let owner = std::fs::symlink_metadata(dir)
-                        .map(|m| m.uid())
-                        .unwrap_or(u32::MAX);
-                    return Err(Error::new(
-                        ErrorKind::PermissionDenied,
-                        unreadable_dir_message(dir, owner, me),
-                    ));
-                }
-                _ => return Err(e),
-            },
+    let opened = match opened {
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+            repair_private_dir(dir)?;
+            open_dir()
         }
+        other => other,
+    };
+    let f = match opened {
+        Ok(f) => f,
+        Err(e) => match e.raw_os_error() {
+            Some(libc::ENOENT) => {
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                // Opened once after the create, as before: a failure here
+                // is the caller's problem.
+                open_dir()?
+            }
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("socket directory {} is a symlink or not a directory", dir.display()),
+                ));
+            }
+            // No handle-based repair here: name the directory and its owner,
+            // and suggest `chmod 700` only when the directory is ours (tsk-
+            // w4xkem review 13464 item 2; another user's 0700 directory also
+            // gives EACCES, and telling them to chmod it would be wrong).
+            #[cfg(not(target_os = "linux"))]
+            Some(libc::EACCES) => {
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let me = unsafe { libc::geteuid() };
+                // Owner from `symlink_metadata` (no read bit needed) for the
+                // message only; unknown owner gets no chmod suggestion.
+                use std::os::unix::fs::MetadataExt;
+                let owner = std::fs::symlink_metadata(dir)
+                    .map(|m| m.uid())
+                    .unwrap_or(u32::MAX);
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    unreadable_dir_message(dir, owner, me),
+                ));
+            }
+            _ => return Err(e),
+        },
     };
 
     // SAFETY: geteuid has no preconditions and cannot fail.
