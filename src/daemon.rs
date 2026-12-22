@@ -657,7 +657,7 @@ fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue,
                 // Any other message (e.g. `tuiui launch/tile/theme/msg` from the
                 // CLI or the desktop assistant) queues for the render loop.
                 Ok(msg) => {
-                    crate::dbg_log(&format!("ctl: queued {msg:?}"));
+                    crate::dbg_log(&format!("ctl: queued {}", msg.log_form()));
                     queue.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
                 }
                 Err(_) => {}

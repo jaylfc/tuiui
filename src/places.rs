@@ -36,7 +36,7 @@ pub fn fetch_places(cmd: &[String]) -> Result<Vec<Place>, String> {
         return Err("places_command is empty".into());
     };
     let args: Vec<&str> = rest.iter().map(String::as_str).collect();
-    crate::dbg_log(&format!("places: running {cmd:?}"));
+    crate::dbg_log(&format!("places: running {program}, {} arguments", args.len()));
     let Some(out) = crate::system::run_capped(program, &args, 3) else {
         let msg = format!("`{program}` failed, timed out, or printed non-UTF-8 output");
         crate::dbg_log(&format!("places: {msg}"));

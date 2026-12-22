@@ -16,6 +16,25 @@ carry user-visible feature work and the occasional breaking config change.
   - **Rollback:** reinstall the previous version; the command is gone and nothing is stored.
   - **Limitations:** one app per bridge; there is no whole-desktop mode yet. `Resize` outside 2 to 500 columns or 1 to 200 rows, or to more than 50,000 cells, is ignored, and so is one input request over 192 KiB. After a resize, a long read of the text, or 64 smaller requests, the bridge takes nothing more for four times as long as the app server needed, at most 3 seconds, so that other apps stay quick; typing over the bridge waits that long too. At most 1 MiB of input waits for an app that is not reading; the rest is dropped and the far end is told (`InputDone`, app server of 0.3.1 or newer). A bridge ended by `SIGKILL` does not put the size back (`SIGTERM`, `SIGHUP` and `SIGINT` do), and the scroll position stays where the far end left it. If someone else resizes the app in the same moment the bridge ends, the bridge's restore can win. Over a slow link, more than 64 MiB of images from skipped screens are dropped and not sent again. A peer that sends over 64 requests and then reads nothing is only noticed once it closes stdout.
 
+## [0.3.3] - 2026-12-22
+
+A security fix for the debug log. Please update.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **Did you ever type a password into "Add Remote…" (host-name menu → Systems)?** Then it was in `~/tuiui-debug.log`. Change that password if other people can log in to that machine, or if you gave the log to someone or have it in a backup.
+- **The debug log is emptied once**, at the first start of this version, together with the record of this update. Copies of it elsewhere are not touched.
+- Roll back by reinstalling 0.3.2 over the binary you run (`command -v tuiui`), then `tuiui reload`. It writes such lines again; the next update empties the log again.
+- **More than one tuiui running for your account** (`--instance`)? Update reloads one of them. Run `tuiui --instance <dir> reload` for each other one too: until then it still writes what you type into its forms to the same log.
+- **Tested for this release:** the automatic tests on Linux and macOS, with every form, a key, launch arguments, an `--answer` rule and `tuiui send`. **Not tested:** the update button in Settings.
+
+### Security
+- **The debug log no longer holds what you type, and only you can read it.**
+  - **What was wrong:** all earlier versions with that form wrote each character typed into a form of tuiui to `~/tuiui-debug.log`, also the SSH password in "Add Remote…". They also wrote the arguments of `tuiui launch`, of apps you start and of `places_command`, and the texts of `--answer` rules, which can hold a token. The file was created with the usual file rights, so on many systems other accounts can read it, and the Logs window has a key to copy it. Keys typed into your apps were not logged.
+  - **Now:** the log names the message and leaves its content out, unless that content is known to be harmless. The file is readable for you alone.
+  - **Upgrade:** nothing to do, see the notes above. **Rollback:** see above.
+  - **Limitations:** the log still holds names, folders, host names and the program an app was started with, so look through it before you give it to someone.
+
 ## [0.3.2] - 2026-12-22
 
 For programs that work with tuiui: a live list of your running apps that also names the coding tool in each terminal. The desktop itself looks and works as before.

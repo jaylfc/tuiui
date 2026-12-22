@@ -384,7 +384,8 @@ pub fn recv_capped<T: for<'de> Deserialize<'de>, R: BufRead>(r: &mut R, max: usi
         }
         match serde_json::from_slice(trimmed) {
             Ok(msg) => return Ok(Some(msg)),
-            Err(e) => crate::dbg_log(&format!("proto: skipping unparseable line ({e})")),
+            // Not `{e}`: it can quote the line.
+            Err(e) => crate::dbg_log(&format!("proto: skipping unparseable line ({:?} at column {})", e.classify(), e.column())),
         }
     }
 }
