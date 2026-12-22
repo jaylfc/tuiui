@@ -1135,7 +1135,7 @@ fn query_app_list() -> Result<AppList, ListError> {
     let pid = tuiui::peercred::peer_pid(&s).map(|p| p as u32);
     let server = tuiui::pswatch::Server { pid, started: pid.and_then(tuiui::procs::proc).map(|p| p.started) };
     // The apphost sends a Roster on every accepted connection before it
-    // processes any commands. Read it first so we can:
+    // processes any commands. It is the first answer, so we can:
     //   1. Bail out cleanly against a pre-v2 apphost (one that doesn't
     //      understand ListApps and would otherwise hang the drain loop).
     //   2. Get an honest proto version to report.
@@ -1145,6 +1145,11 @@ fn query_app_list() -> Result<AppList, ListError> {
     bound(&s);
     let mut w = s.try_clone().map_err(ListError::Io)?;
     let mut r = std::io::BufReader::new(Until { s, end: Instant::now() + 3 * IO_TIMEOUT });
+    // v3+: no frame stream on this connection (an older apphost skips the
+    // unknown request and we drain its frames below instead). Sent before the
+    // Roster is read: until `Watch` arrives the apphost streams the whole screen
+    // of every app. A peer that has closed already is told by the read below.
+    let asked = send(&mut w, &HostReq::Watch { apps: vec![] }).and_then(|()| send(&mut w, &HostReq::ListApps));
     let first = match tuiui::apphost::proto::recv::<HostEvt, _>(&mut r) {
         Ok(evt) => evt,
         Err(e) => return Err(busy_or(e)),
@@ -1169,10 +1174,7 @@ fn query_app_list() -> Result<AppList, ListError> {
              (update the apphost binary to enable)"
         )));
     }
-    // v3+: no frame stream on this connection (an older apphost skips the
-    // unknown request and we drain its frames below instead).
-    send(&mut w, &HostReq::Watch { apps: vec![] }).map_err(busy_or)?;
-    send(&mut w, &HostReq::ListApps).map_err(busy_or)?;
+    asked.map_err(busy_or)?;
     // Bound the drain: a v3 apphost returns AppList within 1-2 non-AppList
     // events (Roster already consumed + a Frame or two). 64 is a generous
     // ceiling that still aborts in well under a second on a misbehaving peer.
