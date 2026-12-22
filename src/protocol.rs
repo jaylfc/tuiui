@@ -73,7 +73,7 @@ pub struct ImageBlob {
 /// against a newer `Flags` can still parse frames from an older daemon (missing
 /// fields default to `false`) instead of dropping every frame and rendering a
 /// blank desktop.
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default)]
 pub struct Flags {
     /// The daemon's client protocol version ([`CLIENT_PROTO`]). 0 (the serde
