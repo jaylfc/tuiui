@@ -13,7 +13,7 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::protocol::{daemon_ctl_path, server_argv, socket_dir, socket_path, FrameMsg};
 use crate::rebind::RebindListener;
-use crate::session::{ClientMsg, SessionCore};
+use crate::session::{ClientMsg, Replaced, SessionCore};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
