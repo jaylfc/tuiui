@@ -713,6 +713,16 @@ fn a_startup_replace_with_no_answer_still_bring_up_the_current_build() {
          build and accept a launch; launch={}",
         show(&launch)
     );
+    // tsk-b7wpsh review 13573 item 3: the `requests` counter is counted but was
+    // never checked. The startup replace asks ONCE (the vanishing fake answers no
+    // reply, the daemon probes, sees the socket gone, brings up the current
+    // build); it must not re-ask the dead handle afterwards. Assert exactly one.
+    let n = requests.load(Ordering::SeqCst);
+    assert_eq!(
+        n, 1,
+        "the startup no-answer replace must ask EXACTLY ONCE (it must not re-ask \
+         the dead handle after bringing up the current build); got {n}"
+    );
     drop(peer);
 }
 
@@ -796,6 +806,347 @@ fn a_deferred_replace_with_no_answer_still_bring_up_the_current_build() {
          launch={}",
         show(&launch)
     );
+    drop(peer);
+}
+
+/// A fake app server that ALWAYS reports another build and answers
+/// `ReplaceIfIdle` with `replaced: true`, but KEEPS its socket (review 13573
+/// item 1). So the daemon's bring-up connects back to it (still another build),
+/// and a pump that does not stop after a completed replacement would ask again.
+/// `requests` counts the `ReplaceIfIdle` requests it received, so the test can
+/// assert the daemon asked exactly once.
+fn fake_rebinding_other_build_apphost(
+    root: &Root,
+    build: String,
+    requests: Arc<AtomicU64>,
+    hold: Duration,
+) -> std::thread::JoinHandle<()> {
+    let listener = bind_fake(root);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + hold;
+        while Instant::now() < deadline {
+            let Ok((s, _)) = listener.accept() else {
+                break;
+            };
+            let build = build.clone();
+            let requests = Arc::clone(&requests);
+            std::thread::spawn(move || serve_keep_another_build_conn(s, build, requests));
+        }
+    })
+}
+
+/// Serve one connection of the keep-another-build fake: roster (the given
+/// build), then on `ReplaceIfIdle` count the request and answer `replaced:
+/// true` WITHOUT exiting or releasing the socket, so the server is still there
+/// (another build) for the daemon's next pass. `ListApps` gets an empty list.
+fn serve_keep_another_build_conn(mut s: UnixStream, build: String, requests: Arc<AtomicU64>) {
+    let roster = HostEvt::Roster { apps: vec![], proto: 11, build: Some(build) };
+    if send(&mut s, &roster).is_err() {
+        return;
+    }
+    s.set_read_timeout(Some(Duration::from_millis(80))).ok();
+    let mut reader = BufReader::new(s.try_clone().unwrap());
+    let hold_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if Instant::now() > hold_deadline {
+            break;
+        }
+        match recv::<HostReq, _>(&mut reader) {
+            Ok(Some(HostReq::ReplaceIfIdle { req_id })) => {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let _ = send(&mut s, &HostEvt::ReplaceResult { req_id, replaced: true, reason: None });
+                let _ = s.flush();
+                // Keep serving: the server does NOT exit and does NOT release the
+                // socket, so it is still another build on the next pass.
+            }
+            Ok(Some(HostReq::ListApps)) => {
+                let _ = send(&mut s, &HostEvt::AppList { apps: vec![] });
+                let _ = s.flush();
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Review 13573 item 1 (RED on f82808c): the replace loop survives when a
+/// desktop is ATTACHED. `serve_client` calls `pump_apphost_replace` every pass,
+/// and the pump never read `replace_attempted` (only the unattended tick's
+/// `apphost_replace_pending` did, which gates the tick, not the attached pump).
+/// After a swap to a server that STILL reports another build,
+/// `clear_replace_state` removed the backoff and `should_ask` is true, so the
+/// pump asks again at once, every pass. The fake here always reports another
+/// build and answers `replaced: true` but KEEPS its socket, so the daemon's
+/// bring-up connects back to it (another build) and the loop would repeat. With
+/// a client attached the request count must be EXACTLY ONE over well more than
+/// the 5 s backoff. On f82808c it is several (the RED signal).
+#[test]
+fn a_replaced_to_another_build_server_is_asked_exactly_once_with_a_client_attached() {
+    let root = Root::new("loop-attached");
+    let requests = Arc::new(AtomicU64::new(0));
+    let peer = fake_rebinding_other_build_apphost(
+        &root,
+        "0.0.0-old".to_string(),
+        Arc::clone(&requests),
+        Duration::from_secs(45),
+    );
+
+    let out = root.run(&["start"]);
+    assert!(out.status.success(), "start: {out:?}");
+
+    // Attach a client so `serve_client`'s pump runs: the attached path is where
+    // the loop survived on f82808c. The client must read frames (the daemon
+    // writes a full repaint on attach), so a frame drainer mirrors a real client.
+    let mut client = UnixStream::connect(root.daemon_sock()).expect("attach client");
+    client.set_read_timeout(Some(Duration::from_millis(100))).ok();
+    let drain_stop = Arc::new(AtomicBool::new(false));
+    let drain_flag = Arc::clone(&drain_stop);
+    let drainer = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while !drain_flag.load(Ordering::SeqCst) {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    // Wait well more than the 5 s backoff so a looping pump would ask several
+    // more times (each ask is a full replace cycle here).
+    std::thread::sleep(Duration::from_secs(16));
+
+    let n = requests.load(Ordering::SeqCst);
+    assert_eq!(
+        n, 1,
+        "a server that still reports another build after a replacement must be \
+         asked EXACTLY ONCE (the pump must stop after the first completed \
+         replacement); got {n} requests over 16 s with a client attached"
+    );
+
+    drain_stop.store(true, Ordering::SeqCst);
+    let _ = drainer.join();
+    drop(peer);
+}
+
+/// A busy other-build app server that, once the test makes it idle, answers
+/// `ReplaceIfIdle` with `replaced: true`, then RE-BINDS a current-build listener
+/// on the same socket path (review 13573 item 2). This is the stranding the
+/// review describes: the daemon's own connection to the old server is dead, but
+/// the path now accepts (the "late server" the supervisor started). On f82808c
+/// the pump asks the dead handle, gets `None`, sees `socket_accepts` true and
+/// keeps the dead handle, so apps cannot start until a reload (the RED signal).
+/// With the fix the pump marks a bring-up owed once the old server exited, then
+/// adopts the server on the path and accepts a launch without a reload. The test
+/// drives the rebind by flipping `rebind` after the first replace answer.
+fn fake_busy_then_adopt_apphost(
+    root: &Root,
+    app_pid: u32,
+    busy: Arc<AtomicBool>,
+    go_idle: Arc<AtomicBool>,
+    hold: Duration,
+) -> std::thread::JoinHandle<()> {
+    let listener = bind_fake(root);
+    let sock = root.apphost_sock();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + hold;
+        while Instant::now() < deadline {
+            let Ok((s, _)) = listener.accept() else {
+                break;
+            };
+            let sock = sock.clone();
+            let busy = Arc::clone(&busy);
+            let go_idle = Arc::clone(&go_idle);
+            std::thread::spawn(move || serve_busy_then_adopt_conn(s, app_pid, busy, go_idle, sock));
+        }
+    })
+}
+
+/// Serve one connection of the busy-then-adopt fake. While busy it lists the
+/// running app and answers `replaced: false`; once `go_idle` flips it answers
+/// `replaced: true`, then removes its socket and leaves a DIRECTORY there so the
+/// daemon's FIRST bring-up fails (the replacement apphost cannot bind, the
+/// connect is refused). The test then removes the directory and starts a real
+/// current-build app server; the daemon must adopt it. Each connection is served
+/// on its own thread; the listener thread ends with the hold.
+fn serve_busy_then_adopt_conn(
+    mut s: UnixStream,
+    app_pid: u32,
+    busy: Arc<AtomicBool>,
+    go_idle: Arc<AtomicBool>,
+    sock: PathBuf,
+) {
+    let roster_apps = if busy.load(Ordering::SeqCst) {
+        vec![RosterEntry { app: 1, meta: vec![], pid: Some(app_pid) }]
+    } else {
+        vec![]
+    };
+    let roster = HostEvt::Roster { apps: roster_apps, proto: 11, build: Some("0.0.0-old".to_string()) };
+    if send(&mut s, &roster).is_err() {
+        return;
+    }
+    s.set_read_timeout(Some(Duration::from_millis(80))).ok();
+    let mut reader = BufReader::new(s.try_clone().unwrap());
+    let hold_deadline = Instant::now() + Duration::from_secs(60);
+    let mut gone_sent = false;
+    while Instant::now() < hold_deadline {
+        if !gone_sent && go_idle.load(Ordering::SeqCst) {
+            let _ = send(&mut s, &HostEvt::Gone { app: 1, exit: None });
+            let _ = s.flush();
+            gone_sent = true;
+        }
+        match recv::<HostReq, _>(&mut reader) {
+            Ok(Some(HostReq::ReplaceIfIdle { req_id })) => {
+                if go_idle.load(Ordering::SeqCst) {
+                    // Answer replaced:true, then obstruct the first bring-up:
+                    // remove this socket and leave a DIRECTORY so the replacement
+                    // apphost cannot bind (EADDRINUSE) and the connect is refused
+                    // (ECONNREFUSED). The daemon marks a bring-up owed; the test
+                    // clears the obstruction and starts a real server.
+                    let _ = send(
+                        &mut s,
+                        &HostEvt::ReplaceResult { req_id, replaced: true, reason: None },
+                    );
+                    let _ = s.flush();
+                    drop(s);
+                    let _ = std::fs::remove_file(&sock);
+                    let _ = std::fs::create_dir(&sock);
+                    break;
+                } else {
+                    let _ = send(
+                        &mut s,
+                        &HostEvt::ReplaceResult {
+                            req_id,
+                            replaced: false,
+                            reason: Some("running app".into()),
+                        },
+                    );
+                    let _ = s.flush();
+                }
+            }
+            Ok(Some(HostReq::ListApps)) => {
+                let apps = if busy.load(Ordering::SeqCst) {
+                    vec![AppListEntry {
+                        app: 1,
+                        cmd: "sleep".into(),
+                        args: vec!["120".into()],
+                        pid: Some(app_pid),
+                        cols: 80,
+                        rows: 24,
+                        age_secs: 1,
+                        alive: true,
+                        meta: vec![],
+                        title: None,
+                        cwd: None,
+                    }]
+                } else {
+                    vec![]
+                };
+                let _ = send(&mut s, &HostEvt::AppList { apps });
+                let _ = s.flush();
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Review 13573 item 2 (RED on f82808c): a failed bring-up strands the daemon.
+/// The old-build server answers `replaced: true` and exits, but a current-build
+/// server appears on the socket path (the fake rebinds it, the way a supervisor
+/// or a slow host would). The daemon's own connection to the old server is dead,
+/// but the path accepts. The daemon must adopt the server on the path and accept
+/// a launch WITHOUT a reload. On f82808c the pump asks the dead handle, gets
+/// `None`, sees `socket_accepts` true and keeps the dead handle, so apps cannot
+/// start until a reload (the RED signal).
+#[test]
+fn a_failed_bringup_adopts_a_server_that_appears_later() {
+    let root = Root::new("stranded-bringup");
+    // A real `sleep` child stands in for the busy app the roster lists.
+    let mut app = Command::new("sleep")
+        .arg("120")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sleep child");
+    let app_pid = app.id();
+    let busy = Arc::new(AtomicBool::new(true));
+    let go_idle = Arc::new(AtomicBool::new(false));
+    let peer = fake_busy_then_adopt_apphost(
+        &root,
+        app_pid,
+        Arc::clone(&busy),
+        Arc::clone(&go_idle),
+        Duration::from_secs(90),
+    );
+
+    let out = root.run(&["start"]);
+    assert!(out.status.success(), "start: {out:?}");
+    // Busy: the startup replace is refused, the old build is kept.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(apphost_build(&root).as_deref(), Some("0.0.0-old"));
+
+    // The app exits (busy -> idle); the server answers replaced:true and leaves a
+    // DIRECTORY at the socket path so the daemon's FIRST bring-up fails.
+    busy.store(false, Ordering::SeqCst);
+    go_idle.store(true, Ordering::SeqCst);
+    let _ = app.kill();
+    let _ = app.wait();
+
+    // Wait for the fake to leave the directory (the first bring-up has failed).
+    let sock = root.apphost_sock();
+    let mut blocked = false;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if sock.is_dir() {
+            blocked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        blocked,
+        "the fake must leave a directory at the socket path so the first bring-up fails"
+    );
+
+    // Let the daemon attempt (and fail) the bring-up so it is in the retry state,
+    // then clear the obstruction and start a REAL current-build app server on the
+    // path. The daemon must adopt it and accept a launch without a reload. On
+    // f82808c the daemon keeps the dead handle and every launch fails (the RED
+    // signal); with the fix the daemon adopts the late server.
+    std::thread::sleep(Duration::from_secs(7));
+    let _ = std::fs::remove_dir(&sock);
+    let mut late = root.spawn(&["--apphost"]);
+
+    let mut launched = false;
+    let mut launch: Option<Output> = None;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < deadline && !launched {
+        launch = Some(root.run(&["launch", "--json", "sh", "-c", "sleep 60"]));
+        if let Some(live) = root.live() {
+            if !live.is_empty() {
+                launched = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(
+        launched,
+        "after a failed bring-up the daemon must adopt the server that appears \
+         later and accept a launch without a reload; launch={}",
+        launch
+            .as_ref()
+            .map(show)
+            .unwrap_or_else(|| "<no launch attempted>".into())
+    );
+    let _ = late.kill();
+    let _ = late.wait();
     drop(peer);
 }
 

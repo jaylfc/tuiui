@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,13 @@ pub struct RemoteAppHost {
     pending_replace: PendingReplace,
     inflight: Inflight,
     next_req: AtomicU64,
+    /// tsk-b7wpsh review 13573 item 2: set false by the reader loop when the
+    /// app server closes the connection (EOF) or the read errors, so the daemon
+    /// can tell "our connection is dead" from "the server is slow". `socket_accepts`
+    /// probes the PATH; this tracks OUR handle. Without it a `None` answer with a
+    /// live path (a late server already took the socket) keeps the dead handle and
+    /// strands the session.
+    connected: Arc<AtomicBool>,
 }
 
 impl RemoteAppHost {
@@ -98,6 +105,7 @@ impl RemoteAppHost {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let pending_replace: PendingReplace = Arc::new(Mutex::new(HashMap::new()));
         let inflight: Inflight = Arc::new(Mutex::new(HashMap::new()));
+        let connected = Arc::new(AtomicBool::new(true));
 
         // The server sends Roster first; read it synchronously so the frontend
         // can rebuild windows immediately after connect.
@@ -111,9 +119,21 @@ impl RemoteAppHost {
             let pending = pending.clone();
             let pending_replace = pending_replace.clone();
             let inflight = inflight.clone();
-            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight));
+            let connected = connected.clone();
+            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected));
         }
-        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1) })
+        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected })
+    }
+
+    /// tsk-b7wpsh review 13573 item 2: whether OUR connection to the app server
+    /// is still open. The reader loop clears it on EOF or a read error. The daemon
+    /// uses this to tell "our handle is dead" from "the server is slow": when a
+    /// replace answer is `None` and this is false, the old server is gone (or was
+    /// replaced) and the daemon must reconnect/bring up rather than keep a dead
+    /// handle. `socket_accepts` alone cannot make that distinction because it
+    /// probes the path, which a late server may already have taken.
+    pub fn connection_alive(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     /// Tell the apphost process to exit (full shutdown). Best-effort.
@@ -135,10 +155,17 @@ fn reader_loop_buffered(
     pending: Pending,
     pending_replace: PendingReplace,
     inflight: Inflight,
+    connected: Arc<AtomicBool>,
 ) {
     while let Ok(Some(evt)) = recv::<HostEvt, _>(&mut r) {
         apply_evt(evt, &cache, &pending, &pending_replace, &inflight);
     }
+    // tsk-b7wpsh review 13573 item 2: the loop ends on EOF or a read error, so
+    // our connection to the app server is closed. Record it so the daemon can
+    // tell "our handle is dead" from "the server is slow" (a `None` replace
+    // answer with a live path then means a late server took the socket and the
+    // daemon must reconnect/bring up, not keep this dead handle).
+    connected.store(false, Ordering::SeqCst);
 }
 
 fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending_replace: &PendingReplace, inflight: &Inflight) {
@@ -344,6 +371,10 @@ impl AppHost for RemoteAppHost {
         let res = rx.recv_timeout(timeout);
         self.pending_replace.lock().unwrap().remove(&req_id);
         res.ok()
+    }
+
+    fn connection_alive(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     fn kill(&mut self, id: AppId) {

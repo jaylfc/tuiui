@@ -78,6 +78,17 @@ pub trait AppHost: Send {
     /// `RemoteAppHost` overrides it with the real socket request.
     fn request_replace_if_idle(&mut self, _timeout: std::time::Duration) -> Option<bool> { None }
 
+    /// Whether OUR connection to the app server is still open (tsk-b7wpsh review
+    /// 13573 item 2). In-process hosts and test fakes own no separate server, so
+    /// they are always alive. `RemoteAppHost` tracks the reader loop: it goes
+    /// false on EOF or a read error. The daemon uses this to tell "our handle is
+    /// dead" from "the server is slow": a `None` replace answer with a dead
+    /// connection means the old server is gone (or was replaced) and the daemon
+    /// must reconnect/bring up rather than keep a dead handle. `socket_accepts`
+    /// alone cannot make that distinction because it probes the path, which a
+    /// late server may already have taken.
+    fn connection_alive(&self) -> bool { true }
+
     /// Terminate the child (no-op if unknown).
     fn kill(&mut self, id: AppId);
 

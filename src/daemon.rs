@@ -311,7 +311,19 @@ fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
             Some(true) => true,
             Some(false) => false,
             None => {
-                if socket_accepts(&path) {
+                // tsk-b7wpsh review 13573 item 2: decide with OUR OWN connection
+                // liveness, not just the path. If our reader loop already saw the
+                // server close the connection, the old server is gone (or a new
+                // server took this path) and we must reconnect/bring up:
+                // `socket_accepts` alone cannot tell, because it probes the path,
+                // which a late or supervisor-started server may already have taken.
+                if !remote.connection_alive() {
+                    crate::dbg_log(
+                        "daemon: apphost startup replace: no answer and our connection is closed; \
+                         treating the old server as gone and reconnecting / bringing up the current build",
+                    );
+                    true
+                } else if socket_accepts(&path) {
                     false
                 } else {
                     crate::dbg_log(
@@ -370,6 +382,25 @@ fn connect_after_replacement(path: &std::path::Path) -> std::io::Result<crate::a
 /// request, so an app launched in between is still never closed. Returns true
 /// when it replaced the server (the caller re-runs the post-connect steps).
 fn pump_apphost_replace(core: &mut SessionCore) -> bool {
+    // tsk-b7wpsh review 13573 item 1: the pump acts only while a replace is
+    // pending. This is the SAME gate the unattended tick uses, so it also
+    // closes the attached loop: after a replacement that leaves the server on
+    // another build, `set_apphost` marks the replacement done and the predicate
+    // goes false, so neither the tick NOR `serve_client`'s per-pass pump asks
+    // again. Before this, only the tick read the flag; the attached pump ran
+    // every pass and re-asked about every backoff window (the loop survived
+    // whenever a desktop was attached).
+    if !core.apphost_replace_pending() {
+        return false;
+    }
+    // tsk-b7wpsh review 13573 item 2: while a bring-up is owed (the old server
+    // exited but the current build is not swapped in yet), skip the request and
+    // go straight to adoption. If the socket accepts, a server is already there
+    // (the supervisor started one, or a late server appeared): connect to it
+    // instead of spawning a duplicate. Otherwise bring it up, then connect.
+    if core.bring_up_owed() {
+        return pump_owed_bringup(core);
+    }
     // tsk-b7wpsh review item 7: while a request is in flight (or a replacement
     // failed), do not hammer the host every tick — each unanswered `ReplaceIfIdle`
     // blocks the render loop for its 2 s timeout. Ask again only after the
@@ -403,19 +434,18 @@ fn pump_apphost_replace(core: &mut SessionCore) -> bool {
     if !should_ask {
         return false;
     }
-    // Phase 1b: mark the attempt BEFORE the blocking request, then ask. Marking
-    // first means an unanswered request (timeout, or a server that died before
-    // replying) is not repeated every tick; the marker is set on `core` (not the
-    // borrowed host), so the borrow from 1a has already ended.
-    // tsk-b7wpsh review 13436 item C: reap finished seats before the request, so
-    // an app that exited between `step_seat_watch()` / `reap_dead()` and here is
-    // handled (and restarted) once; `set_apphost` closes the exit window without
-    // `handle_seat_exit`, so a lost reap would strand the seat.
+    // Phase 1b: reap finished seats, then ask. tsk-b7wpsh review 13436 item C:
+    // reap finished seats before the request, so an app that exited between
+    // `step_seat_watch()` / `reap_dead()` and here is handled (and restarted)
+    // once; `set_apphost` closes the exit window without `handle_seat_exit`, so
+    // a lost reap would strand the seat.
     core.reap_dead();
-    // tsk-b7wpsh review 13436 item B: a replacement is being performed this
-    // daemon life. Set the flag BEFORE the request so even a failed bring-up
-    // cannot re-ask afterwards (the pump would loop about every backoff window).
-    core.note_replace_attempted();
+    // tsk-b7wpsh review 13573 item 1: do NOT mark the attempt here. The
+    // replacement is only "done" once a new server is actually swapped in
+    // (`set_apphost` records that) or a startup replace returned true; marking
+    // before the request would stop a busy answer, a timeout on a live server,
+    // or a failed bring-up from ever being retried. Leaving it unset keeps the
+    // pending predicate true so the pump retries after the backoff.
     core.note_replace_request();
     let answer = core.apphost_mut().request_replace_if_idle(Duration::from_secs(2));
     let path = crate::protocol::apphost_socket_path();
@@ -425,12 +455,22 @@ fn pump_apphost_replace(core: &mut SessionCore) -> bool {
         // Busy or refused: the server is alive, keep it and retry after the
         // backoff.
         Some(false) => false,
-        // No answer (timeout or a lost reply). The server may have exited
-        // without answering (review 13436 item A): probe the socket, and if it
-        // no longer accepts, treat the server as exited and go on to the
-        // bring-up instead of stranding on a dead handle.
+        // No answer (timeout or a lost reply). tsk-b7wpsh review 13573 item 2:
+        // decide with OUR OWN connection liveness, not just the path. If our
+        // reader loop already saw the server close the connection, the old
+        // server is gone (or was replaced by a late server on this path) and we
+        // must reconnect/bring up: `socket_accepts` alone cannot tell, because
+        // it probes the path, which a late server may already have taken. If our
+        // connection is still open, the path accepting means a live server is
+        // still there; keep it and retry.
         None => {
-            if socket_accepts(&path) {
+            if !core.apphost_connection_alive() {
+                crate::dbg_log(
+                    "daemon: deferred apphost replace: no answer and our connection is closed; \
+                     treating the old server as gone and reconnecting / bringing up the current build",
+                );
+                true
+            } else if socket_accepts(&path) {
                 false
             } else {
                 crate::dbg_log(
@@ -455,18 +495,88 @@ fn pump_apphost_replace(core: &mut SessionCore) -> bool {
     let replacement = match connect_after_replacement(&path) {
         Ok(r) => r,
         Err(e) => {
-            // tsk-b7wpsh review item 7: the replacement failed (e.g. the service
-            // is still activating). Keep the old host in place but RETRY on later
-            // ticks instead of leaving the session unable to start apps until a
-            // reload: `replace_state` stays `Some`, so the pending predicate keeps
-            // waking the loop and the backoff spaces the attempts out.
-            crate::dbg_log(&format!("daemon: deferred apphost replace: replacement failed: {e}; retrying"));
+            // tsk-b7wpsh review 13573 item 2: the old server has exited, so the
+            // bring-up is owed. Mark it owed so later passes skip the request and
+            // adopt a server that appears on the socket (instead of re-asking the
+            // dead handle and stranding on it). Keep `replace_state` so the tick
+            // stays alive, and the backoff spaces the retries out.
+            core.note_bring_up_owed();
+            crate::dbg_log(&format!("daemon: deferred apphost replace: replacement failed: {e}; a bring-up is owed, retrying"));
             return false;
         }
     };
     core.set_apphost(Box::new(replacement));
+    core.clear_bring_up_owed();
     core.clear_replace_state();
-    crate::dbg_log("daemon: deferred apphost replace: idle old-build server replaced with the current build");
+    // tsk-b7wpsh review 13573 item 3: the new server may STILL be another build
+    // (the service runs a different binary). Log accordingly: "replaced with the
+    // current build" only when the new server reports the current build; otherwise
+    // log the kept other build once (as asked in 13436), so the log does not claim
+    // a replacement that did not happen.
+    let new_build = core.apphost_build_version();
+    match new_build.as_deref() {
+        Some(b) if b == crate::VERSION => {
+            crate::dbg_log("daemon: deferred apphost replace: idle old-build server replaced with the current build");
+        }
+        Some(b) => {
+            crate::dbg_log(&format!(
+                "daemon: deferred apphost replace: kept the other build ({b}); Settings shows it is on the older version"
+            ));
+        }
+        None => {
+            crate::dbg_log("daemon: deferred apphost replace: the new server reports no build (old apphost); kept it");
+        }
+    }
+    true
+}
+
+/// tsk-b7wpsh review 13573 item 2: a bring-up is owed (the old server exited but
+/// the current build is not swapped in yet). Skip the `ReplaceIfIdle` request
+/// and go straight to adoption. If the socket already accepts, a server is there
+/// (the supervisor started one, or a late server appeared on this path): connect
+/// to it instead of spawning a duplicate (two servers on one socket is exactly
+/// the stranding this prevents). Otherwise bring the current build up, then
+/// connect. Clears the owed flag on a successful swap; on a failed bring-up it
+/// stays owed so the next pass retries (the backoff still spaces the attempts).
+fn pump_owed_bringup(core: &mut SessionCore) -> bool {
+    let path = crate::protocol::apphost_socket_path();
+    // Never spawn when the socket already accepts: a server is there, connect.
+    if !socket_accepts(&path) {
+        wait_for_socket_gone(&path);
+    }
+    let replacement = match connect_after_replacement(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::dbg_log(&format!(
+                "daemon: owed bring-up failed: {e}; still owed, retrying after the backoff"
+            ));
+            return false;
+        }
+    };
+    core.set_apphost(Box::new(replacement));
+    core.clear_bring_up_owed();
+    core.clear_replace_state();
+    // tsk-b7wpsh review 13573 item 3: the adopted server may STILL be another
+    // build. Log accordingly so the log does not claim a current-build adoption
+    // that did not happen.
+    let new_build = core.apphost_build_version();
+    match new_build.as_deref() {
+        Some(b) if b == crate::VERSION => {
+            crate::dbg_log(
+                "daemon: owed bring-up adopted a current-build apphost; replace state cleared",
+            );
+        }
+        Some(b) => {
+            crate::dbg_log(&format!(
+                "daemon: owed bring-up kept the other build ({b}); Settings shows it is on the older version"
+            ));
+        }
+        None => {
+            crate::dbg_log(
+                "daemon: owed bring-up kept a server that reports no build (old apphost)",
+            );
+        }
+    }
     true
 }
 
