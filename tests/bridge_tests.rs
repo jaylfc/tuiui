@@ -508,7 +508,11 @@ fn a_flood_of_requests_leaves_the_other_apps_usable() {
     };
     for n in 0..5 {
         let word = format!("still-here-{n}");
-        assert!(env.run(&["send", "bbb", "--enter", &word]).status.success());
+        let start = Instant::now();
+        let o = env.run(&["send", "bbb", "--enter", &word]);
+        let took = start.elapsed();
+        println!("send {n} took {took:?}");
+        assert!(o.status.success(), "send {n} after {took:?}: {}", String::from_utf8_lossy(&o.stderr));
         poll("the other app to read", || env.text(b).contains(&word).then_some(()));
     }
     // Stopped in the middle of it: what still waits in the pipe is not sent.
@@ -522,25 +526,36 @@ fn a_flood_of_requests_leaves_the_other_apps_usable() {
     });
 }
 
+fn say(s: &mut std::os::unix::net::UnixStream, evt: &HostEvt) {
+    writeln!(s, "{}", serde_json::to_string(evt).unwrap()).unwrap();
+}
+
+/// A bridge attached to app 7 of a stand-in app server, the server's end of
+/// the connection, and the requests that arrive there.
+fn fake_apphost(env: &Env) -> (Bridge, std::os::unix::net::UnixStream, impl Iterator<Item = HostReq> + Send) {
+    let l = std::os::unix::net::UnixListener::bind(env.root.join("inst").join("apphost.sock")).unwrap();
+    let mut br = Bridge::start(env, &["--app", "7"]);
+    let (mut s, _) = l.accept().unwrap();
+    let mut got = BufReader::new(s.try_clone().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str::<HostReq>(&l.unwrap()).unwrap());
+    let roster = r#"{"Roster":{"apps":[{"app":7,"meta":[],"pid":null}],"proto":12}}"#;
+    say(&mut s, &serde_json::from_str(roster).unwrap());
+    assert!(matches!(got.next(), Some(HostReq::Watch { .. })));
+    say(&mut s, &HostEvt::Frame {
+        app: 7, grid: tuiui::buffer::CellBuffer::new(80, 24), placements: vec![], images: vec![], alive: true,
+        mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
+    });
+    br.expect("the frame", is_frame);
+    (br, s, got)
+}
+
 /// An app server that does not get round to the requests has only a few of them
 /// waiting, however many the far end sends.
 #[test]
 fn a_busy_app_server_gets_few_requests_at_once() {
     let env = Env::empty("busy");
-    let l = std::os::unix::net::UnixListener::bind(env.root.join("inst").join("apphost.sock")).unwrap();
-    let mut br = Bridge::start(&env, &["--app", "7"]);
-    let (mut s, _) = l.accept().unwrap();
-    let mut got = BufReader::new(s.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<HostReq>(&l.unwrap()).unwrap());
-    let mut say = |evt: &HostEvt| writeln!(s, "{}", serde_json::to_string(evt).unwrap()).unwrap();
-    let roster = r#"{"Roster":{"apps":[{"app":7,"meta":[],"pid":null}],"proto":12}}"#;
-    say(&serde_json::from_str(roster).unwrap());
-    assert!(matches!(got.next(), Some(HostReq::Watch { .. })));
-    say(&HostEvt::Frame {
-        app: 7, grid: tuiui::buffer::CellBuffer::new(80, 24), placements: vec![], images: vec![], alive: true,
-        mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
-    });
-    br.expect("the frame", is_frame);
-
+    let (mut br, mut s, got) = fake_apphost(&env);
     let mut w = br.stdin.take().unwrap();
     let line = serde_json::to_string(&HostReq::Scroll { app: 7, lines: 1 }).unwrap() + "\n";
     std::thread::spawn(move || while w.write_all(line.as_bytes()).is_ok() {});
@@ -557,6 +572,27 @@ fn a_busy_app_server_gets_few_requests_at_once() {
         }
         assert!(n <= 64, "round {round}: {n} requests");
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "round {round}: it waits for the answer");
-        say(&HostEvt::AppList { apps: vec![] });
+        say(&mut s, &HostEvt::AppList { apps: vec![] });
+    }
+}
+
+/// The answer to a check shows how long the app server needed. The bridge then
+/// leaves it alone for a multiple of that, so the other apps get their turn.
+#[test]
+fn after_a_slow_request_the_bridge_leaves_the_app_server_alone() {
+    let env = Env::empty("pause");
+    let (mut br, mut s, got) = fake_apphost(&env);
+    let mut w = br.stdin.take().unwrap();
+    let line = serde_json::to_string(&HostReq::Resize { app: 7, cols: 90, rows: 30 }).unwrap() + "\n";
+    std::thread::spawn(move || while w.write_all(line.as_bytes()).is_ok() {});
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || got.for_each(|r| tx.send(r).unwrap_or(())));
+    for round in 0..3 {
+        assert!(matches!(rx.recv_timeout(DEADLINE), Ok(HostReq::Resize { .. })), "round {round}");
+        assert!(matches!(rx.recv_timeout(DEADLINE), Ok(HostReq::ListApps)), "round {round}");
+        std::thread::sleep(Duration::from_millis(200));
+        say(&mut s, &HostEvt::AppList { apps: vec![] });
+        let early = rx.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "round {round}: {early:?} too soon after a request that took 200 ms");
     }
 }
