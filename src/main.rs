@@ -44,6 +44,7 @@ use tuiui::protocol::{server_argv, socket_dir, socket_path};
 use tuiui::reexec::{self, Decision, Identity};
 use tuiui::system::run_capped;
 use tuiui::agentstate::{State, WaitStep};
+use tuiui::apphost::proto::InputOutcome;
 
 /// A server that fails to start (e.g. a socket dir we must not use) prints one
 /// clear line instead of the default `Error: Os { .. }` debug dump.
@@ -382,7 +383,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             return Err(format!("tuiui launch: app {} already has the launch name {name}; pick another --name", a.id));
         }
     }
-    let known: std::collections::HashSet<u64> = before.iter().map(|a| a.app).collect();
+    let known: std::collections::HashMap<u64, Option<u32>> = before.iter().map(|a| (a.app, a.pid)).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
     let msg = ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized, answers: la.answers.clone(), answer_timeout: la.answer_timeout };
@@ -392,11 +393,26 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     // The daemon spawns asynchronously: poll the apphost for the new app.
     let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut away = false;
     loop {
-        let (_, now) = query_app_list().map_err(|e| e.to_string())?;
+        let now = match query_app_list() {
+            Ok((_, now)) => now,
+            // The app server is being replaced: the desktop opens the app in the
+            // next one.
+            Err(e) => {
+                away = true;
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("{e}\ntuiui launch: the app opens as soon as the app server is back; do not launch it again"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         // Prefer a new app running our command; the daemon may wrap a catalog
         // CLI tool in a shell, so a single new app of any command is ours too.
-        let fresh: Vec<_> = now.iter().filter(|a| !known.contains(&a.app)).collect();
+        // The next app server counts its apps from 1 again.
+        let is_new = |a: &tuiui::apphost::AppListEntry| known.get(&a.app).is_none_or(|pid| away && *pid != a.pid);
+        let fresh: Vec<_> = now.iter().filter(|a| is_new(a)).collect();
         let found = fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None });
         if let Some(app) = found {
             // The window meta (and so the launch name app targets use) reaches
@@ -421,7 +437,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             return Ok(Launched { app: id, pid: app.pid, name });
         }
         if std::time::Instant::now() >= deadline {
-            return Err("tuiui launch: no new app appeared within 5s (is the command valid?)".into());
+            return Err("tuiui launch: no new app appeared within 5s (is the command valid? If the app server is just being replaced, the app still opens)".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1198,6 +1214,8 @@ struct HostConn {
     r: std::io::BufReader<UnixStream>,
     deadline: std::time::Instant,
     next_req: u64,
+    /// The app server's protocol version, from its roster.
+    proto: u32,
 }
 
 fn host_busy() -> ! {
@@ -1246,6 +1264,7 @@ impl HostConn {
             r: std::io::BufReader::new(s.try_clone()?),
             deadline: std::time::Instant::now() + timeout,
             next_req: 1,
+            proto: 0,
         };
         c.arm();
         let proto = match recv::<HostEvt, _>(&mut c.r) {
@@ -1255,6 +1274,7 @@ impl HostConn {
             Err(e) if timed_out(&e) => host_busy(),
             Err(e) => return Err(e),
         };
+        c.proto = proto;
         // An older apphost would skip the request and never answer.
         if proto < min_proto {
             eprintln!("{}", too_old(proto));
@@ -1364,18 +1384,24 @@ impl HostConn {
         }
     }
 
-    /// Write `bytes` to `app`'s PTY via `HostReq::Input`, then wait for a
-    /// `ListApps` round trip. The apphost handles one connection's requests in
-    /// order, so the reply proves the input was applied before we exit; an old
-    /// apphost could otherwise drop the connection, input unread, on failing
-    /// to write a frame to a CLI that had already gone.
-    fn input(&mut self, app: u64, bytes: Vec<u8>) -> std::io::Result<()> {
-        use tuiui::apphost::proto::{send, HostReq};
-        // Writes use the 3 s write timeout set at connect.
-        send(&mut self.r.get_mut(), &HostReq::Input { app, bytes })?;
-        // `bracketed_paste` may have left a short read timeout behind.
-        let _ = self.r.get_ref().set_read_timeout(Some(IO_TIMEOUT));
-        self.list_apps().map(|_| ())
+    /// Write `bytes` to `app`'s PTY and return what became of it. An app server
+    /// older than [`INPUT_REPLY_PROTO`](tuiui::apphost::proto::INPUT_REPLY_PROTO)
+    /// does not say (it waits until the app reads), so a `ListApps` round trip
+    /// proves only that the input was applied before we exit: requests of one
+    /// connection are handled in order.
+    fn input(&mut self, app: u64, bytes: Vec<u8>) -> std::io::Result<InputOutcome> {
+        use tuiui::apphost::proto::{send, HostEvt, HostReq, INPUT_REPLY_PROTO};
+        if self.proto < INPUT_REPLY_PROTO {
+            send(&mut self.r.get_mut(), &HostReq::Input { app, bytes, req_id: 0 })?;
+            self.list_apps()?;
+            return Ok(InputOutcome::Queued);
+        }
+        let req_id = self.next_req;
+        self.next_req += 1;
+        self.ask(HostReq::Input { app, bytes, req_id }, |e| match e {
+            HostEvt::InputDone { req_id: r, outcome, .. } if r == req_id => Some(outcome),
+            _ => None,
+        })
     }
 }
 
@@ -1550,10 +1576,9 @@ const PASTE_PROBE: Duration = IO_TIMEOUT;
 const ENTER_PAUSE: Duration = Duration::from_millis(100);
 
 /// `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>`: write input to
-/// an app's PTY with the apphost's existing `HostReq::Input` (no protocol
-/// change). Multi-line or long text is wrapped in bracketed-paste markers only
-/// if the app's latest frame says it enabled DECSET 2004; otherwise it is sent
-/// raw. Prints nothing on success (`--json`: `{"app":ID,"bytes":N}`).
+/// an app's PTY with `HostReq::Input`. Multi-line or long text is wrapped in
+/// bracketed-paste markers only if the app's latest frame says it enabled
+/// DECSET 2004; otherwise it is sent raw. Prints nothing on success (`--json`: `{"app":ID,"bytes":N}`).
 fn send_input(args: &[String]) -> std::io::Result<()> {
     use tuiui::{sendargs, sendkeys};
     let parsed = sendargs::parse(args).unwrap_or_else(|e| {
@@ -1606,14 +1631,26 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
         sendkeys::encode_text(&parsed.text, bracketed).unwrap_or_else(|e| usage_err(e))
     };
     let n = bytes.len() + usize::from(parsed.enter);
-    if parsed.enter && !bytes.is_empty() {
-        c.input(app, bytes)?;
-        std::thread::sleep(ENTER_PAUSE);
-        c.input(app, vec![b'\r'])?;
-    } else if parsed.enter {
-        c.input(app, vec![b'\r'])?;
-    } else {
-        c.input(app, bytes)?;
+    let check = |outcome: InputOutcome, unsent: &str| {
+        let why = match outcome {
+            InputOutcome::Queued => return,
+            InputOutcome::Gone => "has exited",
+            InputOutcome::Full | InputOutcome::EnterHeld => "is not reading its input and its queue is full",
+        };
+        eprintln!("tuiui: app {app} {why}; {unsent}");
+        std::process::exit(1);
+    };
+    let text = !bytes.is_empty();
+    // An empty input still makes the round trip that proves the app server answers.
+    if text || !parsed.enter {
+        check(c.input(app, bytes)?, "nothing was sent");
+    }
+    if parsed.enter {
+        if text {
+            std::thread::sleep(ENTER_PAUSE);
+        }
+        let unsent = if text { "the text was queued, Enter was not" } else { "nothing was sent" };
+        check(c.input(app, vec![b'\r'])?, unsent);
     }
     tuiui::dbg_log(&format!("send: app {app}, {n} bytes"));
     if parsed.json {

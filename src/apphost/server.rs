@@ -10,7 +10,7 @@
 //! second connection queued behind the attached daemon forever (so `tuiui ps`
 //! hung while a desktop was attached).
 
-use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, RosterEntry, MAX_READ_LINES};
+use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, InputOutcome, RosterEntry, MAX_READ_LINES};
 use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
 use crate::rebind::RebindListener;
@@ -30,20 +30,59 @@ fn lock(local: &Mutex<LocalAppHost>) -> MutexGuard<'_, LocalAppHost> {
     local.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Request tsk-b7wpsh: the daemon asks an app server of another build to exit
+/// when it owns no running app. The caller (`serve_frontend`) writes the reply
+/// on the requesting connection; when `replaced` is true the app server sets
+/// the shared shutdown flag so `run()` exits and the daemon brings up the
+/// replacement. This is the ONE place the idle decision is made, and it runs
+/// under the same host lock every `Spawn` takes, so an app launched at that
+/// exact moment is never closed: a `Spawn` that lands before the check makes
+/// `any_alive` true (the replace is refused); a `Spawn` after the appserver
+/// exited reaches the replacement appserver.
+fn replace_if_idle(local: &Mutex<LocalAppHost>, shutdown: &AtomicBool, req_id: u64) -> HostEvt {
+    // Hold the lock across the check AND the shutdown-flag write, so the flag
+    // is set before the lock is released and a concurrent `Spawn` cannot slip
+    // in between the check and the exit.
+    let mut host = lock(local);
+    if host.any_alive() {
+        // Still owns a running app: stay up. (An exited-but-listed app does
+        // not count as running; the daemon reaps those windows anyway.)
+        return HostEvt::ReplaceResult {
+            req_id,
+            replaced: false,
+            reason: Some("running app".into()),
+        };
+    }
+    crate::dbg_log(&format!("apphost: ReplaceIfIdle {req_id}: idle, exiting for the replacement"));
+    shutdown.store(true, Ordering::SeqCst);
+    HostEvt::ReplaceResult { req_id, replaced: true, reason: None }
+}
+
 /// Run the apphost event loop until a frontend sends `Shutdown`.
 pub fn run() -> std::io::Result<()> {
     let path = apphost_socket_path();
     // If another apphost is already listening (e.g. the service started it, or the
     // daemon spawned it), exit cleanly rather than rebinding the socket. Combined
     // with "restart on failure only", a redundant service start won't loop.
-    if UnixStream::connect(&path).is_ok() {
-        crate::dbg_log("apphost: another instance already running; exiting");
+    let another_runs = || {
+        let runs = UnixStream::connect(&path).is_ok();
+        if runs {
+            crate::dbg_log("apphost: another instance already running; exiting");
+        }
+        runs
+    };
+    if another_runs() {
         return Ok(());
     }
     let dir = socket_dir();
     if let Err(e) = crate::protocol::ensure_private_dir(&dir) {
         crate::dbg_log(&format!("apphost: refusing socket dir: {e}"));
         return Err(e);
+    }
+    // Ask again: without permission on the directory the first try cannot see a
+    // live server, and binding would take its socket (and hide its apps).
+    if another_runs() {
+        return Ok(());
     }
     let listener = RebindListener::bind(&path, "apphost")?;
     listener.watch();
@@ -115,6 +154,9 @@ struct ConnState {
     /// Apps this connection has been streaming (so it can be told `Gone` even
     /// when another connection's thread reaped the app first).
     known: HashSet<AppId>,
+    /// Apps that did not get text this connection sent, with the respawn count
+    /// at that time (a new program never saw the text). See [`input`].
+    text_lost: HashMap<AppId, u64>,
     /// `Some` once the frontend sent `Watch`: only these apps get frames, and
     /// the connection is a viewer (never takes bells / clipboard stores).
     watch: Option<HashSet<u64>>,
@@ -134,6 +176,7 @@ impl ConnState {
         self.clip_seen.remove(&id);
         self.respawn_seen.remove(&id);
         self.known.remove(&id);
+        self.text_lost.remove(&id);
     }
 
     fn watches(&self, id: AppId) -> bool {
@@ -178,7 +221,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                 RosterEntry { app: id.0, meta: host.meta(id).unwrap_or_default(), pid: host.pid(id) }
             })
             .collect();
-        HostEvt::Roster { apps, proto: crate::apphost::proto::PROTO_VERSION }
+        HostEvt::Roster { apps, proto: crate::apphost::proto::PROTO_VERSION, build: Some(crate::VERSION.to_string()) }
     };
     // Best-effort: a short-lived connection (e.g. `tuiui kill` sending Shutdown)
     // may close before we finish writing the roster. Don't abandon the
@@ -207,6 +250,21 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     shutdown.store(true, Ordering::SeqCst);
                     return;
                 }
+                // tsk-b7wpsh: the daemon asks this app server to exit when it
+                // owns no running app (it runs another build). The decision is
+                // atomic under the host lock; when it exits, the reply is best
+                // effort (the daemon also probes the socket, so a lost reply
+                // cannot strand it).
+                HostReq::ReplaceIfIdle { req_id } => {
+                    let evt = replace_if_idle(local, shutdown, req_id);
+                    let replaced = matches!(evt, HostEvt::ReplaceResult { replaced: true, .. });
+                    let _ = send(&mut writer, &evt);
+                    if replaced {
+                        // Exiting: no more frames to stream on this connection.
+                        return;
+                    }
+                    None
+                }
                 HostReq::Watch { apps } => {
                     st.watch = Some(apps.into_iter().collect());
                     // Stop tracking apps that are now filtered out.
@@ -216,7 +274,32 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     }
                     None
                 }
-                other => handle_req(&mut lock(local), other),
+                HostReq::Input { app, bytes, req_id } => input(&mut lock(local), &mut st, AppId(app), &bytes, req_id),
+                other => {
+                    // tsk-b7wpsh review item 5: `replace_if_idle` sets the
+                    // shutdown flag under the host lock on ITS connection, but
+                    // this is a DIFFERENT connection that may take the lock right
+                    // after. Re-check the flag under THIS lock acquisition, so a
+                    // Spawn/Respawn that lands after the idle decision is refused
+                    // instead of applied (run() would then kill it and the launch
+                    // is lost). A Spawn that lands BEFORE the decision makes
+                    // any_alive true, so replace_if_idle refuses instead; the two
+                    // cases together mean a launch racing the replace is never
+                    // silently closed. The check and the apply share one lock
+                    // acquisition, so it cannot slip in between them.
+                    let mut host = lock(local);
+                    if shutdown.load(Ordering::SeqCst) {
+                        match other {
+                            HostReq::Spawn { req_id, .. } | HostReq::Respawn { req_id, .. } => Some(HostEvt::SpawnFailed {
+                                req_id,
+                                error: "the app server is being replaced after an update; try again in a moment".to_string(),
+                            }),
+                            _ => handle_req(&mut host, other),
+                        }
+                    } else {
+                        handle_req(&mut host, other)
+                    }
+                }
             };
             if let Some(evt) = reply {
                 if !peer_gone && send(&mut writer, &evt).is_err() {
@@ -239,6 +322,32 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     }
 }
 
+/// Pass input on to an app and answer its sender (see `HostEvt::InputDone`).
+///
+/// When text was dropped, the Enter that follows it would submit whatever the
+/// app had before, so the next Enter from the same connection is held back once.
+/// Longer text that does arrive lifts that: the Enter then belongs to it.
+fn input(host: &mut LocalAppHost, st: &mut ConnState, id: AppId, bytes: &[u8], req_id: u64) -> Option<HostEvt> {
+    let run = host.respawn_total(id);
+    let enter = bytes == b"\r";
+    let outcome = if enter && host.is_alive(id) && st.text_lost.remove(&id) == Some(run) {
+        InputOutcome::EnterHeld
+    } else {
+        let outcome = host.try_input(id, bytes);
+        let mouse = bytes.starts_with(b"\x1b[<") || bytes.starts_with(b"\x1b[M");
+        // Other escape sequences are keys such as an arrow, not text.
+        let text = bytes.len() > 1 && (bytes[0] != 0x1b || bytes.starts_with(b"\x1b[200~"));
+        if outcome == InputOutcome::Full && !enter && !mouse {
+            st.text_lost.insert(id, run);
+        } else if outcome == InputOutcome::Queued && text {
+            st.text_lost.remove(&id);
+        }
+        outcome
+    };
+    let lost = matches!(outcome, InputOutcome::Full | InputOutcome::EnterHeld);
+    (req_id != 0 || lost).then_some(HostEvt::InputDone { req_id, app: id.0, outcome })
+}
+
 /// Apply one (non-Shutdown/Watch) request to the host; returns the reply, if any.
 fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
     match req {
@@ -248,10 +357,6 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
                 Ok(id) => HostEvt::Spawned { req_id, app: id.0, pid: host.pid(id) },
                 Err(e) => HostEvt::SpawnFailed { req_id, error: e.to_string() },
             })
-        }
-        HostReq::Input { app, bytes } => {
-            host.input(AppId(app), &bytes);
-            None
         }
         HostReq::Resize { app, cols, rows } => {
             host.resize(AppId(app), cols, rows);
@@ -283,7 +388,10 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
         }
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),
         // Handled by the caller (they touch connection / process state).
-        HostReq::Shutdown | HostReq::Watch { .. } => None,
+        HostReq::Shutdown | HostReq::Watch { .. } | HostReq::Input { .. } => None,
+        // Handled by the caller: it decides under the host lock whether to exit
+        // (tsk-b7wpsh), which this generic path cannot do.
+        HostReq::ReplaceIfIdle { .. } => None,
     }
 }
 

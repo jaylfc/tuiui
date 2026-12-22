@@ -524,12 +524,16 @@ except `tuiui view`, which renders full-screen in the current one.
   `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `C-<letter>`
   (control byte, `C-c` is 0x03) and `M-<char>` (ESC then the char); an unknown
   name exits 2 and sends nothing. Prints nothing on success; with `--json`,
-  `{"app":ID,"bytes":N}` where N is the number of bytes written. Exit 1 for no
-  apphost, an unknown or exited app (`no app <id>`), or a timeout; 2 for bad
-  arguments, an unknown key name or text over 192 KiB.
+  `{"app":ID,"bytes":N}` where N is the number of bytes queued for the app
+  (it may not have read them yet). Exit 1 for no apphost, an unknown or exited
+  app, a timeout, or an app that is not reading and whose input queue (1 MiB)
+  is full: stderr then says what was not sent; 2 for bad arguments, an unknown
+  key name or text over 192 KiB.
 
-  Wire path: one `HostReq::Input { app, bytes }` on the apphost socket, with
-  no protocol change (any apphost version accepts it). Bracketed paste rule:
+  Wire path: one `HostReq::Input { app, bytes, req_id }` on the apphost socket
+  per write (the text, then the `\r`), each answered as described under "Input"
+  below. Any apphost version accepts it; one older than v12 does not answer, and
+  the CLI then makes a `ListApps` round trip instead. Bracketed paste rule:
   text that contains a newline or is longer than 256 bytes (the payload only,
   not the paste markers) is wrapped in `ESC[200~` ... `ESC[201~` ONLY if the
   app's latest `Frame` has `bracketed_paste` true (protocol v6+). The CLI
@@ -599,6 +603,31 @@ unknown); and `waiting_for` is what a `waiting` session is waiting for, or
 rules that ended without matching (timed out or cancelled by the person), as a
 list of their TEXT; empty for every app that was not launched with `--answer`.
 
+### Input (`PROTO_VERSION` 12)
+
+`HostReq::Input { app, bytes, req_id }` queues `bytes` for the app and never
+waits for it to read them. At most 1 MiB waits for one app; a message that does
+not fit is dropped whole. The sender, and only the sender, is told with
+`HostEvt::InputDone { req_id, app, outcome }`:
+
+- `Queued`: waiting for the app, or already read by it.
+- `Full`: dropped, the app is not reading and its queue is full.
+- `EnterHeld`: see below; nothing was sent.
+- `Gone`: no such app, or it has exited.
+
+With a `req_id` every input is answered. Without one (`req_id` absent or 0, what
+the desktop and `tuiui view` send) only `Full` and `EnterHeld` are, with
+`req_id` 0; both then show a line over the bottom row for 6 seconds.
+
+**Held Enter.** When text was dropped, the Enter after it would submit whatever
+the app had before. So the next lone `\r` from the same connection is held back,
+once; a second one goes through. Text of more than one byte that is queued in
+between lifts it, and so does a respawn of the app. A dropped mouse report or a
+dropped Enter holds nothing.
+
+An apphost older than v12 ignores `req_id` and never answers, so check the
+roster `proto >= 12` before waiting for `InputDone`.
+
 ### Respawn (apphost protocol v7)
 
 `tuiui restart` talks to the apphost directly with `HostReq::Respawn { req_id,
@@ -626,9 +655,10 @@ to 2 seconds for it to exit. All of this happens under the host lock, so no
 connection sees the app as dead and the daemon's `reap_dead` does not close its
 window. Window metadata is untouched.
 
-`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 10: v8 adds
+`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 12: v8 adds
 `HostEvt::Frame.scroll_offset`, v9 `HostEvt::Gone.exit`, v10 the respawn
-broadcast and the wide-char spacer columns, each read as the old behaviour by
+broadcast and the wide-char spacer columns, v11 `Roster.build` and
+`ReplaceIfIdle`, v12 the answer to `Input`, each read as the old behaviour by
 an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and
 never answers, so the CLI checks the roster `proto >= 7` before sending it.
