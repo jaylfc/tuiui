@@ -32,10 +32,23 @@ use std::collections::HashMap;
 
 /// tsk-b7wpsh review item 7: how long the deferred apphost-replace pump waits
 /// after an unanswered (or failed) `ReplaceIfIdle` request before asking again.
-/// Each unanswered request blocks the render loop for its 2 s timeout, so the
-/// pump must not repeat one every tick; 5 s spaces the attempts out while still
-/// replacing an idle old-build server promptly.
+/// 5 s spaces the attempts out while still replacing an idle old-build server
+/// promptly.
 const REPLACE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a launch waits for an app server that is being replaced: less than
+/// the 5 s after which `tuiui launch` reports that no app appeared.
+const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How a replacement of the app server ended.
+pub enum Replaced {
+    /// The old server is busy or alive: keep it.
+    Kept,
+    /// The replacement is up.
+    Up(Box<dyn AppHost>),
+    /// The old server is gone and nothing replaced it yet.
+    Failed(std::io::Error),
+}
 
 /// The current epoch second, for the seat restart watch (tsk-cednkh). The pure
 /// rules take time as an argument; this is the daemon's clock.
@@ -709,6 +722,11 @@ pub struct SessionCore {
     /// connect on later ticks instead of leaving the dead host in place until
     /// a reload. Cleared on a successful swap.
     replace_state: Option<std::time::Instant>,
+    /// The running replacement of the app server; its thread sends one result.
+    replace_job: Option<std::sync::mpsc::Receiver<Replaced>>,
+    /// The old app server has exited and no replacement is connected yet: the
+    /// next job skips the request, which only a dead connection would get.
+    replace_owed: bool,
     /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
     /// this daemon life. When the server that came up after it STILL reports
     /// another build (the service runs a different binary), the pump must not
@@ -806,6 +824,8 @@ impl SessionCore {
             seats_cache: std::cell::RefCell::new(None),
             quiet_apply: false,
             replace_state: None,
+            replace_job: None,
+            replace_owed: false,
             replace_attempted: false,
         };
         core.generate_role_icons();
@@ -939,6 +959,78 @@ impl SessionCore {
     /// up on a host that is no longer another build).
     pub fn clear_replace_state(&mut self) {
         self.replace_state = None;
+    }
+
+    /// Replace the app server on a thread; [`poll_replacement`](Self::poll_replacement)
+    /// picks up the result.
+    pub fn start_replacement(&mut self, work: impl FnOnce() -> Replaced + Send + 'static) {
+        self.note_replace_request();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        self.replace_job = Some(rx);
+    }
+
+    pub fn replacement_running(&self) -> bool {
+        self.replace_job.is_some()
+    }
+
+    pub fn replacement_owed(&self) -> bool {
+        self.replace_owed
+    }
+
+    /// Use the replacement app server if it is up. Never waits.
+    pub fn poll_replacement(&mut self) {
+        if let Some(done) = self.wait_for_replacement(std::time::Duration::ZERO) {
+            self.finish_replacement(done);
+        }
+    }
+
+    /// The result of the running replacement, if it arrives within `limit`.
+    pub fn wait_for_replacement(&mut self, limit: std::time::Duration) -> Option<Replaced> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let done = match self.replace_job.as_ref()?.recv_timeout(limit) {
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => Replaced::Failed(std::io::Error::other("the worker stopped")),
+            Ok(done) => done,
+        };
+        self.replace_job = None;
+        Some(done)
+    }
+
+    fn finish_replacement(&mut self, done: Replaced) {
+        // The job may have taken longer than the backoff; start it from here.
+        self.note_replace_request();
+        match done {
+            Replaced::Kept => {}
+            Replaced::Failed(e) => {
+                self.replace_owed = true;
+                crate::dbg_log(&format!("daemon: no app server after the replace yet: {e}; trying again"));
+            }
+            Replaced::Up(host) => {
+                self.replace_owed = false;
+                self.set_apphost(host);
+                self.clear_replace_state();
+                // The new server may STILL be another build (the service can run
+                // a different binary): it is kept, and the log says so.
+                crate::dbg_log(&match self.apphost_build_version().as_deref() {
+                    Some(b) if b == crate::VERSION => "daemon: the old app server was replaced with the current build".to_string(),
+                    Some(b) => format!("daemon: kept an app server of another build ({b}); Settings shows it is on the older version"),
+                    None => "daemon: kept an app server that reports no build".to_string(),
+                });
+                self.restore_windows_from_host();
+                self.check_apphost_compat();
+            }
+        }
+    }
+
+    /// An app launched while the app server is being replaced belongs in the new
+    /// one; the old one would lose it. Normally that is a fraction of a second.
+    fn settle_replacement(&mut self) {
+        if let Some(done) = self.wait_for_replacement(LAUNCH_WAIT) {
+            self.finish_replacement(done);
+        }
     }
 
     /// Drain finished thumbnails into the image store, then (re)assign them to the
@@ -1167,7 +1259,7 @@ impl SessionCore {
 
     /// tsk-b7wpsh item 4: swap the app server this session is backed by. The
     /// daemon calls this only after an idle old-build app server has exited and
-    /// the current build is up (see `daemon::Replacer`), so the
+    /// the current build is up (see `daemon::step_replacement`), so the
     /// session owns no apps at this moment and there is no per-app state to
     /// migrate: the window map, titles and per-app input clock are cleared, and
     /// the new host's roster repopulates them on the next
@@ -3166,6 +3258,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.cfg.assistant_mode,
             dir.display()
         ));
+        self.settle_replacement();
         // "panel": right-docked, full work height, 2/5 width (clamped readable).
         // "window": a regular floating window — the popped-out mode. Either way
         // it's a normal WM window, so the user can drag/resize/maximize it.
@@ -3765,6 +3858,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// home when `None`).
     fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) -> Option<WindowId> {
         crate::dbg_log(&format!("launch_in {} cmd={}", name, command));
+        self.settle_replacement();
         // Cascade new windows with a generous offset so each one is clearly
         // visible (not buried under the previous window), clamped so the whole
         // window stays on-screen within the work area.
@@ -4976,6 +5070,10 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// `handle_seat_exit`, through the `handled_app` id plus the draining
     /// `take_exit_code`.
     pub fn step_seat_watch(&mut self) {
+        // Without an app server a restart could only fail; it runs on the next one.
+        if self.replacement_running() || self.replacement_owed() {
+            return;
+        }
         self.step_seat_watch_at(epoch_now())
     }
 
@@ -7401,7 +7499,7 @@ mod tests {
     /// this daemon. The loop is driven by `apphost_replace_pending()`: on
     /// 4ef748d a replaced-to server that reports another build keeps the pending
     /// predicate true (the `Some(b) => b != VERSION` arm), so the 1 s tick keeps
-    /// waking and the replacer re-asks about every backoff window. The
+    /// waking and `step_replacement` re-asks about every backoff window. The
     /// fix marks "a replacement already happened" and gates the build-check on
     /// it, so the predicate goes false after the first replacement.
     #[test]
