@@ -599,7 +599,8 @@ fn kill_during_the_start_stops_a_late_app_server_of_the_service() {
     });
     assert!(env.root.join("asked").exists(), "the service was never asked");
     // Past the moment that the late app server comes up.
-    std::thread::sleep(Duration::from_millis(3500).saturating_sub(begun.elapsed()));
+    // At least long enough for one that was just stopped to be gone.
+    std::thread::sleep(Duration::from_millis(3500).saturating_sub(begun.elapsed()).max(Duration::from_millis(700)));
     let up = std::os::unix::net::UnixStream::connect(env.inst.join("apphost.sock")).is_ok();
     assert!(!up, "the app server of the service was left behind after {took:?}");
     let asked = std::fs::read_to_string(env.root.join("asked")).unwrap();

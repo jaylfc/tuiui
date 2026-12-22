@@ -307,6 +307,8 @@ impl Starting {
                 return false;
             }
             // Before asking, and without the lock while it runs: it can take long.
+            // Taken back below if there is no service, or every `kill` would wait
+            // for one.
             std::mem::replace(&mut st.service, true)
         };
         let asked = crate::service::ensure_started();
