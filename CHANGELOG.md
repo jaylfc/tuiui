@@ -6,6 +6,16 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+- **`tuiui bridge --app <app> [--read-only]`: one app over a pipe, for a gateway.**
+  - **Why:** so a program that has already authenticated someone (for example a web or phone gateway) can show them one app, and let them type into it, without giving them the rest of the desktop.
+  - **What:** it speaks the app server's protocol on stdin and stdout for that one app. It can watch it, read its text, and unless `--read-only` is given, type, resize and scroll. It cannot start, kill, restart or relabel apps, shut anything down, or see other apps. A slow reader gets the newest screen instead of a backlog, and never slows the app or other viewers.
+  - **How:** `tuiui bridge --app <id or name>` (ids and names: `tuiui ps`), with `--instance <dir>` before `bridge` for another instance. Closing stdin detaches and puts back a size the bridge changed. There is no keyboard path: it is for programs.
+  - **Security:** the bridge does **no authentication** and opens no network port. Whoever starts it decides who may use it. Typing into a shell is full control of your account, so treat an interactive bridge to a shell as that, and use `--read-only` for watching.
+  - **Upgrade:** nothing to do. The app server needs protocol v3 or newer, and `ReadText` needs v4.
+  - **Rollback:** reinstall the previous version; the command is gone and nothing is stored.
+  - **Limitations:** one app per bridge; there is no whole-desktop mode yet. `Resize` outside 2 to 1000 columns or 1 to 500 rows is ignored, and so is one input request over 192 KiB. Typing a lot into an app that has stopped reading its input can stall the app server for everyone. A bridge stopped by a signal does not put the size back. Over a slow link, more than 64 MiB of images from skipped screens are dropped and not sent again. A peer that sends over 64 requests and then reads nothing is only noticed once it closes stdout.
+
 ### Changed
 - **`tuiui service install` now turns on the start at boot itself (Linux / WSL with systemd).** A start at boot needs systemd lingering, and tuiui only printed the command for you to run.
   - **What:** when lingering is measured off, install runs `loginctl --no-ask-password enable-linger <uid>` with your user id and measures again. It never uses sudo. Lingering keeps **all** your user services running after you log out, not only tuiui's. If lingering is already on, or cannot be read, nothing is run.

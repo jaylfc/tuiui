@@ -1,20 +1,44 @@
 //! `tuiui bridge --app <app> [--read-only]`: a stdio pipe to the apphost,
-//! scoped to one app.
+//! scoped to one app, for a carrier that has already decided who is on the
+//! other end. It speaks the apphost wire protocol: `HostReq` lines on stdin,
+//! `HostEvt` lines on stdout, diagnostics on stderr only.
+//!
+//! **The far end of stdin is untrusted and this process is the boundary.**
+//! Both directions go through a filter that is default deny: each `match`
+//! names every variant, so a new one does not compile until someone decides.
+//! `viewer::ViewSink` is not reused: the bridge also rewrites `Watch`, lets
+//! `ListApps` through and filters replies.
+//!
+//! The bridge never waits for stdout while reading the apphost. Frames are
+//! drop-to-latest (see [`Outbox`]), so a slow link only slows itself.
 
-use crate::apphost::proto::{HostEvt, HostReq};
+use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob};
+use crate::protocol::{read_line_capped, MAX_HOST_LINE};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-/// Largest grid a remote `Resize` may ask for.
+/// Largest grid a remote `Resize` may ask for. The process that resizes also
+/// hosts every other app, and a huge grid would exhaust its memory.
 const MAX_COLS: i32 = 1000;
 const MAX_ROWS: i32 = 500;
+/// Longest `Input`: a full paste with its markers. The apphost writes it to the
+/// PTY in one blocking write while it holds the lock every app shares.
+const MAX_INPUT_BYTES: usize = crate::paste::MAX_PASTE_BYTES + 12;
 /// Largest scroll step either way (the emulator keeps 10k lines).
 const MAX_SCROLL: i32 = 10_000;
 /// Most non-frame events (and unanswered requests) before stdin is left unread.
 const MAX_WAITING: usize = 64;
 /// Most base64 image bytes carried over from replaced frames.
 const MAX_CARRIED_IMAGE_BYTES: usize = 64 << 20;
+/// Distinct remote sizes remembered for [`restore_size`].
+const MAX_ASKED: usize = 16;
+/// How long the apphost has to answer while attaching.
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long stdout has to take what is queued once the app or apphost is gone.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Parsed `tuiui bridge` arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,62 +68,493 @@ pub fn parse_args(args: &[String]) -> Result<BridgeOpts, String> {
     app.map(|app| BridgeOpts { app, read_only }).ok_or_else(|| USAGE.to_string())
 }
 
-/// What a remote request becomes on the apphost socket (stub).
-fn filter_request(req: HostReq, _app: u64, _read_only: bool) -> Option<HostReq> {
-    Some(req)
+/// What a remote request becomes on the apphost socket: `None` = dropped.
+fn filter_request(mut req: HostReq, app: u64, read_only: bool) -> Option<HostReq> {
+    let control = |target: u64| target == app && !read_only;
+    let keep = match &mut req {
+        // Whatever it asked to watch, it watches the granted app.
+        HostReq::Watch { apps } => {
+            *apps = vec![app];
+            true
+        }
+        // The reply is cut to the granted app.
+        HostReq::ListApps => true,
+        HostReq::ReadText { app: a, .. } => *a == app,
+        HostReq::Input { app: a, bytes } => control(*a) && bytes.len() <= MAX_INPUT_BYTES,
+        HostReq::Resize { app: a, cols, rows } => {
+            control(*a) && (2..=MAX_COLS).contains(cols) && (1..=MAX_ROWS).contains(rows)
+        }
+        // Scrolling moves the view everyone shares, so it is control.
+        HostReq::Scroll { app: a, lines } => {
+            *lines = (*lines).clamp(-MAX_SCROLL, MAX_SCROLL);
+            control(*a)
+        }
+        HostReq::Spawn { .. }
+        | HostReq::Kill { .. }
+        | HostReq::Respawn { .. }
+        | HostReq::SetMeta { .. }
+        | HostReq::Shutdown => false,
+    };
+    keep.then_some(req)
 }
 
-/// What an apphost event becomes on stdout (stub).
-fn filter_event(evt: HostEvt, _app: u64) -> Option<HostEvt> {
-    Some(evt)
+/// What an apphost event becomes on stdout: `None` = not about the granted app.
+fn filter_event(mut evt: HostEvt, app: u64) -> Option<HostEvt> {
+    let keep = match &mut evt {
+        HostEvt::Frame { app: a, .. }
+        | HostEvt::Gone { app: a, .. }
+        | HostEvt::Text { app: a, .. }
+        | HostEvt::Respawned { app: a, .. } => *a == app,
+        HostEvt::Roster { apps, .. } => {
+            apps.retain(|e| e.app == app);
+            true
+        }
+        HostEvt::AppList { apps } => {
+            apps.retain(|e| e.app == app);
+            true
+        }
+        // Replies to `Spawn`, which is never forwarded.
+        HostEvt::Spawned { .. } | HostEvt::SpawnFailed { .. } => false,
+    };
+    keep.then_some(evt)
 }
 
-/// Events waiting for stdout (stub: a plain queue).
+/// Events waiting for stdout. Only the newest `Frame` of an app is kept, and
+/// it takes its place at the END, so it stays in order with `Respawned` and
+/// `Gone`. Everything else queues in order.
 #[derive(Default)]
 struct Outbox {
     events: VecDeque<HostEvt>,
+    /// Forwarded requests whose reply has not left the queue yet.
+    owed: usize,
 }
 
 impl Outbox {
-    fn push(&mut self, evt: HostEvt) {
+    fn push(&mut self, mut evt: HostEvt) {
+        if let HostEvt::Frame { app: new, .. } = &evt {
+            let same = |e: &HostEvt| matches!(e, HostEvt::Frame { app, .. } if app == new);
+            if let Some(old) = self.events.iter().position(same).and_then(|i| self.events.remove(i)) {
+                carry(old, &mut evt);
+            }
+        }
         self.events.push_back(evt);
     }
+
     fn pop(&mut self) -> Option<HostEvt> {
-        self.events.pop_front()
+        let evt = self.events.pop_front()?;
+        if matches!(evt, HostEvt::Text { .. } | HostEvt::AppList { .. }) {
+            self.owed = self.owed.saturating_sub(1);
+        }
+        Some(evt)
     }
+
     /// Note a forwarded request that will be answered.
-    fn expect_reply(&mut self) {}
+    fn expect_reply(&mut self) {
+        self.owed += 1;
+    }
+
+    /// Whether stdin should be left unread. Unanswered requests count, or a
+    /// burst of them would queue any number of replies before the first one.
     fn is_full(&self) -> bool {
-        false
+        let others = self.events.iter().filter(|e| !matches!(e, HostEvt::Frame { .. })).count();
+        self.owed > MAX_WAITING || others > MAX_WAITING
     }
 }
 
-/// The size to put back on detach (stub).
-fn restore_size(_original: (i32, i32), _asked: &[(i32, i32)], _newest: (i32, i32)) -> Option<(i32, i32)> {
-    None
+/// Move into `new` what a `Frame` carries only once, from the unwritten `old`
+/// one it replaces: image blobs (the apphost sends each id once per
+/// connection), the bell count and the clipboard store. Every other field is
+/// the app's whole current state.
+///
+/// An image the new frame does not place is still carried: it can be placed
+/// again later (the app re-places it, or the view scrolls back to live) and
+/// will not be sent again. Only over [`MAX_CARRIED_IMAGE_BYTES`] are blobs
+/// dropped, unplaced ones first, oldest first.
+fn carry(old: HostEvt, new: &mut HostEvt) {
+    let (
+        HostEvt::Frame { images: old_images, bells: old_bells, clip: old_clip, .. },
+        HostEvt::Frame { images, placements, bells, clip, .. },
+    ) = (old, new)
+    else {
+        return;
+    };
+    *bells = bells.saturating_add(old_bells);
+    *clip = clip.take().or(old_clip);
+    let mut carried: Vec<ImgBlob> = old_images
+        .into_iter()
+        .filter(|o| !images.iter().any(|n| n.image_id == o.image_id))
+        .collect();
+    let mut total: usize = carried.iter().map(|b| b.png_b64.len()).sum();
+    for placed in [false, true] {
+        carried.retain(|b| {
+            let evict = total > MAX_CARRIED_IMAGE_BYTES
+                && placements.iter().any(|p| p.image_id == b.image_id) == placed;
+            if evict {
+                total -= b.png_b64.len();
+            }
+            !evict
+        });
+    }
+    carried.append(images);
+    *images = carried;
 }
 
-/// Run the bridge (stub: copies lines both ways, numeric id only).
+/// The size to put back on detach: the one seen before the remote resized,
+/// unless the app now has a size the remote never asked for (someone else
+/// changed it). A newest frame still at the original size may only be lagging
+/// behind the remote's last `Resize`, so that restores too.
+fn restore_size(original: (i32, i32), asked: &[(i32, i32)], newest: (i32, i32)) -> Option<(i32, i32)> {
+    let changed = asked.iter().any(|a| *a != original);
+    (changed && (newest == original || asked.contains(&newest))).then_some(original)
+}
+
+/// What the threads share.
+#[derive(Default)]
+struct State {
+    outbox: Outbox,
+    /// Grid size in the first and newest frame read.
+    original: Option<(i32, i32)>,
+    newest: (i32, i32),
+    /// Sizes the remote asked for, most recent last.
+    asked: Vec<(i32, i32)>,
+    /// Nothing more will be queued (the app or the apphost is gone).
+    closed: bool,
+}
+
+impl State {
+    /// Queue an apphost event, filtered.
+    fn admit(&mut self, evt: HostEvt, app: u64) {
+        if self.closed {
+            return;
+        }
+        let Some(evt) = filter_event(evt, app) else { return };
+        match &evt {
+            HostEvt::Frame { grid, .. } => {
+                self.newest = (grid.width(), grid.height());
+                self.original.get_or_insert(self.newest);
+            }
+            HostEvt::Gone { .. } => self.closed = true,
+            _ => {}
+        }
+        self.outbox.push(evt);
+    }
+
+    fn ask(&mut self, size: (i32, i32)) {
+        self.asked.retain(|a| *a != size);
+        self.asked.push(size);
+        if self.asked.len() > MAX_ASKED {
+            self.asked.remove(0);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(&self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.changed.wait(st).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Why the bridge is ending.
+enum End {
+    /// Stdin ended, or stdout is closed.
+    Detach,
+    /// The app exited; `Gone` is queued.
+    Gone,
+    /// The apphost connection closed.
+    Closed,
+    /// Everything queued has been written.
+    Drained,
+}
+
+/// The granted app, the apphost's protocol version, and the queue seeded with
+/// the roster and everything up to the app's first frame.
+struct Attached {
+    app: u64,
+    proto: u32,
+    state: State,
+}
+
+/// Connect-time exchange: read the roster, resolve the target, `Watch` it.
+/// `Err` is the exit code, with the reason already on stderr.
+fn attach(
+    opts: &BridgeOpts,
+    r: &mut BufReader<UnixStream>,
+    w: &mut UnixStream,
+) -> std::io::Result<Result<Attached, i32>> {
+    let deadline = Instant::now() + ATTACH_TIMEOUT;
+    let busy = || {
+        eprintln!("{}", crate::pslist::BUSY_HINT);
+        Ok(Err(1))
+    };
+    let (proto, roster) = match recv::<HostEvt, _>(r) {
+        Ok(Some(HostEvt::Roster { apps, proto })) => (proto, apps),
+        Ok(_) => {
+            eprintln!("tuiui bridge: unexpected first message from the apphost");
+            return Ok(Err(1));
+        }
+        Err(_) => return busy(),
+    };
+    if proto < 3 {
+        eprintln!(
+            "tuiui bridge: the running app server speaks protocol v{proto}; the bridge needs v3+ \
+             (restart the app server: this closes its apps)"
+        );
+        return Ok(Err(1));
+    }
+    // The apphost streams every app until it reads our `Watch`, and never
+    // resends an unchanged frame: keep what arrives before the app is known.
+    let mut held = Vec::new();
+    let app = match opts.app.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            // The bridge's own request, so it is sent in read-only mode too.
+            send(w, &HostReq::ListApps)?;
+            let apps = loop {
+                match recv::<HostEvt, _>(r) {
+                    Ok(Some(HostEvt::AppList { apps })) => break apps,
+                    Ok(Some(evt)) if Instant::now() < deadline => held.push(evt),
+                    _ => return busy(),
+                }
+            };
+            match crate::target::resolve_app(&opts.app, &crate::pslist::app_targets(&apps)) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return Ok(Err(e.exit_code()));
+                }
+            }
+        }
+    };
+    if !roster.iter().any(|e| e.app == app) {
+        eprintln!("tuiui bridge: no app {app} (see `tuiui ps`)");
+        return Ok(Err(1));
+    }
+    send(w, &HostReq::Watch { apps: vec![app] })?;
+    let mut state = State::default();
+    state.admit(HostEvt::Roster { apps: roster, proto }, app);
+    for evt in held {
+        state.admit(evt, app);
+    }
+    // Read up to the first frame before any remote request is: it gives the
+    // size to restore.
+    while state.original.is_none() && !state.closed {
+        match recv::<HostEvt, _>(r) {
+            Ok(Some(evt)) if Instant::now() < deadline => state.admit(evt, app),
+            _ => return busy(),
+        }
+    }
+    Ok(Ok(Attached { app, proto, state }))
+}
+
+/// Apphost to queue. Never waits for stdout.
+fn read_apphost(mut r: BufReader<UnixStream>, shared: &Shared, app: u64, end: &mpsc::Sender<End>) {
+    loop {
+        let evt = recv::<HostEvt, _>(&mut r);
+        let mut st = shared.lock();
+        let why = match evt {
+            Ok(Some(evt)) => {
+                st.admit(evt, app);
+                st.closed.then_some(End::Gone)
+            }
+            _ => {
+                st.closed = true;
+                Some(End::Closed)
+            }
+        };
+        shared.changed.notify_all();
+        if let Some(why) = why {
+            // Sent under the lock, so it arrives before the writer's `Drained`.
+            let _ = end.send(why);
+            return;
+        }
+    }
+}
+
+/// Queue to stdout, one flushed line at a time.
+fn write_stdout(shared: &Shared, end: &mpsc::Sender<End>) {
+    let mut out = std::io::stdout();
+    loop {
+        let evt = {
+            let mut st = shared.lock();
+            loop {
+                match st.outbox.pop() {
+                    Some(evt) => break Some(evt),
+                    None if st.closed => break None,
+                    None => st = shared.wait(st),
+                }
+            }
+        };
+        shared.changed.notify_all();
+        let Some(evt) = evt else {
+            let _ = end.send(End::Drained);
+            return;
+        };
+        if send(&mut out, &evt).and_then(|()| out.flush()).is_err() {
+            let _ = end.send(End::Detach);
+            return;
+        }
+    }
+}
+
+/// Stdin to apphost, filtered. `writer` is `None` once the bridge is detaching.
+/// Nothing read here is ever logged.
+fn read_stdin(
+    input: impl BufRead,
+    writer: &Mutex<Option<UnixStream>>,
+    shared: &Shared,
+    app: u64,
+    proto: u32,
+    read_only: bool,
+    end: &mpsc::Sender<End>,
+) {
+    let mut input = input;
+    let mut line = Vec::new();
+    let mut logged_drop = false;
+    loop {
+        {
+            let mut st = shared.lock();
+            while st.outbox.is_full() && !st.closed {
+                st = shared.wait(st);
+            }
+        }
+        line.clear();
+        match read_line_capped(&mut input, &mut line, MAX_HOST_LINE) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if e.kind() == ErrorKind::InvalidData {
+                    eprintln!("tuiui bridge: a request line is over {MAX_HOST_LINE} bytes; detaching");
+                    crate::dbg_log("bridge: over-long request line");
+                }
+                break;
+            }
+        }
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Not `recv_capped`: it logs the parse error, which can quote the line.
+        let req = serde_json::from_slice::<HostReq>(trimmed)
+            .ok()
+            .and_then(|req| filter_request(req, app, read_only))
+            // An apphost before v4 never answers `ReadText`.
+            .filter(|req| proto >= 4 || !matches!(req, HostReq::ReadText { .. }));
+        let Some(req) = req else {
+            if !logged_drop {
+                logged_drop = true;
+                crate::dbg_log(&format!("bridge: app {app}: dropping requests that are not allowed (logged once)"));
+            }
+            continue;
+        };
+        {
+            let mut st = shared.lock();
+            match &req {
+                HostReq::ReadText { .. } | HostReq::ListApps => st.outbox.expect_reply(),
+                HostReq::Resize { cols, rows, .. } => st.ask((*cols, *rows)),
+                _ => {}
+            }
+        }
+        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = w.as_mut() else { return };
+        // A failed write can leave half a line on the socket: it is unusable.
+        if send(w, &req).is_err() {
+            shared.lock().closed = true;
+            shared.changed.notify_all();
+            let _ = end.send(End::Closed);
+            return;
+        }
+    }
+    let _ = end.send(End::Detach);
+}
+
+/// Run the bridge. Returns the process exit code. The caller must exit with
+/// it: threads may still be blocked on stdin or stdout.
 pub fn run(opts: BridgeOpts) -> std::io::Result<i32> {
-    let _ = (opts.app, opts.read_only);
     let Ok(stream) = UnixStream::connect(crate::protocol::apphost_socket_path()) else {
         eprintln!("tuiui bridge: no apphost running (start it with `tuiui`)");
         return Ok(1);
     };
-    let mut writer = stream.try_clone()?;
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(stream);
-        let mut line = String::new();
-        let mut out = std::io::stdout();
-        while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-            if out.write_all(line.as_bytes()).and_then(|_| out.flush()).is_err() {
-                break;
-            }
-            line.clear();
+    let mut w = stream.try_clone()?;
+    w.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut r = BufReader::new(stream);
+    r.get_ref().set_read_timeout(Some(Duration::from_secs(3)))?;
+    let Attached { app, proto, state } = match attach(&opts, &mut r, &mut w)? {
+        Ok(attached) => attached,
+        Err(code) => return Ok(code),
+    };
+    r.get_ref().set_read_timeout(None)?;
+    let read_only = opts.read_only;
+    crate::dbg_log(&format!("bridge: attached to app {app} read_only={read_only}"));
+
+    let gone = state.closed;
+    let shared = Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new() });
+    let writer = Arc::new(Mutex::new(Some(w)));
+    let (end, ends) = mpsc::channel();
+    if gone {
+        let _ = end.send(End::Gone);
+    } else {
+        let (shared, end) = (Arc::clone(&shared), end.clone());
+        std::thread::spawn(move || read_apphost(r, &shared, app, &end));
+    }
+    {
+        let (shared, end) = (Arc::clone(&shared), end.clone());
+        std::thread::spawn(move || write_stdout(&shared, &end));
+    }
+    {
+        let (shared, writer) = (Arc::clone(&shared), Arc::clone(&writer));
+        std::thread::spawn(move || {
+            read_stdin(std::io::stdin().lock(), &writer, &shared, app, proto, read_only, &end)
+        });
+    }
+
+    // Wait for a reason to end. Once the app or apphost is gone, stdout gets a
+    // bounded time to take the rest.
+    let mut closing: Option<(i32, Instant)> = None;
+    loop {
+        let next = match closing {
+            None => ends.recv().ok(),
+            Some((_, deadline)) => ends.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok(),
+        };
+        match next {
+            Some(End::Gone) => closing = Some((0, Instant::now() + DRAIN_TIMEOUT)),
+            Some(End::Closed) => closing = Some((1, Instant::now() + DRAIN_TIMEOUT)),
+            Some(End::Detach | End::Drained) | None => break,
         }
-    });
-    std::io::copy(&mut std::io::stdin().lock(), &mut writer)?;
-    Ok(0)
+    }
+    match closing {
+        Some((code, _)) => {
+            if code != 0 {
+                eprintln!("tuiui bridge: app server connection closed");
+            }
+            crate::dbg_log(&format!("bridge: app {app}: ended, exit {code}"));
+            Ok(code)
+        }
+        None => {
+            // Holding the writer keeps the stdin thread from resizing after us.
+            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            let restore = {
+                let st = shared.lock();
+                st.original.and_then(|o| restore_size(o, &st.asked, st.newest))
+            };
+            if let (Some((cols, rows)), Some(mut w)) = (restore, w.take()) {
+                let sent = send(&mut w, &HostReq::Resize { app, cols, rows }).is_ok();
+                crate::dbg_log(&format!("bridge: app {app}: restoring size {cols}x{rows} sent={sent}"));
+            }
+            *w = None;
+            crate::dbg_log(&format!("bridge: app {app}: detached"));
+            Ok(0)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +672,14 @@ mod tests {
                 other => panic!("scroll {asked}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn request_filter_bounds_one_input() {
+        let input = |n| filter_request(HostReq::Input { app: 1, bytes: vec![b'a'; n] }, 1, false);
+        let max = crate::paste::MAX_PASTE_BYTES + 12;
+        assert!(input(max).is_some(), "a full paste with its markers");
+        assert!(input(max + 1).is_none());
     }
 
     fn frame(app: u64, mark: &str, images: &[(u32, &str)], bells: u32, clip: Option<&str>) -> HostEvt {

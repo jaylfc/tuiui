@@ -13,6 +13,8 @@
 //! - `tuiui send <app> [--enter] [--keys] [--json] [--] <text...>` type into an
 //!   app's PTY (see `tuiui::sendargs`, `tuiui::sendkeys`).
 //! - `tuiui view <app>`  show one hosted app full-screen (see `tuiui::viewer`).
+//! - `tuiui bridge --app <app> [--read-only]` pipe one app's apphost protocol
+//!   over stdin/stdout for a carrier that authenticates (see `tuiui::bridge`).
 //! - `tuiui start [--json]` start the daemon headless (no terminal, idempotent)
 //!   and every saved seat that is not running.
 //! - `tuiui seat …`     add|list|remove|start|stop saved seats (see `tuiui::seats`).
@@ -305,7 +307,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, tile, theme, msg, service, --instance DIR <command>, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, bridge, reload, restart, send, launch, seat, tile, theme, msg, service, --instance DIR <command>, --daemon)"
             );
             std::process::exit(2);
         }

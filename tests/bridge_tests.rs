@@ -28,7 +28,8 @@ impl Env {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let env = Env { root, user };
-        assert!(env.run(&["start"]).status.success());
+        let o = env.run(&["start"]);
+        assert!(o.status.success(), "start: {o:?}");
         env
     }
 
@@ -62,7 +63,8 @@ impl Env {
 
     /// Launch `sh -c script` as `name`; returns its id once it printed `ready`.
     fn launch(&self, name: &str, script: &str, ready: &str) -> u64 {
-        assert!(self.run(&["launch", "--name", name, "sh", "-c", script]).status.success());
+        let o = self.run(&["launch", "--name", name, "sh", "-c", script]);
+        assert!(o.status.success(), "launch {name}: {o:?}");
         poll(&format!("{name} ready"), || {
             let id = self.row(name)?["id"].as_u64()?;
             self.text(id).contains(ready).then_some(id)
@@ -356,4 +358,32 @@ fn refuses_bad_arguments_and_unknown_apps() {
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(o.stdout.is_empty());
     assert!(String::from_utf8_lossy(&o.stderr).contains("no app 99999"));
+}
+
+#[test]
+fn an_over_long_request_line_ends_the_bridge() {
+    let env = Env::new("long");
+    let a = env.launch("aaa", "echo ready-A; exec sleep 60", "ready-A");
+    let mut br = Bridge::start(&env, &["--app", &a.to_string()]);
+    br.expect("a frame", is_frame);
+    let w = br.stdin.as_mut().expect("stdin open");
+    // No newline, and stdin stays open. The write may fail once the bridge goes.
+    let _ = w.write_all(&vec![b'x'; tuiui::protocol::MAX_HOST_LINE + 2]);
+    let (code, err) = br.wait_exit();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("detaching"), "{err}");
+    assert_eq!(env.row("aaa").expect("app")["alive"], true);
+}
+
+#[test]
+fn a_closed_app_server_ends_the_bridge_with_exit_1() {
+    let env = Env::new("dead");
+    let a = env.launch("aaa", "echo ready-A; exec sleep 60", "ready-A");
+    let mut br = Bridge::start(&env, &["--app", &a.to_string()]);
+    br.expect("a frame", is_frame);
+    assert!(env.run(&["kill"]).status.success());
+    let (code, err) = br.wait_exit();
+    // `kill` stops the app first or closes the socket first.
+    let gone = br.lines.try_iter().any(|l| l.starts_with("{\"Gone\""));
+    assert!((code == Some(1) && err.contains("connection closed")) || (code == Some(0) && gone), "{code:?} {err}");
 }
