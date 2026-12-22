@@ -852,10 +852,18 @@ fn send_and_drain(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> 
 /// blocked in `accept()` — wakes and re-checks the control flag (this also covers
 /// an older daemon that predates the control socket).
 fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
+    Ok(send_control_pid(msg)?.0)
+}
+
+/// `send_control`, with the pid of the daemon that got the message on its
+/// control socket (`None` when the system cannot tell).
+fn send_control_pid(msg: &tuiui::session::ClientMsg) -> std::io::Result<(bool, Option<libc::pid_t>)> {
     let mut buf = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     buf.push(b'\n');
     let mut reached = false;
+    let mut pid = None;
     if let Ok(mut s) = UnixStream::connect(tuiui::protocol::daemon_ctl_path()) {
+        pid = tuiui::peercred::peer_pid(&s);
         let _ = send_and_drain(&mut s, &buf);
         reached = true;
     }
@@ -882,7 +890,7 @@ fn send_control(msg: &tuiui::session::ClientMsg) -> std::io::Result<bool> {
             reached = true;
         }
     }
-    Ok(reached)
+    Ok((reached, pid))
 }
 
 /// Ask the daemon's control socket whether a desktop client is attached.
@@ -918,8 +926,8 @@ fn ask_attached(mut s: UnixStream) -> Option<bool> {
 /// Tell a running daemon to reload its frontend (apps keep running via the
 /// apphost). An attached client reconnects on its own.
 fn reload() -> std::io::Result<()> {
-    let old = daemon_status().0;
-    if !send_control(&tuiui::session::ClientMsg::Reload)? {
+    let (reached, old) = send_control_pid(&tuiui::session::ClientMsg::Reload)?;
+    if !reached {
         eprintln!("tuiui: no daemon running (start it with `tuiui`)");
         std::process::exit(1);
     }
