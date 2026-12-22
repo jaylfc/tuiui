@@ -441,7 +441,7 @@ mod tests {
     /// per-row wide-char spacer columns (item 2); both are additive on protocol v10.
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
-    fn proto_version_is_ten_with_compat_unchanged() {
+    fn proto_version_is_pinned_with_compat_unchanged() {
         assert_eq!(PROTO_VERSION, 11, "a protocol change must bump this on purpose");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }

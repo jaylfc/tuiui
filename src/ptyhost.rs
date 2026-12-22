@@ -23,6 +23,11 @@ const DEFAULT_BG: Rgba = Rgba { r: 17, g: 20, b: 29, a: 255 };
 /// input is dropped whole. Room for several full pastes.
 const MAX_PENDING_INPUT: usize = 1 << 20;
 
+/// Shortest gap between a longer input and an Enter sent on its own. Apps take
+/// a `\r` in the same read as a burst of text as a pasted new line, so an Enter
+/// that queued up behind a slow write must not follow it at once.
+const ENTER_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Input on its way to one app. A PTY write blocks for as long as the app does
 /// not read, and callers hold a lock (the host's, which every app shares, or
 /// the emulator's), so they only queue; a thread per app does the writing. The
@@ -42,11 +47,16 @@ impl PtyWriter {
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let left = pending.clone();
         std::thread::spawn(move || {
+            let mut burst_end: Option<Instant> = None;
             for bytes in rx {
+                if let (b"\r", Some(end)) = (&bytes[..], burst_end) {
+                    std::thread::sleep(ENTER_GAP.saturating_sub(end.elapsed()));
+                }
                 // A failed write means the app is gone; keep draining so the
                 // count stays true until the clones are dropped.
                 let _ = pty.write_all(&bytes);
                 let _ = pty.flush();
+                burst_end = (bytes.len() > 1).then(Instant::now);
                 left.fetch_sub(bytes.len(), std::sync::atomic::Ordering::Relaxed);
             }
         });
@@ -782,6 +792,28 @@ mod tests {
         let got = got.lock().unwrap();
         assert_eq!(got.len(), paste.len() + 5);
         assert!(got.starts_with(&paste) && got.ends_with(b"after"));
+    }
+
+    #[test]
+    fn an_enter_queued_behind_a_text_does_not_follow_it_at_once() {
+        struct Timed(Arc<Mutex<Vec<(Vec<u8>, Instant)>>>);
+        impl Write for Timed {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push((buf.to_vec(), Instant::now()));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let w = PtyWriter::new(Box::new(Timed(got.clone())));
+        w.push(b"a long prompt".to_vec());
+        w.push(b"\r".to_vec());
+        wait_until_written(&w);
+        let got = got.lock().unwrap();
+        assert_eq!(got[1].0, b"\r");
+        assert!(got[1].1 - got[0].1 >= ENTER_GAP);
     }
 
     #[test]
