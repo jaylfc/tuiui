@@ -670,7 +670,7 @@ fn confirm_dialog_keyboard_other_key_never_reaches_the_app() {
     );
     launch_script(
         &mut core,
-        "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null | od -An -tx1; sleep 5",
+        "stty raw -echo; printf READY; echo got:$(dd bs=1 count=1 2>/dev/null | od -An -tx1); sleep 5",
     );
     assert!(wait_frame(&core, "READY", true), "app prints its READY banner");
 
@@ -691,13 +691,14 @@ fn confirm_dialog_keyboard_other_key_never_reaches_the_app() {
     core.apply(ClientMsg::Key(b"y".to_vec()));
 
     // The app read exactly one byte: 'y' = 0x79. It must NEVER have read 'x'
-    // (0x78) while the dialog was open.
+    // (0x78) while the dialog was open. `got:` keeps the check on the app's own
+    // line: the menubar shows percentages, and 78% is one of them.
     assert!(
-        wait_frame(&core, "79", true),
+        wait_frame(&core, "got:79", true),
         "the app received the post-dialog 'y' (0x79)"
     );
     assert!(
-        !frame_has(&core, "78"),
+        !frame_has(&core, "got:78"),
         "the app must NEVER receive 'x' (0x78) while the dialog is open"
     );
     core.shutdown();
