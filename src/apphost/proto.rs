@@ -442,7 +442,7 @@ mod tests {
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
     fn proto_version_is_ten_with_compat_unchanged() {
-        assert!(PROTO_VERSION >= 10, "the answer-v10 release must declare protocol 10");
+        assert_eq!(PROTO_VERSION, 11, "a protocol change must bump this on purpose");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }
 
