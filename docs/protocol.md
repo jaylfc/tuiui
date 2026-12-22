@@ -624,9 +624,9 @@ to 2 seconds for it to exit. All of this happens under the host lock, so no
 connection sees the app as dead and the daemon's `reap_dead` does not close its
 window. Window metadata is untouched.
 
-`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 11: v8 adds
+`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 12: v8 adds
 `HostEvt::Frame.scroll_offset`, v9 `HostEvt::Gone.exit`, v10 the respawn
-broadcast and the wide-char spacer columns, v11 `AppListEntry.input_dropped`,
+broadcast and the wide-char spacer columns, v12 `AppListEntry.input_dropped`,
 the count `tuiui send` compares to see that its input was dropped, each read as the old behaviour by
 an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and

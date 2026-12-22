@@ -8,6 +8,7 @@
 //! `attach --takeover` sends `ClientMsg::DetachClient` (the attached client
 //! gets a normal detach) and connects once the daemon is free.
 
+use crate::apphost::AppHost;
 use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::protocol::{daemon_ctl_path, server_argv, socket_dir, socket_path, FrameMsg};
@@ -91,8 +92,14 @@ pub fn run() -> std::io::Result<()> {
         Err(_) => cfg.headless_size(),
     };
     crate::dbg_log(&format!("daemon: provisional desktop {w}x{h}"));
-    let apphost = ensure_apphost()?;
+    let (apphost, replaced_at_startup) = ensure_apphost()?;
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
+    // tsk-b7wpsh review 13436 item B: the first replacement can also happen in
+    // `ensure_apphost()` above. Record it so a replacement that STILL reports
+    // another build does not start the replace loop.
+    if replaced_at_startup {
+        core.note_replace_attempted();
+    }
     // Reload the seat watch so a daemon restart does not lose the exit
     // counts, the give-up flag, or a pending restart (tsk-cednkh round-2
     // item 2). Only the daemon does this; in-process cores stay empty.
@@ -157,13 +164,19 @@ pub fn run() -> std::io::Result<()> {
     loop {
         let stream = match listener.accept_tick(|| true, || {
             // The 300 ms tick is for pending `--answer` rules ONLY (tsk-4v3kbc
-            // review B). The seat watch (tsk-cednkh) keeps its 1 s tick. With
-            // neither wanting one, `None` polls 1 s and continues without a
-            // Tick, exactly the old `accept()` behaviour: an idle daemon with
-            // no seats and no answers stays untouched (tuiui-dev 13139).
+            // review B). The seat watch (tsk-cednkh) keeps its 1 s tick. The
+            // deferred apphost replace (tsk-b7wpsh review item 3) keeps a 1 s
+            // tick while a replace is pending, so an unattended daemon still
+            // replaces an idle old-build server at the first idle moment. With
+            // none of these wanting one, `None` polls 1 s and continues without
+            // a Tick, exactly the old `accept()` behaviour: an idle daemon with
+            // no seats, no answers and no pending replace stays untouched
+            // (tuiui-dev 13139, and idle_guard_tests stays green).
             if core.has_pending_answers() {
                 Some(crate::rebind::ACCEPT_TICK_PENDING_MS)
-            } else if core.seat_watch_needs_tick() {
+            } else if core.seat_watch_needs_tick() || core.apphost_replace_pending() {
+                // The seat watch (tsk-cednkh) and the deferred apphost replace
+                // (tsk-b7wpsh review item 3) both want a 1 s wake.
                 Some(crate::rebind::ACCEPT_TICK_MS)
             } else {
                 None
@@ -174,6 +187,15 @@ pub fn run() -> std::io::Result<()> {
                 core.pump_respawns();
                 core.pump_auto_answers();
                 core.step_seat_watch();
+                // tsk-b7wpsh review item 3: the deferred replace also runs
+                // unattended. `apphost_replace_pending` gates the tick, so this
+                // only does work when another-build server is up; the pump is a
+                // no-op otherwise (and after a successful swap the host reports
+                // the current build, so the pending state clears).
+                if pump_apphost_replace(&mut core) {
+                    core.restore_windows_from_host();
+                    core.check_apphost_compat();
+                }
                 core.sync_app_meta();
                 if core.shutdown_requested() {
                     break;
@@ -232,7 +254,11 @@ pub fn run() -> std::io::Result<()> {
 
 /// Ensure the apphost process is running and return a connected handle. Spawns
 /// `tuiui --apphost` (detached) if its socket is absent, then connects.
-fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
+/// Connect to the app server, replacing an idle old-build one (tsk-b7wpsh).
+/// Returns the app server handle and whether a replacement was performed this
+/// startup, so the caller can record the give-up flag (review 13436 item B:
+/// also when the first replacement happened in `ensure_apphost()`).
+fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
     use crate::protocol::apphost_socket_path;
     let path = apphost_socket_path();
     if UnixStream::connect(&path).is_err() {
@@ -251,11 +277,335 @@ fn ensure_apphost() -> std::io::Result<crate::apphost::RemoteAppHost> {
         if !wait_for_socket(&path) && used_service {
             // The service was installed but didn't start in time; fall back so the
             // daemon still gets a working apphost rather than failing to connect.
-            spawn_detached_apphost()?;
-            wait_for_socket(&path);
+            // tsk-b7wpsh review item 8: ask the service to start AGAIN first. The
+            // first `ensure_started()` can race the unit going active (a
+            // `systemctl --user start` / `launchctl kickstart` on a unit that is
+            // still activating is a no-op), and the detached fallback would lose
+            // the login session on macOS (Keychain). Only spawn detached if the
+            // service still brings nothing up after this second ask.
+            let retried = crate::service::ensure_started();
+            if !retried || !wait_for_socket(&path) {
+                spawn_detached_apphost()?;
+                wait_for_socket(&path);
+            }
         }
     }
-    crate::apphost::RemoteAppHost::connect(&path)
+    let mut remote = crate::apphost::RemoteAppHost::connect(&path)?;
+    // tsk-b7wpsh: after an update the app server can still run the OLD build,
+    // because `reload` restarts only this daemon. If it reports another build
+    // (its roster `build` differs from this binary's, or it predates the field
+    // entirely) AND protocol v11+ (so it can answer the replace request), ask
+    // it to exit IF it owns no running app; then bring up the current build.
+    // The idle decision is made inside the app server in one atomic step under
+    // its host lock, so an app launched at that exact moment is never closed.
+    // An older server (proto < 11) never answers and is left alone; a busy
+    // server answers `replaced: false` and stays up. A busy server (or no
+    // answer) closes nothing; it keeps running and Settings reports it is still
+    // on the older build.
+    if apphost_is_other_build(&remote)
+        && remote.proto_version() >= crate::apphost::proto::REPLACE_IF_IDLE_PROTO
+    {
+        // tsk-b7wpsh review 13436 item A: the answer decides what happens next.
+        // `Some(true)` (it exited) and `None` (a timeout or a lost reply, which
+        // may mean the server exited without answering) both go on to the
+        // bring-up; `Some(false)` (busy or refused) keeps the server. Before
+        // item A a `None` answer fell through to `Ok(remote)` and returned the
+        // dead handle, so apps could not start until a reload. Probe the socket
+        // on `None`: if it no longer accepts, the server has exited.
+        let answer = remote.request_replace_if_idle(Duration::from_secs(2));
+        let exited = match answer {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                // tsk-b7wpsh review 13573 item 2: decide with OUR OWN connection
+                // liveness, not just the path. If our reader loop already saw the
+                // server close the connection, the old server is gone (or a new
+                // server took this path) and we must reconnect/bring up:
+                // `socket_accepts` alone cannot tell, because it probes the path,
+                // which a late or supervisor-started server may already have taken.
+                if !remote.connection_alive() {
+                    crate::dbg_log(
+                        "daemon: apphost startup replace: no answer and our connection is closed; \
+                         treating the old server as gone and reconnecting / bringing up the current build",
+                    );
+                    true
+                } else if socket_accepts(&path) {
+                    false
+                } else {
+                    crate::dbg_log(
+                        "daemon: apphost startup replace: no answer and the socket is gone; \
+                         treating the old server as exited and bringing up the current build",
+                    );
+                    true
+                }
+            }
+        };
+        if exited {
+            crate::dbg_log("daemon: app server of another build exited while idle; bringing up the current build");
+            // The old app server is exiting: wait for its socket to drop so the
+            // replacement cannot bind over a live listener, then bring up the
+            // current build (service-aware, never leaving two).
+            wait_for_socket_gone(&path);
+            return connect_after_replacement(&path).map(|r| (r, true));
+        }
+    }
+    Ok((remote, false))
+}
+
+/// Whether the connected app server runs a DIFFERENT build than this binary.
+/// A roster that omits `build` (an app server older than tsk-b7wpsh) counts as
+/// another build; `None` build with proto < 11 is handled by the caller before
+/// it asks for a replace.
+fn apphost_is_other_build(remote: &crate::apphost::RemoteAppHost) -> bool {
+    remote.build_version().as_deref() != Some(crate::VERSION)
+}
+
+/// Bring up the current build after an idle old-build app server exited, and
+/// return a handle to it. Service-aware (tsk-b7wpsh item 5): when a per-user
+/// service is installed it owns the app server, so kickstart it through the
+/// service instead of spawning a second one, and never spawn when the service
+/// already brought a socket up. Only a non-default instance, or a service that
+/// did not come up, falls back to a detached spawn.
+fn connect_after_replacement(path: &std::path::Path) -> std::io::Result<crate::apphost::RemoteAppHost> {
+    let used_service = crate::protocol::is_default_instance() && crate::service::ensure_started();
+    if !used_service {
+        spawn_detached_apphost()?;
+    }
+    if !wait_for_socket(path) && used_service {
+        spawn_detached_apphost()?;
+        wait_for_socket(path);
+    }
+    crate::apphost::RemoteAppHost::connect(path)
+}
+
+/// tsk-b7wpsh item 4: the DEFERRED replace. `ensure_apphost` replaces an idle
+/// old-build app server at startup; this covers the case where it was BUSY then
+/// (a running app blocked the replace, Settings shows it is on the older
+/// version). At the first moment it owns no running app, ask it to exit and
+/// bring up the current build, so the end user never has to run `tuiui kill` by
+/// hand. Nothing is ever closed: the idle check here is only the daemon's gate;
+/// the app server re-decides atomically under its host lock when it gets the
+/// request, so an app launched in between is still never closed. Returns true
+/// when it replaced the server (the caller re-runs the post-connect steps).
+fn pump_apphost_replace(core: &mut SessionCore) -> bool {
+    // tsk-b7wpsh review 13573 item 1: the pump acts only while a replace is
+    // pending. This is the SAME gate the unattended tick uses, so it also
+    // closes the attached loop: after a replacement that leaves the server on
+    // another build, `set_apphost` marks the replacement done and the predicate
+    // goes false, so neither the tick NOR `serve_client`'s per-pass pump asks
+    // again. Before this, only the tick read the flag; the attached pump ran
+    // every pass and re-asked about every backoff window (the loop survived
+    // whenever a desktop was attached).
+    if !core.apphost_replace_pending() {
+        return false;
+    }
+    // tsk-b7wpsh review 13573 item 2: while a bring-up is owed (the old server
+    // exited but the current build is not swapped in yet), skip the request and
+    // go straight to adoption. If the socket accepts, a server is already there
+    // (the supervisor started one, or a late server appeared): connect to it
+    // instead of spawning a duplicate. Otherwise bring it up, then connect.
+    if core.bring_up_owed() {
+        return pump_owed_bringup(core);
+    }
+    // tsk-b7wpsh review item 7: while a request is in flight (or a replacement
+    // failed), do not hammer the host every tick — each unanswered `ReplaceIfIdle`
+    // blocks the render loop for its 2 s timeout. Ask again only after the
+    // backoff has elapsed.
+    if !core.replace_backoff_elapsed() {
+        return false;
+    }
+    // Phase 1a: decide whether to ask, WITHOUT touching the request path yet.
+    // Scoped so the apphost borrow ends before the backoff marker is set.
+    let should_ask = {
+        let host = core.apphost_mut();
+        // Another build? A host that reports no build (in-process, or an app
+        // server too old to say) is not "another build" the daemon can replace.
+        match host.build_version() {
+            // Same build as the daemon: nothing to replace.
+            Some(b) if b == crate::VERSION => false,
+            // Another build: only a server that declares protocol v11+ knows
+            // `ReplaceIfIdle`. Fixed floor (tsk-b7wpsh review item 2):
+            // `REPLACE_IF_IDLE_PROTO`, not `PROTO_VERSION`, so a future bump
+            // cannot make every current server read as "too old" and skip the
+            // replace. Busy right now (a running app): close nothing, retry at
+            // the next tick; an exited-but-listed app is not running.
+            Some(_) => {
+                host.proto_version() >= crate::apphost::proto::REPLACE_IF_IDLE_PROTO
+                    && !host.list().iter().any(|id| host.is_alive(*id))
+            }
+            // No build reported: not replaceable.
+            None => false,
+        }
+    };
+    if !should_ask {
+        return false;
+    }
+    // Phase 1b: reap finished seats, then ask. tsk-b7wpsh review 13436 item C:
+    // reap finished seats before the request, so an app that exited between
+    // `step_seat_watch()` / `reap_dead()` and here is handled (and restarted)
+    // once; `set_apphost` closes the exit window without `handle_seat_exit`, so
+    // a lost reap would strand the seat.
+    core.reap_dead();
+    // tsk-b7wpsh review 13573 item 1: do NOT mark the attempt here. The
+    // replacement is only "done" once a new server is actually swapped in
+    // (`set_apphost` records that) or a startup replace returned true; marking
+    // before the request would stop a busy answer, a timeout on a live server,
+    // or a failed bring-up from ever being retried. Leaving it unset keeps the
+    // pending predicate true so the pump retries after the backoff.
+    core.note_replace_request();
+    let answer = core.apphost_mut().request_replace_if_idle(Duration::from_secs(2));
+    let path = crate::protocol::apphost_socket_path();
+    let exited = match answer {
+        // It exited and asked us to bring up the replacement.
+        Some(true) => true,
+        // Busy or refused: the server is alive, keep it and retry after the
+        // backoff.
+        Some(false) => false,
+        // No answer (timeout or a lost reply). tsk-b7wpsh review 13573 item 2:
+        // decide with OUR OWN connection liveness, not just the path. If our
+        // reader loop already saw the server close the connection, the old
+        // server is gone (or was replaced by a late server on this path) and we
+        // must reconnect/bring up: `socket_accepts` alone cannot tell, because
+        // it probes the path, which a late server may already have taken. If our
+        // connection is still open, the path accepting means a live server is
+        // still there; keep it and retry.
+        None => {
+            if !core.apphost_connection_alive() {
+                crate::dbg_log(
+                    "daemon: deferred apphost replace: no answer and our connection is closed; \
+                     treating the old server as gone and reconnecting / bringing up the current build",
+                );
+                true
+            } else if socket_accepts(&path) {
+                false
+            } else {
+                crate::dbg_log(
+                    "daemon: deferred apphost replace: no answer and the socket is gone; \
+                     treating the old server as exited and bringing up the current build",
+                );
+                true
+            }
+        }
+    };
+    if !exited {
+        // Not replaced: busy, refused, or a live server that did not exit. Keep
+        // the backoff marker so the pump waits before asking again; the tick
+        // stays alive while another-build server is up (item 3), so the retry
+        // lands.
+        return false;
+    }
+    // Phase 2: it is exiting. Wait for its socket to drop so the replacement
+    // cannot bind over a live listener, then bring up the current build (service
+    // aware, never leaving two).
+    wait_for_socket_gone(&path);
+    let replacement = match connect_after_replacement(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            // tsk-b7wpsh review 13573 item 2: the old server has exited, so the
+            // bring-up is owed. Mark it owed so later passes skip the request and
+            // adopt a server that appears on the socket (instead of re-asking the
+            // dead handle and stranding on it). Keep `replace_state` so the tick
+            // stays alive, and the backoff spaces the retries out.
+            core.note_bring_up_owed();
+            // The failed bring-up took longer than the backoff; start it now.
+            core.note_replace_request();
+            crate::dbg_log(&format!("daemon: deferred apphost replace: replacement failed: {e}; a bring-up is owed, retrying"));
+            return false;
+        }
+    };
+    core.set_apphost(Box::new(replacement));
+    core.clear_bring_up_owed();
+    core.clear_replace_state();
+    // tsk-b7wpsh review 13573 item 3: the new server may STILL be another build
+    // (the service runs a different binary). Log accordingly: "replaced with the
+    // current build" only when the new server reports the current build; otherwise
+    // log the kept other build once (as asked in 13436), so the log does not claim
+    // a replacement that did not happen.
+    let new_build = core.apphost_build_version();
+    match new_build.as_deref() {
+        Some(b) if b == crate::VERSION => {
+            crate::dbg_log("daemon: deferred apphost replace: idle old-build server replaced with the current build");
+        }
+        Some(b) => {
+            crate::dbg_log(&format!(
+                "daemon: deferred apphost replace: kept the other build ({b}); Settings shows it is on the older version"
+            ));
+        }
+        None => {
+            crate::dbg_log("daemon: deferred apphost replace: the new server reports no build (old apphost); kept it");
+        }
+    }
+    true
+}
+
+/// The old app server exited and the first bring-up failed. Retry without
+/// holding up the desktop: at most once per backoff, and never wait for a
+/// socket here. If one accepts, a server is there (whoever started it), so
+/// adopt it. Otherwise start one and look again after the next backoff.
+fn pump_owed_bringup(core: &mut SessionCore) -> bool {
+    if !core.replace_backoff_elapsed() {
+        return false;
+    }
+    core.note_replace_request();
+    let path = crate::protocol::apphost_socket_path();
+    if !socket_accepts(&path) {
+        // The service first, so its app server owns the apps; every second try
+        // directly, in case the service brings nothing up.
+        let by_service = core.next_bring_up_try().is_multiple_of(2)
+            && crate::protocol::is_default_instance()
+            && crate::service::ensure_started();
+        if !by_service {
+            if let Err(e) = spawn_detached_apphost() {
+                crate::dbg_log(&format!("daemon: owed bring-up: cannot start an app server: {e}"));
+            }
+        }
+        return false;
+    }
+    let replacement = match crate::apphost::RemoteAppHost::connect(&path) {
+        Ok(r) => r,
+        Err(e) => {
+            crate::dbg_log(&format!("daemon: owed bring-up failed: {e}; retrying after the backoff"));
+            return false;
+        }
+    };
+    core.set_apphost(Box::new(replacement));
+    core.clear_bring_up_owed();
+    core.clear_replace_state();
+    // tsk-b7wpsh review 13573 item 3: the adopted server may STILL be another
+    // build. Log accordingly so the log does not claim a current-build adoption
+    // that did not happen.
+    let new_build = core.apphost_build_version();
+    match new_build.as_deref() {
+        Some(b) if b == crate::VERSION => {
+            crate::dbg_log(
+                "daemon: owed bring-up adopted a current-build apphost; replace state cleared",
+            );
+        }
+        Some(b) => {
+            crate::dbg_log(&format!(
+                "daemon: owed bring-up kept the other build ({b}); Settings shows it is on the older version"
+            ));
+        }
+        None => {
+            crate::dbg_log(
+                "daemon: owed bring-up kept a server that reports no build (old apphost)",
+            );
+        }
+    }
+    true
+}
+
+/// Poll until the apphost socket is GONE (the old app server exited and removed
+/// it), for up to ~5s. Returns whether it went away. Used before spawning the
+/// replacement so the new listener cannot bind over a live one.
+fn wait_for_socket_gone(path: &std::path::Path) -> bool {
+    for _ in 0..100 {
+        if UnixStream::connect(path).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 /// Spawn `tuiui --apphost` detached into its own process group, tagged with
@@ -281,6 +631,18 @@ fn wait_for_socket(path: &std::path::Path) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// tsk-b7wpsh review 13436 item A: whether the apphost socket still accepts a
+/// connection. The server.rs comment "the daemon also probes the socket, so a
+/// lost reply cannot strand it" describes this probe; before item A it did not
+/// exist. Used after a `ReplaceIfIdle` answer that is not `Some(false)` (a
+/// timeout or a lost reply): if the socket no longer accepts, the server has
+/// exited and the caller must go on to the bring-up instead of stranding on a
+/// dead handle. A connection that is accepted and immediately dropped is a live
+/// server, so it returns true.
+fn socket_accepts(path: &std::path::Path) -> bool {
+    UnixStream::connect(path).is_ok()
 }
 
 /// Serve one attached client until it detaches (socket closes) or asks to detach.
@@ -362,6 +724,13 @@ fn serve_client(
         // reaped this same tick (tsk-cednkh, rule 2).
         core.step_seat_watch();
         core.reap_dead();
+        // tsk-b7wpsh item 4: deferred replace. If the app server is on another
+        // build and is now idle (it was busy when the daemon connected), replace
+        // it with the current build at this first idle moment; nothing is closed.
+        if pump_apphost_replace(core) {
+            core.restore_windows_from_host();
+            core.check_apphost_compat();
+        }
         core.pump_app_events();
         core.sync_app_titles();
         core.refresh_app_graphics();

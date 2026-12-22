@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,9 +63,17 @@ struct Cache {
     meta: HashMap<AppId, Vec<u8>>,
     /// The apphost's declared protocol version (0 until/unless it says).
     proto: u32,
+    /// The apphost's build version from its roster (`None` until/unless it
+    /// says, i.e. an app server older than tsk-b7wpsh). The daemon compares it
+    /// against its own to decide whether to replace an idle app server.
+    build: Option<String>,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<AppId, String>>>>>;
+/// Replies to `HostReq::ReplaceIfIdle` (tsk-b7wpsh): the `replaced` flag of
+/// the `ReplaceResult` that completes the request. Same lifecycle as `Pending`
+/// (registered before the send, removed on reply or timeout).
+type PendingReplace = Arc<Mutex<HashMap<u64, mpsc::Sender<bool>>>>;
 /// While a `Spawn` is in flight, we also need the cmd/args the frontend sent
 /// so we can populate the per-app cache (the apphost's `Spawned` reply
 /// doesn't carry cmd/args). Lives next to the reply channel; cleared on
@@ -76,8 +84,16 @@ pub struct RemoteAppHost {
     writer: UnixStream,
     cache: Arc<Mutex<Cache>>,
     pending: Pending,
+    pending_replace: PendingReplace,
     inflight: Inflight,
     next_req: AtomicU64,
+    /// tsk-b7wpsh review 13573 item 2: set false by the reader loop when the
+    /// app server closes the connection (EOF) or the read errors, so the daemon
+    /// can tell "our connection is dead" from "the server is slow". `socket_accepts`
+    /// probes the PATH; this tracks OUR handle. Without it a `None` answer with a
+    /// live path (a late server already took the socket) keeps the dead handle and
+    /// strands the session.
+    connected: Arc<AtomicBool>,
 }
 
 impl RemoteAppHost {
@@ -87,27 +103,49 @@ impl RemoteAppHost {
         let reader = writer.try_clone()?;
         let cache: Arc<Mutex<Cache>> = Arc::new(Mutex::new(Cache::default()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending_replace: PendingReplace = Arc::new(Mutex::new(HashMap::new()));
         let inflight: Inflight = Arc::new(Mutex::new(HashMap::new()));
+        let connected = Arc::new(AtomicBool::new(true));
 
         // The server sends Roster first; read it synchronously so the frontend
         // can rebuild windows immediately after connect.
         let mut buf_reader = std::io::BufReader::new(reader);
         if let Ok(Some(evt)) = crate::apphost::proto::recv::<crate::apphost::proto::HostEvt, _>(&mut buf_reader) {
-            apply_evt(evt, &cache, &pending, &inflight);
+            apply_evt(evt, &cache, &pending, &pending_replace, &inflight);
         }
 
         {
             let cache = cache.clone();
             let pending = pending.clone();
+            let pending_replace = pending_replace.clone();
             let inflight = inflight.clone();
-            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, inflight));
+            let connected = connected.clone();
+            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected));
         }
-        Ok(RemoteAppHost { writer, cache, pending, inflight, next_req: AtomicU64::new(1) })
+        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected })
+    }
+
+    /// tsk-b7wpsh review 13573 item 2: whether OUR connection to the app server
+    /// is still open. The reader loop clears it on EOF or a read error. The daemon
+    /// uses this to tell "our handle is dead" from "the server is slow": when a
+    /// replace answer is `None` and this is false, the old server is gone (or was
+    /// replaced) and the daemon must reconnect/bring up rather than keep a dead
+    /// handle. `socket_accepts` alone cannot make that distinction because it
+    /// probes the path, which a late server may already have taken.
+    pub fn connection_alive(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     /// Tell the apphost process to exit (full shutdown). Best-effort.
     pub fn shutdown_apphost(&mut self) {
         let _ = send(&mut self.writer, &HostReq::Shutdown);
+    }
+
+    /// The build version the app server reported on its roster (`None` until
+    /// it says, i.e. an app server older than tsk-b7wpsh). The daemon compares
+    /// it against its own build to decide whether to replace it when idle.
+    pub fn build_version(&self) -> Option<String> {
+        self.cache.lock().unwrap().build.clone()
     }
 }
 
@@ -115,14 +153,22 @@ fn reader_loop_buffered(
     mut r: BufReader<UnixStream>,
     cache: Arc<Mutex<Cache>>,
     pending: Pending,
+    pending_replace: PendingReplace,
     inflight: Inflight,
+    connected: Arc<AtomicBool>,
 ) {
     while let Ok(Some(evt)) = recv::<HostEvt, _>(&mut r) {
-        apply_evt(evt, &cache, &pending, &inflight);
+        apply_evt(evt, &cache, &pending, &pending_replace, &inflight);
     }
+    // tsk-b7wpsh review 13573 item 2: the loop ends on EOF or a read error, so
+    // our connection to the app server is closed. Record it so the daemon can
+    // tell "our handle is dead" from "the server is slow" (a `None` replace
+    // answer with a live path then means a late server took the socket and the
+    // daemon must reconnect/bring up, not keep this dead handle).
+    connected.store(false, Ordering::SeqCst);
 }
 
-fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, inflight: &Inflight) {
+fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending_replace: &PendingReplace, inflight: &Inflight) {
     match evt {
         HostEvt::Spawned { req_id, app, pid } => {
             // Seed the cache entry as alive immediately, BEFORE replying to the
@@ -193,9 +239,10 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 e.exit = exit;
             }
         }
-        HostEvt::Roster { apps, proto } => {
+        HostEvt::Roster { apps, proto, build } => {
             let mut c = cache.lock().unwrap();
             c.proto = proto;
+            c.build = build;
             for entry in apps {
                 let id = AppId(entry.app);
                 c.meta.insert(id, entry.meta);
@@ -241,6 +288,14 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             // Reply to HostReq::ListApps (used by `tuiui ps` / `tuiui kill-app`).
             // The remote handle isn't the consumer — those CLI commands open a
             // short-lived connection and read the reply themselves, so we drop it.
+        }
+        HostEvt::ReplaceResult { req_id, replaced, .. } => {
+            // Reply to HostReq::ReplaceIfIdle (tsk-b7wpsh). `request_replace_if_idle`
+            // owns the receiver and removes the entry on timeout, so a missing
+            // entry here just means nobody is waiting any more.
+            if let Some(tx) = pending_replace.lock().unwrap().remove(&req_id) {
+                let _ = tx.send(replaced);
+            }
         }
     }
 }
@@ -299,6 +354,27 @@ impl AppHost for RemoteAppHost {
 
     fn proto_version(&self) -> u32 {
         self.cache.lock().unwrap().proto
+    }
+
+    fn build_version(&self) -> Option<String> {
+        self.cache.lock().unwrap().build.clone()
+    }
+
+    fn request_replace_if_idle(&mut self, timeout: std::time::Duration) -> Option<bool> {
+        let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending_replace.lock().unwrap().insert(req_id, tx);
+        if send(&mut self.writer, &HostReq::ReplaceIfIdle { req_id }).is_err() {
+            self.pending_replace.lock().unwrap().remove(&req_id);
+            return None;
+        }
+        let res = rx.recv_timeout(timeout);
+        self.pending_replace.lock().unwrap().remove(&req_id);
+        res.ok()
+    }
+
+    fn connection_alive(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
     }
 
     fn kill(&mut self, id: AppId) {
@@ -827,7 +903,7 @@ mod tests {
         ps.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut r = BufReader::new(ps.try_clone().unwrap());
         match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
-            HostEvt::Roster { apps, proto } => {
+            HostEvt::Roster { apps, proto, .. } => {
                 assert_eq!(proto, crate::apphost::proto::PROTO_VERSION);
                 assert_eq!(apps.len(), 2);
                 assert!(apps.iter().all(|a| a.pid.is_some()), "roster carries pids");

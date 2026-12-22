@@ -59,6 +59,36 @@ pub trait AppHost: Send {
     /// reports what the running apphost declared (0 = predates the field).
     fn proto_version(&self) -> u32 { crate::apphost::proto::PROTO_VERSION }
 
+    /// The build version the host reports (tsk-b7wpsh). In-process hosts (and
+    /// fakes) are always this binary's build, so they return `None` (nothing to
+    /// compare); `RemoteAppHost` reports what the running app server declared
+    /// on its roster (`None` = an app server too old to say). The daemon
+    /// compares it against [`crate::VERSION`] to decide whether to replace an
+    /// idle app server of another build, and Settings shows the older version
+    /// when a busy one cannot be replaced yet.
+    fn build_version(&self) -> Option<String> { None }
+
+    /// Ask the app server to exit IF it owns no running app (tsk-b7wpsh). The
+    /// decision is made inside the app server in one atomic step under its host
+    /// lock, so an app launched at that exact moment is never closed. Returns
+    /// `Some(true)` when the app server said it is exiting, `Some(false)` when
+    /// it is busy and stays up, and `None` when it does not answer (timeout, or
+    /// an app server too old to know the request). The default is `None`:
+    /// in-process hosts and test fakes own no separate app server to replace.
+    /// `RemoteAppHost` overrides it with the real socket request.
+    fn request_replace_if_idle(&mut self, _timeout: std::time::Duration) -> Option<bool> { None }
+
+    /// Whether OUR connection to the app server is still open (tsk-b7wpsh review
+    /// 13573 item 2). In-process hosts and test fakes own no separate server, so
+    /// they are always alive. `RemoteAppHost` tracks the reader loop: it goes
+    /// false on EOF or a read error. The daemon uses this to tell "our handle is
+    /// dead" from "the server is slow": a `None` replace answer with a dead
+    /// connection means the old server is gone (or was replaced) and the daemon
+    /// must reconnect/bring up rather than keep a dead handle. `socket_accepts`
+    /// alone cannot make that distinction because it probes the path, which a
+    /// late server may already have taken.
+    fn connection_alive(&self) -> bool { true }
+
     /// Terminate the child (no-op if unknown).
     fn kill(&mut self, id: AppId);
 

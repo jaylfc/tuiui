@@ -30,6 +30,13 @@ use crate::wm::{WindowManager, render_window};
 use crate::seatwatch::{self, SeatWatchState};
 use std::collections::HashMap;
 
+/// tsk-b7wpsh review item 7: how long the deferred apphost-replace pump waits
+/// after an unanswered (or failed) `ReplaceIfIdle` request before asking again.
+/// Each unanswered request blocks the render loop for its 2 s timeout, so the
+/// pump must not repeat one every tick; 5 s spaces the attempts out while still
+/// replacing an idle old-build server promptly.
+const REPLACE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The current epoch second, for the seat restart watch (tsk-cednkh). The pure
 /// rules take time as an argument; this is the daemon's clock.
 fn epoch_now() -> u64 {
@@ -694,6 +701,38 @@ pub struct SessionCore {
     /// AND `--answer` rules) on every restart. Always `false` except inside
     /// [`apply_quiet`](Self::apply_quiet).
     quiet_apply: bool,
+    /// tsk-b7wpsh review items 3 and 7: the deferred apphost-replace pump's
+    /// per-host attempt state. `Instant::now()` while a `ReplaceIfIdle`
+    /// request is in flight, so a host that never answers is asked again only
+    /// after the backoff (each unanswered request blocks the render loop for
+    /// its 2 s timeout). `Some(Instant)` once the old server has exited and
+    /// the replacement could not be brought up, so the pump retries the
+    /// connect on later ticks instead of leaving the dead host in place until
+    /// a reload. Cleared on a successful swap.
+    replace_state: Option<std::time::Instant>,
+    /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
+    /// this daemon life. When the server that came up after it STILL reports
+    /// another build (the service runs a different binary), the pump must not
+    /// ask again; it would loop about every backoff window until the
+    /// supervisor's start limit stopped it. This flag makes `apphost_replace_pending()`
+    /// ignore the build check after the first replacement, so the loop's gate
+    /// goes false (no more asks, no 1 s tick) while the server is kept and the
+    /// Settings row still shows it is on another build.
+    replace_attempted: bool,
+    /// tsk-b7wpsh review 13573 item 2: a bring-up is owed once the old app server
+    /// has exited but the current build is not yet swapped in (the first
+    /// `connect_after_replacement` failed: slow host, unit still activating, or
+    /// a transient bind/connect error). While owed, the pump skips the
+    /// `ReplaceIfIdle` request and goes straight to adoption: if the socket
+    /// accepts, connect to the server that is already there (never spawn a
+    /// second one); otherwise bring the current build up, then connect. Cleared
+    /// on a successful swap. Without this, a retry after a failed bring-up asks
+    /// the dead handle, gets `None`, sees `socket_accepts` true (a late server
+    /// took the path) and keeps the dead handle forever: apps cannot start
+    /// until a reload.
+    bring_up_owed: bool,
+    /// Retries of an owed bring-up so far.
+    bring_up_tries: u32,
 }
 
 impl SessionCore {
@@ -781,6 +820,10 @@ impl SessionCore {
             last_saved_watch: None,
             seats_cache: std::cell::RefCell::new(None),
             quiet_apply: false,
+            replace_state: None,
+            replace_attempted: false,
+            bring_up_owed: false,
+            bring_up_tries: 0,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -852,6 +895,102 @@ impl SessionCore {
     /// attached (an unattended launch is exactly that case).
     pub fn has_pending_answers(&self) -> bool {
         !self.auto_answers.is_empty()
+    }
+
+    /// tsk-b7wpsh review items 3 and 7: whether the deferred apphost-replace
+    /// pump wants a wake. True while the app server is on another build (the
+    /// pump must ask it to exit at the first idle moment, and a failed attempt
+    /// must be retried), false otherwise. The daemon's unattended loop ticks
+    /// only in that state, so an idle daemon with no pending replace stays
+    /// untouched (idle_guard_tests) and an unattended daemon still replaces.
+    pub fn apphost_replace_pending(&self) -> bool {
+        if self.replace_state.is_some() {
+            // A request is in flight (backoff elapsed, ask now) or a replacement
+            // failed and must be retried: keep waking until it clears.
+            return true;
+        }
+        // tsk-b7wpsh review 13436 item B: a replacement has already been
+        // performed this daemon life. If the server that came up after it STILL
+        // reports another build (the service runs a different binary), do not
+        // ask again; the pump would loop about every backoff window. The
+        // server is kept and Settings still shows it is on another build
+        // (`check_apphost_compat` is independent of this predicate).
+        if self.replace_attempted {
+            return false;
+        }
+        match self.apphost.build_version() {
+            // A host that reports no build (in-process, or an app server too
+            // old to say) is not replaceable: no wake.
+            None => false,
+            Some(b) => b != crate::VERSION,
+        }
+    }
+
+    /// tsk-b7wpsh review item 7: record that a `ReplaceIfIdle` request is about
+    /// to be sent, so an unanswered request is not repeated every tick (each
+    /// one blocks the render loop for its 2 s timeout). The pump asks again
+    /// only after [`REPLACE_BACKOFF`].
+    pub fn note_replace_request(&mut self) {
+        self.replace_state = Some(std::time::Instant::now());
+    }
+
+    /// tsk-b7wpsh review 13436 item B: record that a replacement has been
+    /// performed this daemon life (the pump decided to ask and acted on it, or
+    /// the startup replace ran). After this the pending predicate ignores the
+    /// build check, so a server that still reports another build does not start
+    /// a replace loop. Called BEFORE the request is sent, so a failed bring-up
+    /// retry also cannot re-ask.
+    pub fn note_replace_attempted(&mut self) {
+        self.replace_attempted = true;
+    }
+
+    /// tsk-b7wpsh review item 7: whether the backoff after an unanswered (or
+    /// failed) replace request has elapsed, so the pump may ask again.
+    pub fn replace_backoff_elapsed(&self) -> bool {
+        match self.replace_state {
+            None => true,
+            Some(t) => t.elapsed() >= REPLACE_BACKOFF,
+        }
+    }
+
+    /// Clear the replace attempt state (a successful swap, or the pump giving
+    /// up on a host that is no longer another build).
+    pub fn clear_replace_state(&mut self) {
+        self.replace_state = None;
+    }
+
+    /// tsk-b7wpsh review 13573 item 2: whether a bring-up is owed (the old app
+    /// server exited but the current build is not swapped in yet). While owed the
+    /// pump skips the `ReplaceIfIdle` request and goes straight to adoption.
+    pub fn bring_up_owed(&self) -> bool {
+        self.bring_up_owed
+    }
+
+    /// tsk-b7wpsh review 13573 item 2: mark that a bring-up is owed (set once the
+    /// old server has exited and the first `connect_after_replacement` failed).
+    pub fn note_bring_up_owed(&mut self) {
+        self.bring_up_owed = true;
+        self.bring_up_tries = 0;
+    }
+
+    /// The number of this retry of an owed bring-up, from 0.
+    pub fn next_bring_up_try(&mut self) -> u32 {
+        self.bring_up_tries += 1;
+        self.bring_up_tries - 1
+    }
+
+    /// tsk-b7wpsh review 13573 item 2: clear the owed bring-up (a server was
+    /// swapped in, so there is nothing left to adopt or bring up).
+    pub fn clear_bring_up_owed(&mut self) {
+        self.bring_up_owed = false;
+    }
+
+    /// tsk-b7wpsh review 13573 item 2: whether OUR connection to the app server
+    /// is still open. Delegates to the host; in-process hosts and test fakes are
+    /// always alive. The daemon uses this to tell "our handle is dead" from "the
+    /// server is slow" after a `None` replace answer.
+    pub fn apphost_connection_alive(&self) -> bool {
+        self.apphost.connection_alive()
     }
 
     /// Drain finished thumbnails into the image store, then (re)assign them to the
@@ -1020,17 +1159,116 @@ impl SessionCore {
     /// server predates this binary's minimum-compatible protocol AND owns live
     /// apps, raise the safety dialog instead of silently misbehaving — the user
     /// gets a chance to save and close work before restarting the app server.
+    ///
+    /// tsk-b7wpsh item 4: a busy app server of ANOTHER build is not replaced (its
+    /// running apps must not be closed), so Settings must still show that the app
+    /// server is on the older version. `apphost_outdated` is set for that case too
+    /// (without the safety dialog: the protocol is compatible, the build is just
+    /// stale), so the Settings "Restart app server" row appears.
     pub fn check_apphost_compat(&mut self) {
         let proto = self.apphost.proto_version();
         let min = crate::apphost::proto::MIN_COMPAT;
         if needs_apphost_restart(proto, min, self.host_app_count()) {
             crate::dbg_log(&format!(
-                "compat: apphost proto {proto} < required {min} with {} app(s) — raising safety dialog",
+                "compat: apphost proto {proto} < required {min} with {} app(s) - raising safety dialog",
                 self.host_app_count()
             ));
             self.compat_dialog = true;
             self.apphost_outdated = true;
+            return;
         }
+        // tsk-b7wpsh review item 4: a remote app server that declares protocol
+        // < 11 (a 0.3.0-era server reports no `build` and an old `proto`) must
+        // still raise the Settings "older version" row. The old code only looked
+        // at `Some(build)`, so a build-None server showed nothing. The in-process
+        // host is unaffected: it reports the CURRENT proto via the trait default,
+        // so `proto < REPLACE_IF_IDLE_PROTO` is never true for it.
+        if proto < crate::apphost::proto::REPLACE_IF_IDLE_PROTO {
+            crate::dbg_log(&format!(
+                "compat: apphost proto {proto} < {} - Settings shows it is on the older version",
+                crate::apphost::proto::REPLACE_IF_IDLE_PROTO
+            ));
+            self.apphost_outdated = true;
+            return;
+        }
+        // Another build that was not replaced (busy, or too old to answer the
+        // replace request): show it in Settings, no safety dialog. Only a host
+        // that REPORTS a build counts: the in-process host (and test fakes) have
+        // nothing to compare and report `None`, which is not "another build".
+        if let Some(build) = self.apphost.build_version() {
+            if build != crate::VERSION {
+                crate::dbg_log(&format!(
+                    "compat: apphost build {build} != this build {} - Settings shows it is on the older version",
+                    crate::VERSION
+                ));
+                self.apphost_outdated = true;
+            }
+        }
+    }
+
+    /// tsk-b7wpsh item 4: swap the app server this session is backed by. The
+    /// daemon calls this only after an idle old-build app server has exited and
+    /// the current build is up (see `daemon::pump_apphost_replace`), so the
+    /// session owns no apps at this moment and there is no per-app state to
+    /// migrate: the window map, titles and per-app input clock are cleared, and
+    /// the new host's roster repopulates them on the next
+    /// `restore_windows_from_host` if anything is still listed.
+    pub fn set_apphost(&mut self, apphost: Box<dyn AppHost>) {
+        self.apphost = apphost;
+        // tsk-b7wpsh review 13436 item B: `set_apphost` is only ever called to
+        // swap in a replacement after an old-build app server has exited, so a
+        // swap means a replacement has been performed this daemon life. Record
+        // it here so `apphost_replace_pending()` stops the replace loop when the
+        // server that came up STILL reports another build (the service runs a
+        // different binary): log it once (done by the pump), keep it, show the
+        // Settings row, and do not ask again for the life of this daemon.
+        self.replace_attempted = true;
+        // tsk-b7wpsh review item 1: drop ONLY the app windows. The old
+        // wholesale `contents.clear()` also removed the built-in panels
+        // (Settings/Store/Files/Logs/Activity), but their wm windows stayed, so
+        // the frame loop drew them as empty buffers. Collect the app windows
+        // first (the host is already swapped, so `close`'s kill/remove target
+        // the new host and no-op), close each through `wm.close` (which moves
+        // focus to the next-highest window, so an open Settings stays focused),
+        // then clear only the per-app state keyed by window.
+        let app_windows: Vec<WindowId> = self
+            .contents
+            .iter()
+            .filter(|(_, c)| matches!(c, WinContent::App(_)))
+            .map(|(w, _)| *w)
+            .collect();
+        for id in app_windows {
+            self.close(id, CloseCause::AppExited);
+        }
+        self.last_app_input.clear();
+        self.app_image_ids.clear();
+        self.apphost_outdated = false;
+        // tsk-b7wpsh review item 9: the replacement app server counts app ids
+        // from 1 again, so a seat's remembered `running_app` / `handled_app` can
+        // match its NEW app by accident (the old server's id 2 vs the new
+        // server's id 2). The seat watch only calls `note_start` when the id is
+        // NEW, so a stale match would skip the start note and leave the restart
+        // count reading the OLD start time. Clear both ids for every seat so the
+        // first step against the new server is always a fresh start.
+        for seat_entry in &mut self.seat_watch.entries {
+            seat_entry.entry.running_app = None;
+            seat_entry.entry.handled_app = None;
+        }
+        self.persist_seat_watch();
+    }
+
+    /// Mutable access to the app host (tsk-b7wpsh item 4: the daemon's deferred
+    /// replace needs to ask the running app server to exit and check its build).
+    pub fn apphost_mut(&mut self) -> &mut dyn AppHost {
+        self.apphost.as_mut()
+    }
+
+    /// The build the current app server reports on its roster (tsk-b7wpsh review
+    /// 13573 item 3: the pump logs whether the new server is the current build or
+    /// still another build, so it needs to read the build without taking a
+    /// mutable borrow of the host).
+    pub fn apphost_build_version(&self) -> Option<String> {
+        self.apphost.build_version()
     }
 
     /// Restart the app server (CLOSES every running app — only ever offered via
@@ -1491,6 +1729,13 @@ impl SessionCore {
     #[doc(hidden)]
     pub fn app_meta_count_for_test(&self) -> usize {
         self.last_meta.len()
+    }
+
+    /// Whether Settings would show the "app server is on the older version" row
+    /// (for tests; tsk-b7wpsh review item 4).
+    #[doc(hidden)]
+    pub fn apphost_outdated_for_test(&self) -> bool {
+        self.apphost_outdated
     }
 
     /// The `--answer` rules still pending for a window (for tests).
@@ -7042,5 +7287,197 @@ mod tests {
         let bytes = core.apphost.meta(id).unwrap();
         let back: super::WinMeta = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.answers_unmatched, vec!["Proceed? Yes".to_string()], "sync_app_meta must not wipe the list");
+    }
+
+    // ---- tsk-b7wpsh review 13307: set_apphost swap + apphost_outdated ----
+
+    /// A controllable remote-ish apphost for the swap tests: the test sets the
+    /// build it reports and the proto it declares, so `check_apphost_compat` and
+    /// the daemon's replace gate can be driven without a real socket.
+    struct ReplaceTestHost {
+        inner: std::sync::Arc<std::sync::Mutex<ReplaceTestState>>,
+    }
+    struct ReplaceTestState {
+        next: u64,
+        alive: HashMap<u64, bool>,
+        /// The build this host reports (None = an app server too old to say).
+        build: Option<String>,
+        /// The wire protocol this host declares.
+        proto: u32,
+        /// Whether this host's connection is alive (tsk-b7wpsh review 13573
+        /// item 2). The pump decides "the old server is gone, reconnect / bring
+        /// up" from a `None` replace answer PLUS a dead connection; this lets a
+        /// unit test drive that decision without a real socket.
+        connected: bool,
+    }
+    impl ReplaceTestHost {
+        fn new(build: Option<String>, proto: u32) -> ReplaceTestHost {
+            ReplaceTestHost {
+                inner: std::sync::Arc::new(std::sync::Mutex::new(ReplaceTestState {
+                    next: 0,
+                    alive: HashMap::new(),
+                    build,
+                    proto,
+                    connected: true,
+                })),
+            }
+        }
+        fn spawn_app(&mut self) -> AppId {
+            let mut st = self.inner.lock().unwrap();
+            st.next += 1;
+            let id = AppId(st.next);
+            st.alive.insert(id.0, true);
+            id
+        }
+    }
+    impl AppHost for ReplaceTestHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+            Ok(self.spawn_app())
+        }
+        fn input(&mut self, _id: AppId, _bytes: &[u8]) {}
+        fn resize(&mut self, _id: AppId, _cols: i32, _rows: i32) {}
+        fn kill(&mut self, id: AppId) {
+            self.inner.lock().unwrap().alive.insert(id.0, false);
+        }
+        fn is_alive(&mut self, id: AppId) -> bool {
+            *self.inner.lock().unwrap().alive.get(&id.0).unwrap_or(&false)
+        }
+        fn snapshot(&self, _id: AppId) -> Option<crate::buffer::CellBuffer> {
+            Some(crate::buffer::CellBuffer::new(4, 2))
+        }
+        fn placements(&self, _id: AppId) -> Vec<crate::kittygfx::Placement> { Vec::new() }
+        fn image_png(&self, _id: AppId, _image_id: u32) -> Option<Vec<u8>> { None }
+        fn list(&self) -> Vec<AppId> {
+            self.inner.lock().unwrap().alive.iter().filter(|(_, a)| **a).map(|(k, _)| AppId(*k)).collect()
+        }
+        fn set_meta(&mut self, _id: AppId, _meta: Vec<u8>) {}
+        fn meta(&self, _id: AppId) -> Option<Vec<u8>> { None }
+        fn remove(&mut self, id: AppId) {
+            self.inner.lock().unwrap().alive.remove(&id.0);
+        }
+        fn proto_version(&self) -> u32 {
+            self.inner.lock().unwrap().proto
+        }
+        fn build_version(&self) -> Option<String> {
+            self.inner.lock().unwrap().build.clone()
+        }
+        fn connection_alive(&self) -> bool {
+            self.inner.lock().unwrap().connected
+        }
+    }
+
+    /// tsk-b7wpsh review 13573 item 2 (RED on f82808c): the pump must tell "our
+    /// handle is dead" from "the server is slow" after a `None` replace answer.
+    /// `socket_accepts` alone cannot, because it probes the PATH (which a late or
+    /// supervisor-started server may already have taken), not OUR connection.
+    /// This unit test pins the decision the fix is built on: a dead connection is
+    /// reported as such (so the pump reconnects / brings up), while a live one is
+    /// not. On f82808c `connection_alive` does not exist on the host, so this
+    /// cannot even compile: the RED is the missing liveness signal the stranding
+    /// fix depends on.
+    #[test]
+    fn a_dead_apphost_connection_is_reported_so_the_pump_reconnects() {
+        let host = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
+        // A fresh host's connection is alive.
+        assert!(host.connection_alive(), "precondition: a fresh connection is alive");
+        // Mark it dead (the old server closed the connection).
+        host.inner.lock().unwrap().connected = false;
+        let core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        assert!(
+            !core.apphost_connection_alive(),
+            "a dead apphost connection must be reported dead so the pump \
+             reconnects / brings up instead of stranding on a dead handle"
+        );
+    }
+
+    /// tsk-b7wpsh review item 1 (RED on 8f22ffc): swapping the app server must
+    /// drop ONLY the app windows, never the built-in panels. The old
+    /// `set_apphost` cleared `contents`/`titles` wholesale, so a Settings window
+    /// stayed in the WM with no content and rendered as an empty buffer.
+    #[test]
+    fn set_apphost_keeps_builtin_windows_and_drops_only_app_windows() {
+        let host = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        // Settings open (and focused: add_window focuses the new window).
+        core.apply(ClientMsg::OpenSettings);
+        assert!(core.focused_is_settings(), "precondition: Settings is open and focused");
+        // One app window on top of it.
+        core.apply(ClientMsg::Launch {
+            name: "app".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: None,
+            maximized: false,
+            answers: vec![],
+            answer_timeout: 0,
+        });
+        assert_eq!(core.window_count(), 2, "precondition: Settings + one app window");
+
+        // Swap to a fresh (current-build) app server.
+        core.set_apphost(Box::new(ReplaceTestHost::new(Some(crate::VERSION.to_string()), 11)));
+
+        // The app window is gone; Settings survived, still focused.
+        assert!(core.focused_is_settings(), "Settings must survive an apphost swap and stay focused");
+        assert_eq!(core.window_count(), 1, "only the app window is dropped by the swap");
+    }
+
+    /// tsk-b7wpsh review item 4 (RED on 8f22ffc): a remote app server that
+    /// declares protocol < 11 (a 0.3.0 server: it reports no build) must still
+    /// raise the Settings "older version" row. The old `check_apphost_compat`
+    /// only looked at `Some(build)`, so a build-None server showed nothing.
+    #[test]
+    fn a_remote_server_below_replace_proto_shows_the_outdated_row() {
+        // A 0.3.0-era server: proto 10, no build field.
+        let host = ReplaceTestHost::new(None, 10);
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.check_apphost_compat();
+        assert!(
+            core.apphost_outdated_for_test(),
+            "a remote app server that declares proto < 11 must show the older-version row"
+        );
+    }
+
+    /// tsk-b7wpsh review item 4 guard: the in-process host reports the CURRENT
+    /// proto and no build, so it must NOT be flagged outdated.
+    #[test]
+    fn the_in_process_host_is_never_outdated() {
+        let host = ReplaceTestHost::new(None, crate::apphost::proto::PROTO_VERSION);
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        core.check_apphost_compat();
+        assert!(!core.apphost_outdated_for_test(), "the current-proto host is not outdated");
+    }
+
+    /// tsk-b7wpsh review 13436 item B (RED on 4ef748d): when the server that
+    /// comes up after a replacement STILL reports another build (the service
+    /// runs a different binary), the daemon must NOT ask again for the life of
+    /// this daemon. The loop is driven by `apphost_replace_pending()`: on
+    /// 4ef748d a replaced-to server that reports another build keeps the pending
+    /// predicate true (the `Some(b) => b != VERSION` arm), so the 1 s tick keeps
+    /// waking and `pump_apphost_replace` re-asks about every backoff window. The
+    /// fix marks "a replacement already happened" and gates the build-check on
+    /// it, so the predicate goes false after the first replacement.
+    #[test]
+    fn a_replacement_that_still_reports_another_build_stops_the_replace_loop() {
+        // Start on an idle old-build server (proto 11).
+        let host = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
+        assert!(core.apphost_replace_pending(), "precondition: an idle old-build server is pending");
+
+        // The daemon asks it to exit and brings up a replacement. Model the
+        // swap the pump performs (note_replace_request + set_apphost +
+        // clear_replace_state), but the replacement STILL reports another build
+        // (the service started a different binary). `set_apphost` is the swap
+        // that follows a replacement, so it records that a replacement happened.
+        core.note_replace_request();
+        core.set_apphost(Box::new(ReplaceTestHost::new(Some("0.0.0-other".to_string()), 11)));
+        core.clear_replace_state();
+
+        // The loop's gate must now be false: no more asks, no 1 s tick. On
+        // 4ef748d the build-check arm keeps this true, so the pump re-asks.
+        assert!(
+            !core.apphost_replace_pending(),
+            "a replacement that still reports another build must stop the replace loop; \
+             apphost_replace_pending() must be false so the pump does not ask again"
+        );
     }
 }
