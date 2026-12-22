@@ -106,6 +106,15 @@ impl LocalAppHost {
         self.apps.get(&id).map(|a| a.clipboard_latest()).unwrap_or((0, None))
     }
 
+    /// Whether any hosted app's child is still running (tsk-b7wpsh). The
+    /// appserver's `ReplaceIfIdle` handler calls this under the one host lock,
+    /// so an app launched at that exact moment is never closed: a `Spawn` that
+    /// lands before the check makes this true (the replace is refused); a
+    /// `Spawn` after the appserver exited reaches the replacement appserver.
+    pub fn any_alive(&mut self) -> bool {
+        self.apps.values_mut().any(|a| a.is_alive())
+    }
+
     /// The app's emulator cursor, if visible.
     pub fn cursor(&self, id: AppId) -> Option<(u16, u16)> {
         self.apps.get(&id).and_then(|a| a.cursor())

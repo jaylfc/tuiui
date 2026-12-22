@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,9 +63,21 @@ struct Cache {
     meta: HashMap<AppId, Vec<u8>>,
     /// The apphost's declared protocol version (0 until/unless it says).
     proto: u32,
+    /// The apphost's build version from its roster (`None` until/unless it
+    /// says, i.e. an app server older than tsk-b7wpsh). The daemon compares it
+    /// against its own to decide whether to replace an idle app server.
+    build: Option<String>,
 }
 
+/// How long a fresh connection waits for the app server's roster. Long enough
+/// for a loaded machine; a server that is stuck never sends it.
+const ROSTER_WAIT: Duration = Duration::from_secs(10);
+
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<AppId, String>>>>>;
+/// Replies to `HostReq::ReplaceIfIdle` (tsk-b7wpsh): the `replaced` flag of
+/// the `ReplaceResult` that completes the request. Same lifecycle as `Pending`
+/// (registered before the send), dropped when the connection ends.
+type PendingReplace = Arc<Mutex<HashMap<u64, mpsc::Sender<bool>>>>;
 /// While a `Spawn` is in flight, we also need the cmd/args the frontend sent
 /// so we can populate the per-app cache (the apphost's `Spawned` reply
 /// doesn't carry cmd/args). Lives next to the reply channel; cleared on
@@ -76,8 +88,12 @@ pub struct RemoteAppHost {
     writer: UnixStream,
     cache: Arc<Mutex<Cache>>,
     pending: Pending,
+    pending_replace: PendingReplace,
     inflight: Inflight,
     next_req: AtomicU64,
+    /// Set false by the reader loop when the app server closes the connection
+    /// or a read fails: nobody will answer a request any more.
+    connected: Arc<AtomicBool>,
 }
 
 impl RemoteAppHost {
@@ -87,27 +103,45 @@ impl RemoteAppHost {
         let reader = writer.try_clone()?;
         let cache: Arc<Mutex<Cache>> = Arc::new(Mutex::new(Cache::default()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending_replace: PendingReplace = Arc::new(Mutex::new(HashMap::new()));
         let inflight: Inflight = Arc::new(Mutex::new(HashMap::new()));
+        let connected = Arc::new(AtomicBool::new(true));
 
         // The server sends Roster first; read it synchronously so the frontend
-        // can rebuild windows immediately after connect.
+        // can rebuild windows immediately after connect. A peer that does not
+        // send one is not a working app server.
         let mut buf_reader = std::io::BufReader::new(reader);
-        if let Ok(Some(evt)) = crate::apphost::proto::recv::<crate::apphost::proto::HostEvt, _>(&mut buf_reader) {
-            apply_evt(evt, &cache, &pending, &inflight);
+        buf_reader.get_ref().set_read_timeout(Some(ROSTER_WAIT))?;
+        let no_roster = |why: String| std::io::Error::other(format!("the app server sent no roster: {why}"));
+        match recv::<HostEvt, _>(&mut buf_reader) {
+            Ok(Some(evt @ HostEvt::Roster { .. })) => apply_evt(evt, &cache, &pending, &pending_replace, &inflight),
+            Ok(Some(_)) => return Err(no_roster("another message came first".into())),
+            Ok(None) => return Err(no_roster("it closed the connection".into())),
+            Err(e) => return Err(no_roster(e.to_string())),
         }
+        buf_reader.get_ref().set_read_timeout(None)?;
 
         {
             let cache = cache.clone();
             let pending = pending.clone();
+            let pending_replace = pending_replace.clone();
             let inflight = inflight.clone();
-            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, inflight));
+            let connected = connected.clone();
+            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected));
         }
-        Ok(RemoteAppHost { writer, cache, pending, inflight, next_req: AtomicU64::new(1) })
+        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected })
     }
 
     /// Tell the apphost process to exit (full shutdown). Best-effort.
     pub fn shutdown_apphost(&mut self) {
         let _ = send(&mut self.writer, &HostReq::Shutdown);
+    }
+
+    /// The build version the app server reported on its roster (`None` until
+    /// it says, i.e. an app server older than tsk-b7wpsh). The daemon compares
+    /// it against its own build to decide whether to replace it when idle.
+    pub fn build_version(&self) -> Option<String> {
+        self.cache.lock().unwrap().build.clone()
     }
 }
 
@@ -115,14 +149,20 @@ fn reader_loop_buffered(
     mut r: BufReader<UnixStream>,
     cache: Arc<Mutex<Cache>>,
     pending: Pending,
+    pending_replace: PendingReplace,
     inflight: Inflight,
+    connected: Arc<AtomicBool>,
 ) {
     while let Ok(Some(evt)) = recv::<HostEvt, _>(&mut r) {
-        apply_evt(evt, &cache, &pending, &inflight);
+        apply_evt(evt, &cache, &pending, &pending_replace, &inflight);
     }
+    // Our connection is closed. Mark it before dropping the reply channels, so
+    // a request made right now cannot wait for an answer that never comes.
+    connected.store(false, Ordering::SeqCst);
+    pending_replace.lock().unwrap().clear();
 }
 
-fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, inflight: &Inflight) {
+fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending_replace: &PendingReplace, inflight: &Inflight) {
     match evt {
         HostEvt::Spawned { req_id, app, pid } => {
             // Seed the cache entry as alive immediately, BEFORE replying to the
@@ -193,9 +233,10 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
                 e.exit = exit;
             }
         }
-        HostEvt::Roster { apps, proto } => {
+        HostEvt::Roster { apps, proto, build } => {
             let mut c = cache.lock().unwrap();
             c.proto = proto;
+            c.build = build;
             for entry in apps {
                 let id = AppId(entry.app);
                 c.meta.insert(id, entry.meta);
@@ -241,6 +282,13 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, infligh
             // Reply to HostReq::ListApps (used by `tuiui ps` / `tuiui kill-app`).
             // The remote handle isn't the consumer — those CLI commands open a
             // short-lived connection and read the reply themselves, so we drop it.
+        }
+        HostEvt::ReplaceResult { req_id, replaced, .. } => {
+            // Reply to HostReq::ReplaceIfIdle (tsk-b7wpsh). A dropped
+            // receiver just means nobody is waiting any more.
+            if let Some(tx) = pending_replace.lock().unwrap().remove(&req_id) {
+                let _ = tx.send(replaced);
+            }
         }
     }
 }
@@ -299,6 +347,22 @@ impl AppHost for RemoteAppHost {
 
     fn proto_version(&self) -> u32 {
         self.cache.lock().unwrap().proto
+    }
+
+    fn build_version(&self) -> Option<String> {
+        self.cache.lock().unwrap().build.clone()
+    }
+
+    fn ask_replace_if_idle(&mut self) -> Option<mpsc::Receiver<bool>> {
+        let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending_replace.lock().unwrap().insert(req_id, tx);
+        let sent = send(&mut self.writer, &HostReq::ReplaceIfIdle { req_id }).is_ok();
+        if !sent || !self.connected.load(Ordering::SeqCst) {
+            // Drops the sender, which tells the caller the connection has ended.
+            self.pending_replace.lock().unwrap().remove(&req_id);
+        }
+        Some(rx)
     }
 
     fn kill(&mut self, id: AppId) {
@@ -827,7 +891,7 @@ mod tests {
         ps.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut r = BufReader::new(ps.try_clone().unwrap());
         match recv::<HostEvt, _>(&mut r).unwrap().unwrap() {
-            HostEvt::Roster { apps, proto } => {
+            HostEvt::Roster { apps, proto, .. } => {
                 assert_eq!(proto, crate::apphost::proto::PROTO_VERSION);
                 assert_eq!(apps.len(), 2);
                 assert!(apps.iter().all(|a| a.pid.is_some()), "roster carries pids");

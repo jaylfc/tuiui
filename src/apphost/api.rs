@@ -59,6 +59,25 @@ pub trait AppHost: Send {
     /// reports what the running apphost declared (0 = predates the field).
     fn proto_version(&self) -> u32 { crate::apphost::proto::PROTO_VERSION }
 
+    /// The build version the host reports (tsk-b7wpsh). In-process hosts (and
+    /// fakes) are always this binary's build, so they return `None` (nothing to
+    /// compare); `RemoteAppHost` reports what the running app server declared
+    /// on its roster (`None` = an app server too old to say). The daemon
+    /// compares it against [`crate::VERSION`] to decide whether to replace an
+    /// idle app server of another build, and Settings shows the older version
+    /// when a busy one cannot be replaced yet.
+    fn build_version(&self) -> Option<String> { None }
+
+    /// Ask the app server to exit IF it owns no running app (tsk-b7wpsh). The
+    /// decision is made inside the app server in one atomic step under its host
+    /// lock, so an app launched at that exact moment is never closed. Does not
+    /// wait: the answer arrives on the returned channel, `true` when the app
+    /// server is exiting and `false` when it is busy and stays up. The channel
+    /// closes without an answer when our connection to the server has ended.
+    /// The default is `None`: in-process hosts and test fakes own no separate
+    /// app server to replace.
+    fn ask_replace_if_idle(&mut self) -> Option<std::sync::mpsc::Receiver<bool>> { None }
+
     /// Terminate the child (no-op if unknown).
     fn kill(&mut self, id: AppId);
 

@@ -21,6 +21,7 @@ pub mod activity;
 pub mod launcher;
 pub mod powermenu;
 pub mod confirmclose;
+pub mod launchqueue;
 pub mod launchwarn;
 pub mod input;
 pub mod session;

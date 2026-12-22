@@ -30,6 +30,34 @@ fn lock(local: &Mutex<LocalAppHost>) -> MutexGuard<'_, LocalAppHost> {
     local.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Request tsk-b7wpsh: the daemon asks an app server of another build to exit
+/// when it owns no running app. The caller (`serve_frontend`) writes the reply
+/// on the requesting connection; when `replaced` is true the app server sets
+/// the shared shutdown flag so `run()` exits and the daemon brings up the
+/// replacement. This is the ONE place the idle decision is made, and it runs
+/// under the same host lock every `Spawn` takes, so an app launched at that
+/// exact moment is never closed: a `Spawn` that lands before the check makes
+/// `any_alive` true (the replace is refused); a `Spawn` after the appserver
+/// exited reaches the replacement appserver.
+fn replace_if_idle(local: &Mutex<LocalAppHost>, shutdown: &AtomicBool, req_id: u64) -> HostEvt {
+    // Hold the lock across the check AND the shutdown-flag write, so the flag
+    // is set before the lock is released and a concurrent `Spawn` cannot slip
+    // in between the check and the exit.
+    let mut host = lock(local);
+    if host.any_alive() {
+        // Still owns a running app: stay up. (An exited-but-listed app does
+        // not count as running; the daemon reaps those windows anyway.)
+        return HostEvt::ReplaceResult {
+            req_id,
+            replaced: false,
+            reason: Some("running app".into()),
+        };
+    }
+    crate::dbg_log(&format!("apphost: ReplaceIfIdle {req_id}: idle, exiting for the replacement"));
+    shutdown.store(true, Ordering::SeqCst);
+    HostEvt::ReplaceResult { req_id, replaced: true, reason: None }
+}
+
 /// Run the apphost event loop until a frontend sends `Shutdown`.
 pub fn run() -> std::io::Result<()> {
     let path = apphost_socket_path();
@@ -189,7 +217,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                 RosterEntry { app: id.0, meta: host.meta(id).unwrap_or_default(), pid: host.pid(id) }
             })
             .collect();
-        HostEvt::Roster { apps, proto: crate::apphost::proto::PROTO_VERSION }
+        HostEvt::Roster { apps, proto: crate::apphost::proto::PROTO_VERSION, build: Some(crate::VERSION.to_string()) }
     };
     // Best-effort: a short-lived connection (e.g. `tuiui kill` sending Shutdown)
     // may close before we finish writing the roster. Don't abandon the
@@ -218,6 +246,21 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     shutdown.store(true, Ordering::SeqCst);
                     return;
                 }
+                // tsk-b7wpsh: the daemon asks this app server to exit when it
+                // owns no running app (it runs another build). The decision is
+                // atomic under the host lock; when it exits, the reply is best
+                // effort (the daemon also probes the socket, so a lost reply
+                // cannot strand it).
+                HostReq::ReplaceIfIdle { req_id } => {
+                    let evt = replace_if_idle(local, shutdown, req_id);
+                    let replaced = matches!(evt, HostEvt::ReplaceResult { replaced: true, .. });
+                    let _ = send(&mut writer, &evt);
+                    if replaced {
+                        // Exiting: no more frames to stream on this connection.
+                        return;
+                    }
+                    None
+                }
                 HostReq::Watch { apps } => {
                     st.watch = Some(apps.into_iter().collect());
                     // Stop tracking apps that are now filtered out.
@@ -227,7 +270,31 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     }
                     None
                 }
-                other => handle_req(&mut lock(local), other),
+                other => {
+                    // tsk-b7wpsh review item 5: `replace_if_idle` sets the
+                    // shutdown flag under the host lock on ITS connection, but
+                    // this is a DIFFERENT connection that may take the lock right
+                    // after. Re-check the flag under THIS lock acquisition, so a
+                    // Spawn/Respawn that lands after the idle decision is refused
+                    // instead of applied (run() would then kill it and the launch
+                    // is lost). A Spawn that lands BEFORE the decision makes
+                    // any_alive true, so replace_if_idle refuses instead; the two
+                    // cases together mean a launch racing the replace is never
+                    // silently closed. The check and the apply share one lock
+                    // acquisition, so it cannot slip in between them.
+                    let mut host = lock(local);
+                    if shutdown.load(Ordering::SeqCst) {
+                        match other {
+                            HostReq::Spawn { req_id, .. } | HostReq::Respawn { req_id, .. } => Some(HostEvt::SpawnFailed {
+                                req_id,
+                                error: "the app server is being replaced after an update; try again in a moment".to_string(),
+                            }),
+                            _ => handle_req(&mut host, other),
+                        }
+                    } else {
+                        handle_req(&mut host, other)
+                    }
+                }
             };
             if let Some(evt) = reply {
                 if !peer_gone && send(&mut writer, &evt).is_err() {
@@ -295,6 +362,9 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),
         // Handled by the caller (they touch connection / process state).
         HostReq::Shutdown | HostReq::Watch { .. } => None,
+        // Handled by the caller: it decides under the host lock whether to exit
+        // (tsk-b7wpsh), which this generic path cannot do.
+        HostReq::ReplaceIfIdle { .. } => None,
     }
 }
 
