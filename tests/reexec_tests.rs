@@ -77,13 +77,8 @@ impl Seat {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
-    /// `tuiui reload`. It can miss the moment between the two daemons when the
-    /// client starts the next one quickly, and then says the old one did not
-    /// exit; the assertions after it judge what happened.
     fn reload(&self) {
-        let o = self.command(&["reload"]).output().expect("run tuiui");
-        let missed = String::from_utf8_lossy(&o.stderr).contains("did not exit for the reload");
-        assert!(o.status.success() || missed, "reload: {o:?}");
+        assert_eq!(self.cli(&["reload"]), "tuiui: reloaded");
     }
 
     fn attached(&self) -> bool {

@@ -225,7 +225,8 @@ fn restore_size(original: (i32, i32), asked: &[(i32, i32)], newest: (i32, i32)) 
 #[derive(Default)]
 struct State {
     outbox: Outbox,
-    /// Grid size in the first and newest frame read.
+    /// Grid size in the last frame before the remote asked for one, and in the
+    /// newest frame.
     original: Option<(i32, i32)>,
     newest: (i32, i32),
     /// Sizes the remote asked for, most recent last.
@@ -244,7 +245,9 @@ impl State {
         match &evt {
             HostEvt::Frame { grid, .. } => {
                 self.newest = (grid.width(), grid.height());
-                self.original.get_or_insert(self.newest);
+                if self.asked.is_empty() {
+                    self.original = Some(self.newest);
+                }
             }
             HostEvt::Gone { .. } => self.closed = true,
             _ => {}
@@ -892,5 +895,23 @@ mod tests {
         assert_eq!(restore_size(was, &[(50, 10), (60, 12)], (50, 10)), Some(was), "an earlier ask");
         assert_eq!(restore_size(was, &[(50, 10)], (100, 30)), None, "changed by someone else since");
         assert_eq!(restore_size(was, &[was], was), None, "asked for what it already was");
+    }
+
+    #[test]
+    fn the_size_to_restore_is_the_newest_before_the_remote_asks() {
+        let sized = |cols, rows| match frame(1, "F", &[], 0, None) {
+            HostEvt::Frame { app, placements, images, alive, mouse, .. } => HostEvt::Frame {
+                app, grid: CellBuffer::new(cols, rows), placements, images, alive, mouse, bells: 0, clip: None,
+                title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
+            },
+            other => other,
+        };
+        let mut st = State::default();
+        st.admit(sized(80, 24), 1);
+        st.admit(sized(100, 30), 1);
+        assert_eq!(st.original, Some((100, 30)), "someone else resized it first");
+        st.ask((50, 10));
+        st.admit(sized(50, 10), 1);
+        assert_eq!(st.original, Some((100, 30)), "the remote's own size does not count");
     }
 }
