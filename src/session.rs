@@ -704,8 +704,7 @@ pub struct SessionCore {
     /// tsk-b7wpsh review items 3 and 7: the deferred apphost-replace pump's
     /// per-host attempt state. `Instant::now()` while a `ReplaceIfIdle`
     /// request is in flight, so a host that never answers is asked again only
-    /// after the backoff (each unanswered request blocks the render loop for
-    /// its 2 s timeout). `Some(Instant)` once the old server has exited and
+    /// after the backoff. `Some(Instant)` once the old server has exited and
     /// the replacement could not be brought up, so the pump retries the
     /// connect on later ticks instead of leaving the dead host in place until
     /// a reload. Cleared on a successful swap.
@@ -719,20 +718,6 @@ pub struct SessionCore {
     /// goes false (no more asks, no 1 s tick) while the server is kept and the
     /// Settings row still shows it is on another build.
     replace_attempted: bool,
-    /// tsk-b7wpsh review 13573 item 2: a bring-up is owed once the old app server
-    /// has exited but the current build is not yet swapped in (the first
-    /// `connect_after_replacement` failed: slow host, unit still activating, or
-    /// a transient bind/connect error). While owed, the pump skips the
-    /// `ReplaceIfIdle` request and goes straight to adoption: if the socket
-    /// accepts, connect to the server that is already there (never spawn a
-    /// second one); otherwise bring the current build up, then connect. Cleared
-    /// on a successful swap. Without this, a retry after a failed bring-up asks
-    /// the dead handle, gets `None`, sees `socket_accepts` true (a late server
-    /// took the path) and keeps the dead handle forever: apps cannot start
-    /// until a reload.
-    bring_up_owed: bool,
-    /// Retries of an owed bring-up so far.
-    bring_up_tries: u32,
 }
 
 impl SessionCore {
@@ -822,8 +807,6 @@ impl SessionCore {
             quiet_apply: false,
             replace_state: None,
             replace_attempted: false,
-            bring_up_owed: false,
-            bring_up_tries: 0,
         };
         core.generate_role_icons();
         core.reload_desktop();
@@ -927,9 +910,8 @@ impl SessionCore {
     }
 
     /// tsk-b7wpsh review item 7: record that a `ReplaceIfIdle` request is about
-    /// to be sent, so an unanswered request is not repeated every tick (each
-    /// one blocks the render loop for its 2 s timeout). The pump asks again
-    /// only after [`REPLACE_BACKOFF`].
+    /// to be sent, so an unanswered request is not repeated every tick. The
+    /// pump asks again only after [`REPLACE_BACKOFF`].
     pub fn note_replace_request(&mut self) {
         self.replace_state = Some(std::time::Instant::now());
     }
@@ -957,40 +939,6 @@ impl SessionCore {
     /// up on a host that is no longer another build).
     pub fn clear_replace_state(&mut self) {
         self.replace_state = None;
-    }
-
-    /// tsk-b7wpsh review 13573 item 2: whether a bring-up is owed (the old app
-    /// server exited but the current build is not swapped in yet). While owed the
-    /// pump skips the `ReplaceIfIdle` request and goes straight to adoption.
-    pub fn bring_up_owed(&self) -> bool {
-        self.bring_up_owed
-    }
-
-    /// tsk-b7wpsh review 13573 item 2: mark that a bring-up is owed (set once the
-    /// old server has exited and the first `connect_after_replacement` failed).
-    pub fn note_bring_up_owed(&mut self) {
-        self.bring_up_owed = true;
-        self.bring_up_tries = 0;
-    }
-
-    /// The number of this retry of an owed bring-up, from 0.
-    pub fn next_bring_up_try(&mut self) -> u32 {
-        self.bring_up_tries += 1;
-        self.bring_up_tries - 1
-    }
-
-    /// tsk-b7wpsh review 13573 item 2: clear the owed bring-up (a server was
-    /// swapped in, so there is nothing left to adopt or bring up).
-    pub fn clear_bring_up_owed(&mut self) {
-        self.bring_up_owed = false;
-    }
-
-    /// tsk-b7wpsh review 13573 item 2: whether OUR connection to the app server
-    /// is still open. Delegates to the host; in-process hosts and test fakes are
-    /// always alive. The daemon uses this to tell "our handle is dead" from "the
-    /// server is slow" after a `None` replace answer.
-    pub fn apphost_connection_alive(&self) -> bool {
-        self.apphost.connection_alive()
     }
 
     /// Drain finished thumbnails into the image store, then (re)assign them to the
@@ -1219,7 +1167,7 @@ impl SessionCore {
 
     /// tsk-b7wpsh item 4: swap the app server this session is backed by. The
     /// daemon calls this only after an idle old-build app server has exited and
-    /// the current build is up (see `daemon::pump_apphost_replace`), so the
+    /// the current build is up (see `daemon::Replacer`), so the
     /// session owns no apps at this moment and there is no per-app state to
     /// migrate: the window map, titles and per-app input clock are cleared, and
     /// the new host's roster repopulates them on the next
@@ -7314,11 +7262,6 @@ mod tests {
         build: Option<String>,
         /// The wire protocol this host declares.
         proto: u32,
-        /// Whether this host's connection is alive (tsk-b7wpsh review 13573
-        /// item 2). The pump decides "the old server is gone, reconnect / bring
-        /// up" from a `None` replace answer PLUS a dead connection; this lets a
-        /// unit test drive that decision without a real socket.
-        connected: bool,
     }
     impl ReplaceTestHost {
         fn new(build: Option<String>, proto: u32) -> ReplaceTestHost {
@@ -7328,7 +7271,6 @@ mod tests {
                     alive: HashMap::new(),
                     build,
                     proto,
-                    connected: true,
                 })),
             }
         }
@@ -7371,33 +7313,6 @@ mod tests {
         fn build_version(&self) -> Option<String> {
             self.inner.lock().unwrap().build.clone()
         }
-        fn connection_alive(&self) -> bool {
-            self.inner.lock().unwrap().connected
-        }
-    }
-
-    /// tsk-b7wpsh review 13573 item 2 (RED on f82808c): the pump must tell "our
-    /// handle is dead" from "the server is slow" after a `None` replace answer.
-    /// `socket_accepts` alone cannot, because it probes the PATH (which a late or
-    /// supervisor-started server may already have taken), not OUR connection.
-    /// This unit test pins the decision the fix is built on: a dead connection is
-    /// reported as such (so the pump reconnects / brings up), while a live one is
-    /// not. On f82808c `connection_alive` does not exist on the host, so this
-    /// cannot even compile: the RED is the missing liveness signal the stranding
-    /// fix depends on.
-    #[test]
-    fn a_dead_apphost_connection_is_reported_so_the_pump_reconnects() {
-        let host = ReplaceTestHost::new(Some("0.0.0-old".to_string()), 11);
-        // A fresh host's connection is alive.
-        assert!(host.connection_alive(), "precondition: a fresh connection is alive");
-        // Mark it dead (the old server closed the connection).
-        host.inner.lock().unwrap().connected = false;
-        let core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(host));
-        assert!(
-            !core.apphost_connection_alive(),
-            "a dead apphost connection must be reported dead so the pump \
-             reconnects / brings up instead of stranding on a dead handle"
-        );
     }
 
     /// tsk-b7wpsh review item 1 (RED on 8f22ffc): swapping the app server must
@@ -7485,7 +7400,7 @@ mod tests {
     /// this daemon. The loop is driven by `apphost_replace_pending()`: on
     /// 4ef748d a replaced-to server that reports another build keeps the pending
     /// predicate true (the `Some(b) => b != VERSION` arm), so the 1 s tick keeps
-    /// waking and `pump_apphost_replace` re-asks about every backoff window. The
+    /// waking and the replacer re-asks about every backoff window. The
     /// fix marks "a replacement already happened" and gates the build-check on
     /// it, so the predicate goes false after the first replacement.
     #[test]

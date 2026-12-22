@@ -70,24 +70,13 @@ pub trait AppHost: Send {
 
     /// Ask the app server to exit IF it owns no running app (tsk-b7wpsh). The
     /// decision is made inside the app server in one atomic step under its host
-    /// lock, so an app launched at that exact moment is never closed. Returns
-    /// `Some(true)` when the app server said it is exiting, `Some(false)` when
-    /// it is busy and stays up, and `None` when it does not answer (timeout, or
-    /// an app server too old to know the request). The default is `None`:
-    /// in-process hosts and test fakes own no separate app server to replace.
-    /// `RemoteAppHost` overrides it with the real socket request.
-    fn request_replace_if_idle(&mut self, _timeout: std::time::Duration) -> Option<bool> { None }
-
-    /// Whether OUR connection to the app server is still open (tsk-b7wpsh review
-    /// 13573 item 2). In-process hosts and test fakes own no separate server, so
-    /// they are always alive. `RemoteAppHost` tracks the reader loop: it goes
-    /// false on EOF or a read error. The daemon uses this to tell "our handle is
-    /// dead" from "the server is slow": a `None` replace answer with a dead
-    /// connection means the old server is gone (or was replaced) and the daemon
-    /// must reconnect/bring up rather than keep a dead handle. `socket_accepts`
-    /// alone cannot make that distinction because it probes the path, which a
-    /// late server may already have taken.
-    fn connection_alive(&self) -> bool { true }
+    /// lock, so an app launched at that exact moment is never closed. Does not
+    /// wait: the answer arrives on the returned channel, `true` when the app
+    /// server is exiting and `false` when it is busy and stays up. The channel
+    /// closes without an answer when our connection to the server has ended.
+    /// The default is `None`: in-process hosts and test fakes own no separate
+    /// app server to replace.
+    fn ask_replace_if_idle(&mut self) -> Option<std::sync::mpsc::Receiver<bool>> { None }
 
     /// Terminate the child (no-op if unknown).
     fn kill(&mut self, id: AppId);
