@@ -551,7 +551,7 @@ fn pump_owed_bringup(core: &mut SessionCore) -> bool {
     if !socket_accepts(&path) {
         // The service first, so its app server owns the apps; every second try
         // directly, in case the service brings nothing up.
-        let by_service = core.next_bring_up_try() % 2 == 0
+        let by_service = core.next_bring_up_try().is_multiple_of(2)
             && crate::protocol::is_default_instance()
             && crate::service::ensure_started();
         if !by_service {
