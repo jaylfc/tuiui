@@ -526,6 +526,45 @@ fn a_flood_of_requests_leaves_the_other_apps_usable() {
     });
 }
 
+/// The same with requests that get an answer, which the far end reads as fast
+/// as they come. Two of them pass a read-only bridge too.
+#[test]
+fn a_flood_of_answered_requests_leaves_the_other_apps_usable() {
+    let env = Env::new("asked");
+    let a = env.launch("aaa", "seq 1 9000; echo ready-A; exec cat", "ready-A");
+    let b = env.launch("bbb", "echo ready-B; exec cat", "ready-B");
+    let send = |what: &str, n: usize| {
+        let word = format!("{what}-{n}");
+        let start = Instant::now();
+        let o = env.run(&["send", "bbb", "--enter", &word]);
+        let took = start.elapsed();
+        println!("{what} {n} took {took:?}");
+        assert!(o.status.success(), "{what} {n} after {took:?}: {}", String::from_utf8_lossy(&o.stderr));
+        poll("the other app to read", || env.text(b).contains(&word).then_some(()));
+    };
+    for n in 0..5 {
+        send("quiet", n);
+    }
+    for (what, args) in [("read-only", &["--app", "aaa", "--read-only"][..]), ("typing", &["--app", "aaa"][..])] {
+        let mut br = Bridge::start(&env, args);
+        br.expect("a frame", is_frame);
+        let mut w = br.stdin.take().unwrap();
+        let mut reqs = vec![HostReq::ReadText { req_id: 1, app: a, from: 0, count: 5000 }, HostReq::ListApps];
+        if what == "typing" {
+            reqs.push(HostReq::Input { app: a, bytes: b"x\n".to_vec(), req_id: 1 });
+        }
+        let lines: String = reqs.iter().map(|r| serde_json::to_string(r).unwrap() + "\n").collect();
+        let flood = std::thread::spawn(move || while w.write_all(lines.as_bytes()).is_ok() {});
+        for n in 0..5 {
+            send(what, n);
+        }
+        assert!(Command::new("kill").arg(br.child.id().to_string()).status().unwrap().success());
+        let (code, err) = br.wait_exit();
+        flood.join().unwrap();
+        assert_eq!(code, Some(0), "{what}: {err}");
+    }
+}
+
 fn say(s: &mut std::os::unix::net::UnixStream, evt: &HostEvt) {
     writeln!(s, "{}", serde_json::to_string(evt).unwrap()).unwrap();
 }
@@ -538,7 +577,8 @@ fn fake_apphost(env: &Env) -> (Bridge, std::os::unix::net::UnixStream, impl Iter
     let (mut s, _) = l.accept().unwrap();
     let mut got = BufReader::new(s.try_clone().unwrap())
         .lines()
-        .map(|l| serde_json::from_str::<HostReq>(&l.unwrap()).unwrap());
+        .map_while(Result::ok)
+        .map(|l| serde_json::from_str::<HostReq>(&l).unwrap());
     let roster = r#"{"Roster":{"apps":[{"app":7,"meta":[],"pid":null}],"proto":12}}"#;
     say(&mut s, &serde_json::from_str(roster).unwrap());
     assert!(matches!(got.next(), Some(HostReq::Watch { .. })));

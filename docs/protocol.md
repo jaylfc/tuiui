@@ -782,9 +782,9 @@ does not place is still carried, since it can be placed again and is not
 resent. Carried blobs are limited to 64 MiB of base64; over that, unplaced ones
 are dropped first, oldest first, and are lost to this connection. Other events
 queue in order. While more than 64 requests are unanswered, or more than 64
-non-frame events wait, stdin is left unread. Requests that get no reply are
-limited too: after 64 of them, and after every `Resize`, the bridge sends a
-`ListApps` of its own and reads stdin again when it is answered (that answer is
+non-frame events wait, stdin is left unread. After 64 requests (a
+`ListApps` counts for 8, a `ReadText` for more the more lines it asks for), and
+after every `Resize` or 5000-line `ReadText`, the bridge sends a `ListApps` of its own and reads stdin again when it is answered (that answer is
 not passed on) and four more times as long as the answer took have passed, at
 most 3 seconds. So a far end that floods waits for itself, and the other apps
 keep most of the app server's time.

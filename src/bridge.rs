@@ -12,7 +12,7 @@
 //! The bridge never waits for stdout while reading the apphost. Frames are
 //! drop-to-latest (see [`Outbox`]), so a slow link only slows itself.
 
-use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob, INPUT_REPLY_PROTO};
+use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob, INPUT_REPLY_PROTO, MAX_READ_LINES};
 use crate::protocol::{read_line_capped, MAX_HOST_LINE};
 use crate::target::{resolve_app, AppRef, TargetError};
 use std::collections::{HashSet, VecDeque};
@@ -34,6 +34,8 @@ const MAX_INPUT_BYTES: usize = crate::paste::MAX_PASTE_BYTES + 12;
 const MAX_SCROLL: i32 = 10_000;
 /// Most non-frame events (and unanswered requests) before stdin is left unread.
 const MAX_WAITING: usize = 64;
+/// What a `ListApps` counts for: it looks at every app.
+const LIST_WEIGHT: usize = 8;
 /// After a check the bridge sends nothing for this many times as long as the
 /// answer took, so that the other apps get most of the apphost's time.
 const REST_FACTOR: u32 = 4;
@@ -262,7 +264,7 @@ struct State {
     /// Every size the remote asked for; [`filter_request`] bounds how many
     /// there can be.
     asked: HashSet<(i32, i32)>,
-    /// Weight of the requests without a reply since the last check. See
+    /// Weight of the requests since the last check. See
     /// [`State::forward`].
     unchecked: usize,
     /// For each `ListApps` the apphost still has to answer: is it a check?
@@ -305,8 +307,8 @@ impl State {
     /// Note a request about to be forwarded. `true`: a check must follow it.
     ///
     /// The apphost queues what a connection sends without a limit, and applies
-    /// it under the lock every app shares. Requests that get a reply are
-    /// limited by [`Outbox::is_full`]. For the others the bridge now and then
+    /// it under the lock every app shares. [`Outbox::is_full`] limits how many
+    /// replies are owed, not how busy that keeps it. So the bridge now and then
     /// sends a `ListApps` of its own, the check, and leaves stdin unread until
     /// the answer shows that the apphost has caught up, and for a while after
     /// that ([`rest_after`]): one request at a time can still hold the lock
@@ -316,15 +318,16 @@ impl State {
             HostReq::ListApps => {
                 self.lists.push_back(false);
                 self.outbox.expect_reply();
-                0
+                LIST_WEIGHT
             }
-            HostReq::ReadText { .. } => {
+            HostReq::ReadText { count, .. } => {
                 self.outbox.expect_reply();
-                0
+                // The longest one is checked at once, as a `Resize` is.
+                1 + (*count).min(MAX_READ_LINES) as usize * MAX_WAITING / MAX_READ_LINES as usize
             }
             HostReq::Input { req_id, .. } if *req_id != 0 => {
                 self.outbox.expect_reply();
-                0
+                1
             }
             HostReq::Resize { cols, rows, .. } => {
                 self.asked.insert((*cols, *rows));
@@ -1027,9 +1030,10 @@ mod tests {
         let mut st = State::default();
         let scroll = HostReq::Scroll { app: 1, lines: 1 };
         assert!(!st.forward(&HostReq::ListApps), "the remote's own");
-        for n in 1..=MAX_WAITING {
+        let left = MAX_WAITING - LIST_WEIGHT;
+        for n in 1..=left {
             assert!(!st.is_full(), "{n}");
-            assert_eq!(st.forward(&scroll), n == MAX_WAITING, "{n}");
+            assert_eq!(st.forward(&scroll), n == left, "{n}");
         }
         assert!(st.is_full());
         st.admit(list(), 1);
@@ -1079,6 +1083,23 @@ mod tests {
             st.forward(&resize(200 + n, 10));
         }
         assert_eq!(restore_size((100, 30), &st.asked, st.newest), Some((100, 30)));
+    }
+
+    #[test]
+    fn requests_with_an_answer_are_checked_too() {
+        let read = |count| HostReq::ReadText { req_id: 1, app: 1, from: 0, count };
+        assert!(State::default().forward(&read(MAX_READ_LINES)));
+        assert!(State::default().forward(&read(u32::MAX)));
+        for (req, nth) in [
+            (read(1), MAX_WAITING),
+            (HostReq::ListApps, MAX_WAITING / LIST_WEIGHT),
+            (HostReq::Input { app: 1, bytes: vec![], req_id: 1 }, MAX_WAITING),
+        ] {
+            let mut st = State::default();
+            for n in 1..=nth {
+                assert_eq!(st.forward(&req), n == nth, "{req:?} {n}");
+            }
+        }
     }
 
     #[test]
