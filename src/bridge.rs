@@ -628,6 +628,16 @@ fn detach_on_signal(end: mpsc::Sender<End>) {
     });
 }
 
+/// The result of setting a socket timeout, where a closed connection is no
+/// error: macOS then answers EINVAL, Linux accepts it. Reads do not block any
+/// more in that state, and what was sent before the close is still readable.
+fn closed_is_ok(set: std::io::Result<()>) -> std::io::Result<()> {
+    match set {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        other => other,
+    }
+}
+
 /// Run the bridge. Returns the process exit code. The caller must exit with
 /// it: threads may still be blocked on stdin or stdout.
 pub fn run(opts: BridgeOpts) -> std::io::Result<i32> {
@@ -636,14 +646,14 @@ pub fn run(opts: BridgeOpts) -> std::io::Result<i32> {
         return Ok(1);
     };
     let mut w = stream.try_clone()?;
-    w.set_write_timeout(Some(Duration::from_secs(5)))?;
+    closed_is_ok(w.set_write_timeout(Some(Duration::from_secs(5))))?;
     let mut r = BufReader::new(stream);
-    r.get_ref().set_read_timeout(Some(Duration::from_secs(3)))?;
+    closed_is_ok(r.get_ref().set_read_timeout(Some(Duration::from_secs(3))))?;
     let Attached { app, proto, state } = match attach(&opts, &mut r, &mut w)? {
         Ok(attached) => attached,
         Err(code) => return Ok(code),
     };
-    r.get_ref().set_read_timeout(None)?;
+    closed_is_ok(r.get_ref().set_read_timeout(None))?;
     let read_only = opts.read_only;
     crate::dbg_log(&format!("bridge: attached to app {app} read_only={read_only}"));
 
@@ -719,6 +729,26 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// An app server that ends right after its first message: the timeouts must
+    /// not hide that message behind "Invalid argument" (macOS).
+    #[test]
+    fn a_connection_closed_by_the_other_side_is_still_read() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        std::io::Write::write_all(&mut b, b"last words").unwrap();
+        drop(b);
+        let limit = Some(Duration::from_secs(3));
+        #[cfg(target_os = "macos")]
+        assert_eq!(a.set_read_timeout(limit).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        closed_is_ok(a.set_write_timeout(limit)).unwrap();
+        closed_is_ok(a.set_read_timeout(limit)).unwrap();
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut &a, &mut got).unwrap();
+        assert_eq!(got, "last words");
+        closed_is_ok(a.set_read_timeout(None)).unwrap();
+        let other = std::io::Error::from_raw_os_error(libc::EBADF);
+        assert!(closed_is_ok(Err(other)).is_err());
     }
 
     #[test]
