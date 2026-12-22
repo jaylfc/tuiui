@@ -8,7 +8,7 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Changed
 - **The app server uses far less CPU for apps that do nothing.**
-  - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A very large window slowed down typing in all others.
+  - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed.
   - **What:** it copies a screen only after a change in that app: output, a new size, scrolling, title, cursor or an image. `tuiui ps` no longer copies screens to learn their size.
   - **How:** nothing to set.
   - **Upgrade:** this lives in the app server, and an update never ends your apps. A running app server of 0.3.1 or newer is replaced on its own once no app runs in it; until then it works as before. To have it at once, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.**
