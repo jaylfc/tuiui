@@ -6,6 +6,16 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-22
+
+For programs that work with tuiui: a live list of your running apps that also names the coding tool in each terminal. The desktop itself looks and works as before.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **The app server you are running keeps its older code** as long as apps run in it; it is replaced on its own once it is idle, and nobody has to end a session for that. The live list works with it. Until then each look of `tuiui ps --watch` adds a line to `~/tuiui-debug.log`.
+- Roll back by reinstalling 0.3.1 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.3.1 cannot read.
+- **Tested for this release:** the automatic tests on Linux and macOS, with stand-ins for the tools. By hand on Linux, `claude`, `grok`, `kilo` and `agy` typed into a shell were each named; the matching of names was made stricter after that and checked against their command lines only. **Not tested:** the other ten tools, real tools on macOS, and the update button in Settings.
+
 ### Added
 - **`tuiui bridge --app <app> [--read-only]`: one app over a pipe, for a gateway.**
   - **Why:** so a program that has already authenticated someone (for example a web or phone gateway) can show them one app, and let them type into it, without giving them the rest of the desktop.
