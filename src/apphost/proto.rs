@@ -11,7 +11,14 @@ use std::io::{BufRead, Write};
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum HostReq {
     Spawn { req_id: u64, cmd: String, args: Vec<String>, cwd: Option<String>, cols: i32, rows: i32 },
-    Input { app: u64, bytes: Vec<u8> },
+    /// Write `bytes` to the app. With a `req_id` (v12+, 0 = none) the apphost
+    /// answers with `HostEvt::InputDone`; an older one ignores the field.
+    Input {
+        app: u64,
+        bytes: Vec<u8>,
+        #[serde(default)]
+        req_id: u64,
+    },
     Resize { app: u64, cols: i32, rows: i32 },
     /// Scroll the app's scrollback view by `lines` (+ = back into history).
     Scroll { app: u64, lines: i32 },
@@ -147,7 +154,16 @@ pub struct ImgBlob {
 /// even a mistaken send only stalls that one request). Both purely additive,
 /// MIN_COMPAT unchanged: an old apphost omits `build` (reads as `None`) and
 /// ignores `ReplaceIfIdle`; an old frontend ignores `build` and `ReplaceResult`.
-pub const PROTO_VERSION: u32 = 11;
+///
+/// v12 (tsk-2dobhp): `HostReq::Input` carries an optional `req_id`, answered
+/// with `HostEvt::InputDone`, so a sender learns that its own input was not
+/// delivered. Without one only a loss is reported. Additive, MIN_COMPAT
+/// unchanged: an older apphost ignores the field and never answers, so a
+/// frontend checks the roster `proto >= 12` before it waits for the answer.
+pub const PROTO_VERSION: u32 = 12;
+
+/// The first protocol version that answers `HostReq::Input`.
+pub const INPUT_REPLY_PROTO: u32 = 12;
 
 /// The protocol version the idle-replace request (`ReplaceIfIdle`, tsk-b7wpsh)
 /// was introduced in. A FIXED floor, deliberately NOT `PROTO_VERSION`: the
@@ -210,6 +226,20 @@ pub struct AppListEntry {
     /// old apphost).
     #[serde(default)]
     pub cwd: Option<String>,
+}
+
+/// What became of one `HostReq::Input`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputOutcome {
+    /// Waiting for the app, or already read by it.
+    Queued,
+    /// Dropped whole: the app is not reading and its queue is full.
+    Full,
+    /// An Enter held back once, because text this connection sent before it was
+    /// dropped: it would have submitted whatever was there already.
+    EnterHeld,
+    /// No such app, or it has exited.
+    Gone,
 }
 
 /// apphost → frontend.
@@ -303,6 +333,10 @@ pub enum HostEvt {
     /// available (scrollback + screen). An out-of-range `from` gives empty
     /// `lines` with the real `total`; an unknown app gives empty / 0.
     Text { req_id: u64, app: u64, lines: Vec<String>, total: u32 },
+    /// (v12+) What became of a `HostReq::Input`, to its sender only: always for
+    /// one with a `req_id`, and for one without (`req_id` 0 here) only when the
+    /// app did not get it (`Full`, `EnterHeld`).
+    InputDone { req_id: u64, app: u64, outcome: InputOutcome },
 }
 
 /// Write a newline-JSON message. Returns `Err` if the peer is gone.
@@ -427,7 +461,7 @@ mod tests {
     fn req_round_trips() {
         let msgs = vec![
             HostReq::Spawn { req_id: 7, cmd: "sh".into(), args: vec!["-c".into()], cwd: None, cols: 80, rows: 24 },
-            HostReq::Input { app: 3, bytes: vec![1, 2, 3] },
+            HostReq::Input { app: 3, bytes: vec![1, 2, 3], req_id: 0 },
             HostReq::Resize { app: 3, cols: 100, rows: 40 },
             HostReq::SetMeta { app: 3, meta: vec![9, 9] },
             HostReq::Kill { app: 3 },
@@ -490,8 +524,8 @@ mod tests {
     /// per-row wide-char spacer columns (item 2); both are additive on protocol v10.
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
-    fn proto_version_is_eleven_with_compat_unchanged() {
-        assert_eq!(PROTO_VERSION, 11, "the idle-app-server stopgap declares protocol 11");
+    fn proto_version_is_pinned_with_compat_unchanged() {
+        assert_eq!(PROTO_VERSION, 12, "a protocol change must bump this on purpose");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }
 

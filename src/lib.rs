@@ -24,6 +24,7 @@ pub mod confirmclose;
 pub mod launchqueue;
 pub mod launchwarn;
 pub mod input;
+pub mod inputnotice;
 pub mod session;
 pub mod config;
 pub mod system;
