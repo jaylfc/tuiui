@@ -133,6 +133,9 @@ pub fn serve(listener: &RebindListener, local: &SharedHost) {
 /// always gets full grids on (re)connect.
 #[derive(Default)]
 struct ConnState {
+    /// The app's change stamp at the last look; the same one again means that
+    /// nothing below can differ, so the screen is not even copied.
+    last_stamp: HashMap<AppId, u64>,
     last_grid: HashMap<AppId, crate::buffer::CellBuffer>,
     last_placements: HashMap<AppId, Vec<crate::kittygfx::Placement>>,
     last_mouse: HashMap<AppId, crate::mouse::AppMouse>,
@@ -164,6 +167,7 @@ struct ConnState {
 
 impl ConnState {
     fn forget(&mut self, id: AppId) {
+        self.last_stamp.remove(&id);
         self.last_grid.remove(&id);
         self.last_placements.remove(&id);
         self.last_mouse.remove(&id);
@@ -468,7 +472,13 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
             out.push(HostEvt::Respawned { req_id: 0, app: id.0, pid: host.pid(id) });
             *seen_respawn = respawn_total;
         }
+        // Read before the copy: a change meanwhile is then seen next time.
+        let stamp = host.change_stamp(id);
+        if stamp.is_some() && st.last_stamp.get(&id).copied() == stamp {
+            continue;
+        }
         let Some(grid) = host.snapshot(id) else { continue };
+        st.last_stamp.extend(stamp.map(|s| (id, s)));
         let placements = host.placements(id);
         let mouse = host.mouse_mode(id);
         let bracketed_paste = host.bracketed_paste(id);

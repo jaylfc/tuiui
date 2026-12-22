@@ -101,9 +101,14 @@ impl LocalAppHost {
         self.cwds.get(&id).map(String::as_str)
     }
 
-    /// The requested terminal size for the app, if it has a snapshot.
+    /// See [`AppInstance::change_stamp`].
+    pub fn change_stamp(&self, id: AppId) -> Option<u64> {
+        self.apps.get(&id).map(|a| a.change_stamp())
+    }
+
+    /// The app's terminal size.
     pub fn dims(&self, id: AppId) -> Option<(i32, i32)> {
-        self.apps.get(&id).map(|a| (a.snapshot().width(), a.snapshot().height()))
+        self.apps.get(&id).map(|a| a.dims()).map(|(cols, rows)| (cols as i32, rows as i32))
     }
 
     #[cfg(test)]
@@ -358,15 +363,7 @@ impl AppHost for LocalAppHost {
 
     fn inject_test_image(&self, id: AppId, png: &[u8]) {
         if let Some(app) = self.apps.get(&id) {
-            let mut g = app.graphics();
-            g.insert_image_for_test(1, png.to_vec());
-            g.push_placement_for_test(Placement {
-                image_id: 1,
-                col: 0,
-                row: 0,
-                cols: 2,
-                rows: 1,
-            });
+            app.inject_test_image(1, png, Placement { image_id: 1, col: 0, row: 0, cols: 2, rows: 1 });
         }
     }
 }

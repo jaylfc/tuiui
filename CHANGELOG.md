@@ -6,6 +6,15 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Changed
+- **The app server uses far less CPU for apps that do nothing.**
+  - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A very large window slowed down typing in all others.
+  - **What:** it copies a screen only after a change in that app: output, a new size, scrolling, title, cursor or an image. `tuiui ps` no longer copies screens to learn their size.
+  - **How:** nothing to set.
+  - **Upgrade:** this lives in the app server, and an update never ends your apps. A running app server of 0.3.1 or newer is replaced on its own once no app runs in it; until then it works as before. To have it at once, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.**
+  - **Rollback:** reinstall the previous version; nothing is stored.
+  - **Limitations:** it still looks 60 times a second whether something changed; that look is now cheap.
+
 ### Fixed
 - **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
   - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
