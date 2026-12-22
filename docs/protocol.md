@@ -551,7 +551,7 @@ except `tuiui view`, which renders full-screen in the current one.
   holds returns at once. Exit 3 on timeout (default 600 s), exit 4 when the
   app exits (unless `exited` was asked for), exit 1 for no such app or no
   apphost, exit 2 on a usage error. Each poll opens a fresh short-lived
-  apphost connection; none is held open past the 3 s I/O bound. With
+  apphost connection; none is held open past 9 s (3 s without a byte). With
   `--json`, prints `{"app":N,"state":..,"state_since":N}`.
 - `tuiui version [--json]`: print the version and protocol numbers.
 - `tuiui kill`: stop the daemon and the apphost.
@@ -609,9 +609,11 @@ or a person typed its name into a shell: `claude`, `kilo`, `grok`,
 (which program is in front in that terminal), never from screen text.
 `tool_pid` with `tool_started` names one run of it, and `tool_cwd` is its own
 working directory, while `cwd` stays the one the app started in. `started` is
-the start time of the app's own process. Both start times are in the system's
+the start time of the app's own process, `null` once it has exited. Both start times are in the system's
 own unit: compare them for equality only. When the tool is stopped, e.g. with
-`Ctrl+Z`, `state` is `paused` and `state_since` 0. `state` is that of `tool`; it
+`Ctrl+Z`, `state` is `paused` and `state_since` 0. That 0 is no value for
+`wait --after`: text sent now reaches the shell or waits, so send nothing until
+the tool runs again. `state` is that of `tool`; it
 is known only for Claude Code, and `unknown` for every other running tool.
 
 Not seen: a tool on another machine or in a container that the terminal is

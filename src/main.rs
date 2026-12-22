@@ -107,6 +107,24 @@ fn bound(s: &UnixStream) {
     let _ = s.set_write_timeout(Some(IO_TIMEOUT));
 }
 
+/// Reads that together end at a deadline. A read timeout alone starts again
+/// with every byte, so a peer that trickles would never run into it.
+struct Until {
+    s: UnixStream,
+    end: Instant,
+}
+
+impl std::io::Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.s.set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+        self.s.read(buf)
+    }
+}
+
 /// A bad `--instance` is a usage error: one line, exit 2.
 fn instance_error(e: String) -> ! {
     eprintln!("tuiui: {e}\nusage: tuiui --instance DIR [command]");
@@ -1125,7 +1143,8 @@ fn query_app_list() -> Result<AppList, ListError> {
     // Never hang: a pre-v3 apphost serves one frontend at a time and the
     // daemon stays connected for its whole life, so we'd queue forever.
     bound(&s);
-    let mut r = std::io::BufReader::new(s.try_clone().map_err(ListError::Io)?);
+    let mut w = s.try_clone().map_err(ListError::Io)?;
+    let mut r = std::io::BufReader::new(Until { s, end: Instant::now() + 3 * IO_TIMEOUT });
     let first = match tuiui::apphost::proto::recv::<HostEvt, _>(&mut r) {
         Ok(evt) => evt,
         Err(e) => return Err(busy_or(e)),
@@ -1152,8 +1171,8 @@ fn query_app_list() -> Result<AppList, ListError> {
     }
     // v3+: no frame stream on this connection (an older apphost skips the
     // unknown request and we drain its frames below instead).
-    send(&mut r.get_mut(), &HostReq::Watch { apps: vec![] }).map_err(busy_or)?;
-    send(&mut r.get_mut(), &HostReq::ListApps).map_err(busy_or)?;
+    send(&mut w, &HostReq::Watch { apps: vec![] }).map_err(busy_or)?;
+    send(&mut w, &HostReq::ListApps).map_err(busy_or)?;
     // Bound the drain: a v3 apphost returns AppList within 1-2 non-AppList
     // events (Roster already consumed + a Frame or two). 64 is a generous
     // ceiling that still aborts in well under a second on a misbehaving peer.
@@ -2014,6 +2033,27 @@ fn parse_wait_u64(args: &[String], i: &mut usize, flag: &str) -> Result<u64, Str
     let value = args.get(*i + 1).ok_or_else(|| format!("{flag} wants a number"))?;
     *i += 1;
     value.parse::<u64>().map_err(|_| format!("{flag} wants a number, got {value:?}"))
+}
+
+#[cfg(test)]
+mod until_tests {
+    use super::{timed_out, Duration, Instant, UnixStream, Until};
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_peer_that_trickles_runs_into_the_deadline() {
+        let (s, mut peer) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            while peer.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let mut r = Until { s, end: start + Duration::from_millis(300) };
+        let e = r.read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(timed_out(&e), "{e}");
+        assert!(start.elapsed() >= Duration::from_millis(300));
+    }
 }
 
 #[cfg(test)]

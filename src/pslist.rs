@@ -237,7 +237,8 @@ impl Probe {
                 .cfg
                 .as_ref()
                 .and_then(|c| crate::claude::find_session_in(c, &crate::claude::descendants(from, &self.edges))),
-            started: self.procs.iter().find(|p| p.pid == pid).map(|p| p.started),
+            // The pid of an app that has exited may belong to a stranger by now.
+            started: self.procs.iter().find(|p| a.alive && p.pid == pid).map(|p| p.started),
             tool,
             tool_cwd: tool.and_then(|t| crate::procs::cwd(t.pid)),
         }
@@ -314,6 +315,17 @@ mod tests {
         for key in ["args", "age_secs", "cols", "rows"] {
             assert!(v.get(key).is_some(), "missing {key}");
         }
+    }
+
+    #[test]
+    fn a_dead_app_does_not_take_the_start_time_of_whoever_has_its_pid() {
+        let me = AppListEntry { pid: Some(std::process::id()), ..entry(1, "sh", "", None) };
+        let probe = Probe::new();
+        if crate::procs::all().is_empty() {
+            return; // a system `procs` cannot read
+        }
+        assert!(probe.look(&me).started.is_some());
+        assert_eq!(probe.look(&AppListEntry { alive: false, ..me }).started, None);
     }
 
     fn session(status: &str) -> SessionRef {
