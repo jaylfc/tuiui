@@ -1057,131 +1057,174 @@ fn serve_busy_then_adopt_conn(
     }
 }
 
-/// Review 13573 item 2 (RED on f82808c): a failed bring-up strands the daemon.
-/// The old-build server answers `replaced: true` and exits, but a current-build
-/// server appears on the socket path (the fake rebinds it, the way a supervisor
-/// or a slow host would). The daemon's own connection to the old server is dead,
-/// but the path accepts. The daemon must adopt the server on the path and accept
-/// a launch WITHOUT a reload. On f82808c the pump asks the dead handle, gets
-/// `None`, sees `socket_accepts` true and keeps the dead handle, so apps cannot
-/// start until a reload (the RED signal).
-#[test]
-fn a_failed_bringup_adopts_a_server_that_appears_later() {
-    let root = Root::new("stranded-bringup");
-    // A real `sleep` child stands in for the busy app the roster lists.
+/// An attached desktop that measures how long a resize waits for its repaint.
+struct Desktop {
+    s: UnixStream,
+    repaints: std::sync::mpsc::Receiver<i32>,
+    w: i32,
+}
+
+impl Desktop {
+    fn attach(root: &Root) -> Desktop {
+        let s = UnixStream::connect(root.daemon_sock()).expect("attach client");
+        let frames = s.try_clone().unwrap();
+        // Only a full repaint counts, by its width: ordinary frames keep coming
+        // even when a resize is not handled.
+        let (seen, repaints) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(frames).lines() {
+                let Ok(line) = line else { break };
+                let f: tuiui::protocol::FrameMsg = serde_json::from_str(&line).expect("a frame");
+                if f.clear && seen.send(f.changes.iter().map(|c| c.x + 1).max().unwrap_or(0)).is_err() {
+                    break;
+                }
+            }
+        });
+        repaints.recv_timeout(Duration::from_secs(20)).expect("the first repaint");
+        Desktop { s, repaints, w: 90 }
+    }
+
+    /// The slowest repaint while resizing for `time`.
+    fn worst_repaint(&mut self, time: Duration) -> Duration {
+        let end = Instant::now() + time;
+        let mut worst = Duration::ZERO;
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(300));
+            self.w = if self.w == 119 { 90 } else { self.w + 1 };
+            let sent = Instant::now();
+            send(&mut self.s, &ClientMsg::Resize { w: self.w, h: 30 }).expect("send a resize");
+            while self.repaints.recv_timeout(Duration::from_secs(60)).expect("a repaint in the end") != self.w {}
+            worst = worst.max(sent.elapsed());
+        }
+        worst
+    }
+}
+
+/// A repaint slower than this means the desktop waited for the app server.
+const USABLE: Duration = Duration::from_millis(1500);
+
+/// Start on a busy old server and attach. The app then ends, and the old server
+/// exits for the replacement but leaves a DIRECTORY at the socket path, so every
+/// bring-up fails until it is removed.
+fn desktop_with_a_failing_bringup(root: &Root) -> Desktop {
     let mut app = Command::new("sleep")
         .arg("120")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("sleep child");
-    let app_pid = app.id();
     let busy = Arc::new(AtomicBool::new(true));
     let go_idle = Arc::new(AtomicBool::new(false));
-    let peer = fake_busy_then_adopt_apphost(
-        &root,
-        app_pid,
+    // Its thread ends with its hold time.
+    let _peer = fake_busy_then_adopt_apphost(
+        root,
+        app.id(),
         Arc::clone(&busy),
         Arc::clone(&go_idle),
         Duration::from_secs(90),
     );
-
     let out = root.run(&["start"]);
     assert!(out.status.success(), "start: {out:?}");
-    // Busy: the startup replace is refused, the old build is kept.
     std::thread::sleep(Duration::from_millis(800));
-    assert_eq!(apphost_build(&root).as_deref(), Some("0.0.0-old"));
+    assert_eq!(apphost_build(root).as_deref(), Some("0.0.0-old"), "a busy server is kept");
 
-    // The app exits (busy -> idle); the server answers replaced:true and leaves a
-    // DIRECTORY at the socket path so the daemon's FIRST bring-up fails.
+    let desktop = Desktop::attach(root);
     busy.store(false, Ordering::SeqCst);
     go_idle.store(true, Ordering::SeqCst);
     let _ = app.kill();
     let _ = app.wait();
-
-    // Wait for the fake to leave the directory (the first bring-up has failed).
     let sock = root.apphost_sock();
-    let mut blocked = false;
     let deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline {
-        if sock.is_dir() {
-            blocked = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    while !sock.is_dir() {
+        assert!(Instant::now() < deadline, "the old server was never asked to exit");
+        std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        blocked,
-        "the fake must leave a directory at the socket path so the first bring-up fails"
-    );
-
-    // While every bring-up fails, an attached desktop must stay usable: a
-    // resize is answered with a repaint, not held up by the retries.
-    std::thread::sleep(Duration::from_secs(7));
-    let mut client = UnixStream::connect(root.daemon_sock()).expect("attach client");
-    let frames = client.try_clone().unwrap();
-    // Only a full repaint counts, by its size: ordinary frames keep coming even
-    // when a resize is not handled.
-    let (seen, got) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(frames).lines() {
-            let Ok(line) = line else { break };
-            let f: tuiui::protocol::FrameMsg = serde_json::from_str(&line).expect("a frame");
-            if f.clear && seen.send(f.changes.iter().map(|c| c.x).max().unwrap_or(-1) + 1).is_err() {
-                break;
-            }
-        }
-    });
-    got.recv_timeout(Duration::from_secs(20)).expect("the first repaint");
-    let mut slow = 0;
-    for i in 0..12 {
-        std::thread::sleep(Duration::from_millis(400));
-        send(&mut client, &ClientMsg::Resize { w: 90 + i, h: 30 }).expect("send a resize");
-        let sent = Instant::now();
-        loop {
-            let w = got.recv_timeout(Duration::from_secs(20)).expect("a repaint in the end");
-            if w == 90 + i {
-                break;
-            }
-        }
-        if sent.elapsed() > Duration::from_millis(1500) {
-            slow += 1;
-        }
-    }
-    drop(client);
-    assert_eq!(slow, 0, "repaints held up by the bring-up retries, of 12");
-
-    // The daemon has failed the bring-up and is in the retry state: now clear the obstruction and start a REAL current-build app server on the
-    // path. The daemon must adopt it and accept a launch without a reload. On
-    // f82808c the daemon keeps the dead handle and every launch fails (the RED
-    // signal); with the fix the daemon adopts the late server.
-    let _ = std::fs::remove_dir(&sock);
-    let mut late = root.spawn(&["--apphost"]);
-
-    let mut launched = false;
-    let mut launch: Option<Output> = None;
-    let deadline = Instant::now() + Duration::from_secs(40);
-    while Instant::now() < deadline && !launched {
-        launch = Some(root.run(&["launch", "--json", "sh", "-c", "sleep 60"]));
-        if let Some(live) = root.live() {
-            if !live.is_empty() {
-                launched = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    assert!(
-        launched,
-        "after a failed bring-up the daemon must adopt the server that appears \
-         later and accept a launch without a reload; launch={}",
-        launch
-            .as_ref()
-            .map(show)
-            .unwrap_or_else(|| "<no launch attempted>".into())
-    );
-    let _ = late.kill();
-    let _ = late.wait();
-    drop(peer);
+    desktop
 }
 
+/// Start a real app server and wait until the daemon launches an app on it,
+/// without a reload.
+fn a_late_server_is_adopted(root: &Root) {
+    let mut late = root.spawn(&["--apphost"]);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut launch = None;
+    while !root.live().is_some_and(|l| !l.is_empty()) {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon must adopt the server that appears later; launch={}",
+            launch.as_ref().map(show).unwrap_or_default()
+        );
+        launch = Some(root.run(&["launch", "--json", "sh", "-c", "sleep 60"]));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let _ = late.kill();
+    let _ = late.wait();
+}
+
+/// A failed bring-up holds nothing up, the first one included, leaves no dead
+/// process behind, and the daemon adopts a server that appears later.
+#[test]
+fn a_failed_bringup_adopts_a_server_that_appears_later() {
+    let root = Root::new("stranded-bringup");
+    let daemon = {
+        let mut desktop = desktop_with_a_failing_bringup(&root);
+        let worst = desktop.worst_repaint(Duration::from_secs(16));
+        assert!(worst < USABLE, "a repaint waited {worst:?} for a failing bring-up");
+        tuiui::peercred::peer_pid(&desktop.s).expect("daemon pid")
+    };
+    // `ps` prints a dead process nobody waited for with state Z.
+    let dead = || {
+        let o = Command::new("ps").args(["-A", "-o", "ppid=,stat="]).output().expect("ps");
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter(|l| {
+                let mut f = l.split_whitespace();
+                f.next() == Some(&daemon.to_string()) && f.next().is_some_and(|s| s.starts_with('Z'))
+            })
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dead() > 0 {
+        assert!(Instant::now() < deadline, "{} dead app servers were never waited for", dead());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_dir(root.apphost_sock());
+    a_late_server_is_adopted(&root);
+}
+
+/// A listener at the socket path that is not a working app server (it says
+/// nothing, or closes at once) neither freezes the desktop nor counts as the
+/// replacement.
+#[test]
+fn a_server_without_a_roster_is_not_adopted() {
+    let root = Root::new("no-roster");
+    let mut desktop = desktop_with_a_failing_bringup(&root);
+    let sock = root.apphost_sock();
+    for silent in [true, false] {
+        let _ = std::fs::remove_dir(&sock);
+        let _ = std::fs::remove_file(&sock);
+        let Ok(l) = UnixListener::bind(&sock) else { panic!("the path was taken") };
+        l.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stopped.load(Ordering::SeqCst) {
+                match l.accept() {
+                    Ok((s, _)) if silent => held.push(s),
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let worst = desktop.worst_repaint(Duration::from_secs(12));
+        // Block the path again before the next listener.
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::create_dir(&sock);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert!(worst < USABLE, "a repaint waited {worst:?} for a server that sends no roster (silent: {silent})");
+    }
+    drop(desktop);
+    let _ = std::fs::remove_dir(&sock);
+    a_late_server_is_adopted(&root);
+}
