@@ -472,3 +472,83 @@ fn a_shutdown_works_without_the_wake_poke() {
         std::os::unix::net::UnixStream::connect(env.root.join("inst/daemon-ctl.sock")).is_err()
     });
 }
+
+/// Starts a daemon, kills it as soon as its control socket answers, which is
+/// before its start is done, and says how long the daemon took to end.
+fn kill_during_start(env: &Env) -> Duration {
+    let log = || std::fs::read_to_string(env.root.join("home/tuiui-debug.log")).unwrap_or_default();
+    // The argument order that `Env::drop` looks for.
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_tuiui"))
+        .args(["--daemon", "--instance"])
+        .arg(env.root.join("inst"))
+        .env("HOME", env.root.join("home"))
+        .env("TMPDIR", env.root.join("tmp"))
+        .env("USER", &env.user)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run the daemon");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::os::unix::net::UnixStream::connect(env.root.join("inst/daemon-ctl.sock")).is_err() {
+        assert!(Instant::now() < deadline, "the daemon did not start:\n{}", log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let killed = Instant::now();
+    let mut kill = env.cmd(&["kill"]).stdout(Stdio::null()).spawn().expect("run tuiui kill");
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(killed.elapsed() < Duration::from_secs(30), "the daemon never ended:\n{}", log());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let took = killed.elapsed();
+    let _ = kill.wait();
+    assert!(status.success(), "a kill is not an error: {status:?} after {took:?}\n{}", log());
+    for sock in ["daemon.sock", "daemon-ctl.sock"] {
+        assert!(!env.root.join("inst").join(sock).exists(), "{sock} was left behind");
+    }
+    took
+}
+
+/// An app server that takes connections and never says anything must not hold
+/// up `tuiui kill` for as long as the daemon waits for its first message.
+#[test]
+fn kill_ends_a_daemon_that_waits_for_a_silent_app_server() {
+    use std::io::Read;
+    let env = Env::new("kmute");
+    let server = std::os::unix::net::UnixListener::bind(env.root.join("inst/apphost.sock")).unwrap();
+    std::thread::spawn(move || {
+        for mut s in server.incoming().flatten() {
+            // Held open until the peer says something or leaves.
+            std::thread::spawn(move || s.read(&mut [0u8; 1]));
+        }
+    });
+    let took = kill_during_start(&env);
+    assert!(took < Duration::from_secs(4), "it took {took:?}");
+}
+
+/// The same while the daemon waits for an app server that never comes up.
+#[test]
+fn kill_ends_a_daemon_whose_app_server_never_comes_up() {
+    let env = Env::new("knone");
+    // A directory in its place: the app server cannot bind its socket.
+    std::fs::create_dir(env.root.join("inst/apphost.sock")).unwrap();
+    let took = kill_during_start(&env);
+    assert!(took < Duration::from_secs(4), "it took {took:?}");
+}
+
+/// `kill` can come before the app server listens, so that it cannot reach it.
+/// The daemon that started it must not leave it running.
+#[test]
+fn kill_during_the_start_leaves_no_app_server_behind() {
+    let env = Env::new("korph");
+    for round in 0..5 {
+        kill_during_start(&env);
+        // Longer than an app server needs to come up.
+        std::thread::sleep(Duration::from_millis(700));
+        let up = std::os::unix::net::UnixStream::connect(env.root.join("inst/apphost.sock")).is_ok();
+        assert!(!up, "round {round}: an app server was left behind");
+    }
+}
