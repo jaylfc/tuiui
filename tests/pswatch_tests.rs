@@ -241,8 +241,8 @@ fn a_silent_app_server_is_waited_for_then_given_up() {
     let silent = Silent::new(&hello);
     std::thread::sleep(Duration::from_secs(5));
     drop(silent);
-    let app = e.shell();
-    s.until("the shell", |v| v["event"] == "app" && v["app"]["id"].to_string() == app);
+    let app: u64 = e.shell().parse().unwrap();
+    s.until("the shell", |v| v["event"] == "app" && v["app"]["id"] == app);
 
     let _silent = Silent::new(&hello);
     let end = Instant::now() + 2 * LONG;
@@ -284,7 +284,8 @@ fn a_reader_that_stops_holds_up_only_itself() {
     s.until("ready", |v| v["event"] == "ready");
     std::thread::sleep(Duration::from_secs(5));
     drop(silent);
-    s.until("gone", |v| v["event"] == "gone" && v["id"].to_string() == app);
+    let app: u64 = app.parse().unwrap();
+    s.until("gone", |v| v["event"] == "gone" && v["id"] == app);
 }
 
 /// The app server's pid, from a watch of its own.
