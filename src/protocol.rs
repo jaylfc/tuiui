@@ -261,6 +261,32 @@ pub fn private_dir_verdict(
     Ok(mode & 0o777 != 0o700)
 }
 
+/// The refusal message for a socket directory that is not readable by its owner
+/// and that this platform cannot repair (tsk-w4xkem review 13464 item 2).
+///
+/// It names the directory and its owner, and suggests `chmod 700` ONLY when the
+/// directory is ours: another user's `0700` directory also fails the open with
+/// `EACCES`, and telling them to chmod a directory they do not own would be
+/// wrong. `owner` is `u32::MAX` when it could not be read (the stat failed); an
+/// unknown owner gets no chmod suggestion either. Pure, so Linux CI tests the
+/// choice of message too.
+pub fn unreadable_dir_message(dir: &Path, owner: u32, me: u32) -> String {
+    let owner_part = if owner == u32::MAX {
+        "whose owner could not be read".to_string()
+    } else {
+        format!("owned by uid {owner}")
+    };
+    let repair = if owner != u32::MAX && owner == me {
+        format!("; run `chmod 700 {}`", dir.display())
+    } else {
+        String::new()
+    };
+    format!(
+        "socket directory {} is not readable by its owner and this system cannot repair it ({owner_part}){repair}",
+        dir.display()
+    )
+}
+
 /// Create (if needed) and verify the private socket directory.
 ///
 /// The directory is opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and
@@ -320,16 +346,23 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
                     repaired = true;
                     continue;
                 }
-                // No handle-based repair here: say so and name the command.
+                // No handle-based repair here: name the directory and its owner,
+                // and suggest `chmod 700` only when the directory is ours (tsk-
+                // w4xkem review 13464 item 2; another user's 0700 directory also
+                // gives EACCES, and telling them to chmod it would be wrong).
                 #[cfg(not(target_os = "linux"))]
                 Some(libc::EACCES) => {
+                    // SAFETY: geteuid has no preconditions and cannot fail.
+                    let me = unsafe { libc::geteuid() };
+                    // Owner from `symlink_metadata` (no read bit needed) for the
+                    // message only; unknown owner gets no chmod suggestion.
+                    use std::os::unix::fs::MetadataExt;
+                    let owner = std::fs::symlink_metadata(dir)
+                        .map(|m| m.uid())
+                        .unwrap_or(u32::MAX);
                     return Err(Error::new(
                         ErrorKind::PermissionDenied,
-                        format!(
-                            "socket directory {} is not readable by its owner and this system cannot repair it; run `chmod 700 {}`",
-                            dir.display(),
-                            dir.display()
-                        ),
+                        unreadable_dir_message(dir, owner, me),
                     ));
                 }
                 _ => return Err(e),
@@ -366,19 +399,23 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Repair a directory of our own that the normal open refused with `EACCES`:
 /// it carries no read bit for us, so the owner cannot even open it to tighten
-/// it. Linux reaches it through an `O_PATH` handle, which needs no read
-/// permission and follows no symlink, and changes the mode through
-/// `fchmodat(AT_EMPTY_PATH)` on that handle: the check and the chmod land on
-/// the same object, and the path is never resolved a second time. `fchmod`
-/// straight on an `O_PATH` handle returns `EBADF`, and re-opening
+/// it. We reach it through an `O_PATH` handle, which needs no read permission
+/// and follows no symlink, and change the mode with `chmod(2)` on the handle's
+/// magic link `/proc/self/fd/<n>` WITHOUT opening that link: the magic link
+/// leads to the very object the handle holds, and `chmod(2)` checks only
+/// ownership, so the missing read bit does not block it. glibc emulates
+/// `AT_SYMLINK_NOFOLLOW` the same way, and this works on every kernel (the
+/// `fchmodat(AT_EMPTY_PATH)` alternative needs Linux 6.6+ and returns `EINVAL`
+/// below that, e.g. Ubuntu 22.04 / Debian 12), so the tested path is the shipped
+/// path. `fchmod` straight on an `O_PATH` handle returns `EBADF`, and re-OPENING
 /// `/proc/self/fd/<n>` re-checks the very permission bits that made the normal
-/// open fail, so neither is used. A directory owned by anyone else is refused
+/// open fail, so neither is used. If `/proc` is missing the directory is refused,
+/// naming it and `chmod 700 DIR`. A directory owned by anyone else is refused
 /// without a chmod, with a message that names it and its owner.
 #[cfg(target_os = "linux")]
 fn repair_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
     use std::io::{Error, ErrorKind};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
     // Rust's `OpenOptions` demands an access flag, so `.read(true)` rides
@@ -389,7 +426,10 @@ fn repair_private_dir(dir: &Path) -> std::io::Result<()> {
         .open(dir)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    let meta = f.metadata()?;
+    // Owner and mode from the path itself (`symlink_metadata`, no read bit
+    // needed): the verdict decides whether a chmod is needed and whether the
+    // directory is ours to fix.
+    let meta = std::fs::symlink_metadata(dir)?;
     let needs = private_dir_verdict(
         meta.file_type().is_symlink(),
         meta.file_type().is_dir(),
@@ -404,15 +444,20 @@ fn repair_private_dir(dir: &Path) -> std::io::Result<()> {
         )
     })?;
     if needs {
-        let empty = CString::new("").map_err(|_| Error::other("the empty path"))?;
-        // SAFETY: `empty` is a NUL-terminated string that outlives the call and
-        // the descriptor is open. `AT_EMPTY_PATH` chmods the file the descriptor
-        // refers to without resolving any path, so the check above and this
-        // chmod cannot land on different objects.
-        let rc = unsafe { libc::fchmodat(f.as_raw_fd(), empty.as_ptr(), 0o700 as libc::mode_t, libc::AT_EMPTY_PATH) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+        // chmod(2) on the handle's magic link, WITHOUT opening it. The link
+        // resolves to the object the descriptor holds; chmod checks only
+        // ownership, so the missing read bit does not block it.
+        //
+        // No `/proc` means no magic link and no repair (tsk-w4xkem review
+        // 13464 item 1): refuse and name the directory and the manual command.
+        if !std::path::Path::new("/proc/self/fd").exists() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                unreadable_dir_message(dir, meta.uid(), me),
+            ));
         }
+        let magic = std::ffi::OsString::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+        std::fs::set_permissions(&magic, std::fs::Permissions::from_mode(0o700))?;
     }
     // Verify through a fresh open: same device and inode, owner us, mode 0700.
     let g = std::fs::OpenOptions::new()

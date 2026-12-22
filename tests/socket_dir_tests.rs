@@ -162,16 +162,22 @@ mod private_dir {
     // the user had to run `chmod 700 DIR`. These run as the real user and skip
     // as root, which would hide the failure (root ignores the permission bits).
 
-    fn skip_if_root() {
+    /// `true` when running as root, where the permission checks would not bite
+    /// and the test must not run (tsk-w4xkem review 13464 item 3).
+    fn skip_if_root() -> bool {
         // SAFETY: geteuid has no preconditions and cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("skipping: running as root, permission checks would not bite");
+            return true;
         }
+        false
     }
 
     #[test]
     fn repairs_our_own_dir_with_no_read_bit_to_0700() {
-        skip_if_root();
+        if skip_if_root() {
+            return;
+        }
         for start in [0o000u32, 0o300] {
             let root = fresh(&format!("ens-repair-{start:o}"));
             let d = root.join("tuiui-x");
@@ -186,7 +192,9 @@ mod private_dir {
 
     #[test]
     fn refuses_a_symlink_to_our_own_unreadable_dir_and_leaves_it() {
-        skip_if_root();
+        if skip_if_root() {
+            return;
+        }
         let root = fresh("ens-repair-symlink");
         let target = root.join("target");
         std::fs::create_dir(&target).unwrap();
@@ -205,5 +213,49 @@ mod private_dir {
         // (uid 2 is not us; the verdict must be an error, not Ok(true).)
         assert!(tuiui::protocol::private_dir_verdict(false, true, 2, 1, 0o000).is_err());
         assert!(tuiui::protocol::private_dir_verdict(false, true, 2, 1, 0o300).is_err());
+    }
+
+    // --- tsk-w4xkem review 13464 item 2: the unreadable-dir refusal message ---
+    //
+    // The refusal must name the directory's owner and suggest `chmod 700` ONLY
+    // when the directory is ours (another user's 0700 directory also gives
+    // EACCES, and telling them to chmod it would be wrong). The message choice
+    // is a pure function so Linux CI exercises it too.
+
+    #[test]
+    fn unreadable_refusal_names_owner_and_chmod_only_for_our_own_dir() {
+        // Ours: name the owner AND suggest chmod 700.
+        let ours = tuiui::protocol::unreadable_dir_message(
+            std::path::Path::new("/run/user/1000/tuiui-jay"),
+            1000,
+            1000,
+        );
+        assert!(ours.contains("/run/user/1000/tuiui-jay"), "must name the dir: {ours}");
+        assert!(ours.contains("1000"), "must name the owner uid: {ours}");
+        assert!(ours.contains("chmod 700"), "must suggest chmod when it is ours: {ours}");
+
+        // Someone else's: name the owner, do NOT suggest chmod.
+        let theirs = tuiui::protocol::unreadable_dir_message(
+            std::path::Path::new("/run/user/1000/tuiui-jay"),
+            2000,
+            1000,
+        );
+        assert!(theirs.contains("/run/user/1000/tuiui-jay"), "must name the dir: {theirs}");
+        assert!(theirs.contains("2000"), "must name the owner uid: {theirs}");
+        assert!(!theirs.contains("chmod 700"), "must NOT suggest chmod for another user's dir: {theirs}");
+    }
+
+    #[test]
+    fn unreadable_refusal_handles_an_unknown_owner() {
+        // When the owner cannot be read (stat failed), still name the directory
+        // and do not claim an owner; suggest chmod only if we could not prove
+        // otherwise is treated as ours? No: unknown owner -> do not suggest chmod.
+        let m = tuiui::protocol::unreadable_dir_message(
+            std::path::Path::new("/run/user/1000/tuiui-jay"),
+            u32::MAX,
+            1000,
+        );
+        assert!(m.contains("/run/user/1000/tuiui-jay"), "must name the dir: {m}");
+        assert!(!m.contains("chmod 700"), "unknown owner must not get a chmod suggestion: {m}");
     }
 }
