@@ -278,10 +278,12 @@ pub fn run() -> std::io::Result<()> {
 }
 
 /// The app servers that [`ensure_apphost`] started itself, and whether it has
-/// to give up. Both under one lock, so none can be started after giving up.
+/// to give up. Under one lock, so none can be started after giving up.
 #[derive(Default)]
 struct Starting {
     children: Vec<std::process::Child>,
+    /// The per-user service was asked for one, which is not our child.
+    service: bool,
     given_up: bool,
 }
 
@@ -293,6 +295,23 @@ impl Starting {
         }
         st.children.push(spawn_apphost()?);
         Ok(())
+    }
+
+    /// Ask the installed service for an app server; `false` if there is none.
+    /// It serves the default instance only, so no other one may start it.
+    fn by_service(this: &Mutex<Starting>) -> bool {
+        let lock = || this.lock().unwrap_or_else(|e| e.into_inner());
+        let before = {
+            let mut st = lock();
+            if st.given_up || !crate::protocol::is_default_instance() {
+                return false;
+            }
+            // Before asking, and without the lock while it runs: it can take long.
+            std::mem::replace(&mut st.service, true)
+        };
+        let asked = crate::service::ensure_started();
+        lock().service = before || asked;
+        asked
     }
 }
 
@@ -326,10 +345,17 @@ fn start_apphost(ctl: &AtomicU8) -> std::io::Result<Option<(crate::apphost::Remo
         _ => {}
     }
     crate::dbg_log("daemon: told to shut down while starting");
-    lock().given_up = true;
+    let service = {
+        let mut st = lock();
+        st.given_up = true;
+        st.service
+    };
     // `kill` reaches only an app server that listens already. One that is just
-    // coming up is stopped here, or it would stay without a daemon.
-    if let Ok(Ok((mut host, _))) = rx.recv_timeout(Duration::from_secs(1)) {
+    // coming up is stopped here, or it would stay without a daemon. One of the
+    // service is not our child, so it can only be waited for; the worker ends
+    // on its own when none comes up.
+    let grace = Duration::from_secs(if service { 15 } else { 1 });
+    if let Ok(Ok((mut host, _))) = rx.recv_timeout(grace) {
         host.shutdown_host();
     } else {
         // Ours, and no app was launched in it yet.
@@ -357,9 +383,7 @@ fn ensure_apphost(starting: &Mutex<Starting>) -> std::io::Result<(crate::apphost
         // detached on-demand apphost we spawn here would not. Only spawn our own
         // when no service is installed, or as a fallback if the service didn't
         // bring its socket up in time.
-        // The service only serves the default instance, so any other instance
-        // must never start it.
-        let used_service = crate::protocol::is_default_instance() && crate::service::ensure_started();
+        let used_service = Starting::by_service(starting);
         if !used_service {
             Starting::spawn(starting)?;
         }
@@ -372,7 +396,7 @@ fn ensure_apphost(starting: &Mutex<Starting>) -> std::io::Result<(crate::apphost
             // still activating is a no-op), and the detached fallback would lose
             // the login session on macOS (Keychain). Only spawn detached if the
             // service still brings nothing up after this second ask.
-            let retried = crate::service::ensure_started();
+            let retried = Starting::by_service(starting);
             if !retried || !wait_for_socket(&path) {
                 Starting::spawn(starting)?;
                 wait_for_socket(&path);
@@ -398,7 +422,7 @@ fn ensure_apphost(starting: &Mutex<Starting>) -> std::io::Result<(crate::apphost
         if exited {
             crate::dbg_log("daemon: app server of another build exited while idle; bringing up the current build");
             wait_for_socket_gone(&path);
-            return bring_up(&path, || Starting::spawn(starting)).map(|r| (r, true));
+            return bring_up(&path, starting).map(|r| (r, true));
         }
     }
     Ok((remote, false))
@@ -434,16 +458,10 @@ fn old_server_exited(answer: &mpsc::Receiver<bool>, path: &std::path::Path) -> b
 /// it is. The per-user service goes first, so its app server owns the apps;
 /// without one, or if it brings nothing up, start one directly. This can wait
 /// for many seconds: never call it from the render loop.
-fn bring_up(
-    path: &std::path::Path,
-    spawn: impl Fn() -> std::io::Result<()>,
-) -> std::io::Result<crate::apphost::RemoteAppHost> {
-    if !socket_accepts(path) {
-        let by_service = crate::protocol::is_default_instance() && crate::service::ensure_started();
-        if !by_service || !wait_for_socket(path) {
-            spawn()?;
-            wait_for_socket(path);
-        }
+fn bring_up(path: &std::path::Path, starting: &Mutex<Starting>) -> std::io::Result<crate::apphost::RemoteAppHost> {
+    if !socket_accepts(path) && (!Starting::by_service(starting) || !wait_for_socket(path)) {
+        Starting::spawn(starting)?;
+        wait_for_socket(path);
     }
     crate::apphost::RemoteAppHost::connect(path)
 }
@@ -494,7 +512,10 @@ fn step_replacement(core: &mut SessionCore) {
 }
 
 fn bring_up_job(path: &std::path::Path) -> Replaced {
-    match bring_up(path, || spawn_apphost().map(reap)) {
+    let starting = Mutex::new(Starting::default());
+    let up = bring_up(path, &starting);
+    starting.into_inner().unwrap_or_else(|e| e.into_inner()).children.into_iter().for_each(reap);
+    match up {
         Ok(remote) => Replaced::Up(Box::new(remote)),
         Err(e) => Replaced::Failed(e),
     }
