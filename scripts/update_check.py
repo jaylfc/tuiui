@@ -105,6 +105,12 @@ class Term:
     def shows(self, rx, secs=15):
         return bool(until(lambda: re.search(rx, self.text()), secs))
 
+    def redraws(self):
+        # The busy app's window and the menu bar change all the time, so a live
+        # client's screen does too. An old picture that only stays does not count.
+        old = self.text()
+        return self.alive() and bool(until(lambda: self.text() != old, 15))
+
     def alive(self):
         if self.code is None:
             pid, st = os.waitpid(self.pid, os.WNOHANG)
@@ -119,7 +125,7 @@ class Term:
         return bool(until(lambda: not self.alive(), 10))
 
 
-READER = 'echo ready; while read l; do echo "got:$l"; done'
+READER = 'echo ready; while read l; do echo "len:${#l}"; echo "got:$l"; done'
 BUSY = """
 import sys, threading, time
 threading.Thread(target=lambda: [print("got:" + l.strip(), flush=True) for l in sys.stdin], daemon=True).start()
@@ -203,13 +209,13 @@ if OLD_V == "0.3.0" and sys.platform == "linux" and not c.alive():
     c = Term()
     check("tuiui attaches again with the apps", c.shows("reader|busy"), "" if c.alive() else c.text())
 else:
-    check("the attached client stays", c.alive() and c.shows(r"\d\d:\d\d"), c.code)
+    check("the attached client stays and redraws", c.redraws() and c.shows(r"\d\d:\d\d"), c.code)
 ticking()
 send_reaches("reader", "new-old-1")
 send_reaches("busy", "new-old-2")
-long = "x" * 600
-p = run("send", "reader", "--enter", long)
-check("a long send works", p.returncode == 0 and bool(until(lambda: "x" * 60 in run("text", "reader").stdout)), p.stderr.strip())
+p = run("send", "reader", "--enter", "x" * 600)
+# The app counts what it read: the terminal's echo alone proves nothing.
+check("a long send arrives whole", p.returncode == 0 and bool(until(lambda: "len:600" in run("text", "reader", "--count", "5000").stdout)), p.stderr.strip())
 view_works("reader", "view-new-old-1")
 view_works("busy", "view-new-old-2")
 launch("third", "sh", "-c", READER)
@@ -259,9 +265,8 @@ check("the new app server still runs", procs("--apphost") == host1 and ps()["pro
 send_reaches("reader", "old-new")
 view_works("busy", "view-old-new")
 ticking()
-print("note  attached client after going back:", "stays" if c.alive() else f"exited {c.code}")
-if c.alive():
-    c.leave()
+check("the attached client stays and redraws after going back", c.redraws(), c.code)
+check("that client detaches", c.alive() and c.leave(), c.code)
 check("kill exits 0", run("kill").returncode == 0)
 check("daemon and app server are gone", bool(until(lambda: not procs("--apphost") and not procs("--daemon"), 15)))
 c = Term()
