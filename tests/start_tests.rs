@@ -368,3 +368,67 @@ fn start_concurrent(bin: &str, inst: &Path, home: &Path, user: &str) -> std::pro
         .output()
         .expect("run tuiui start")
 }
+
+/// The debug log is kept and pasted into bug reports: nothing typed and no
+/// launch argument may be in it, and only its owner may read it. A log that an
+/// older version wrote to is emptied at the next start.
+#[test]
+fn the_debug_log_holds_no_typed_text_and_no_launch_arguments() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("log");
+    let path = env.root.join("home").join("tuiui-debug.log");
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    let read = || std::fs::read_to_string(&path).unwrap();
+    // `kill` returns before the servers are gone; a `start` would still find them.
+    let stop = || {
+        let _ = env.run(&["kill"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for sock in ["daemon-ctl.sock", "apphost.sock"] {
+            while std::os::unix::net::UnixStream::connect(env.root.join("inst").join(sock)).is_ok() {
+                assert!(Instant::now() < deadline, "{sock} still answers");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    std::fs::write(&path, "1 === tuiui session start (v0.3.2) ===\n2 apply PowerFormChar('q')\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert!(env.run(&["start"]).0.status.success());
+    let log = read();
+    assert!(!log.contains("v0.3.2)") && !log.contains("PowerFormChar"), "the old log is emptied:\n{log}");
+    assert_eq!(mode(), 0o600, "{:o}", mode());
+
+    let forms = ["Launcher", "Store", "Settings", "FileManager", "DirPicker", "Desktop", "Rename", "PowerForm"];
+    let mut msgs: Vec<String> = forms.iter().map(|f| format!("{{\"{f}Char\":\"\u{29ac}\"}}")).collect();
+    msgs.push("{\"Key\":[115,51,99]}".into());
+    for m in &msgs {
+        let mut s = std::os::unix::net::UnixStream::connect(env.root.join("inst").join("daemon-ctl.sock")).unwrap();
+        writeln!(s, "{m}").unwrap();
+    }
+    let (o, _) = env.run(&[
+        "launch", "--name", "logged", "--answer", "Pin-question?=Enter", "--", "sh", "-c", "sleep 60", "--token=new-one",
+    ]);
+    assert!(o.status.success(), "launch: {o:?}");
+    let (o, _) = env.run(&["send", "logged", "--enter", "typed-line"]);
+    assert!(o.status.success(), "send: {o:?}");
+
+    let log = read();
+    for f in forms {
+        assert!(log.contains(&format!("queued {f}Char")), "{f}: the message itself is logged:\n{log}");
+    }
+    assert!(log.contains("apply DesktopChar") && log.contains("apply Launch"), "{log}");
+    assert!(!log.contains("apply PowerForm"), "one line per character shows a password's length:\n{log}");
+    for private in ["\u{29ac}", "u{29ac}", "115, 51", "--token", "sleep 60", "Pin-question", "typed-line"] {
+        assert!(!log.contains(private), "{private:?} is in the log:\n{log}");
+    }
+
+    // A log of this version is kept, and one it creates is private from the start.
+    stop();
+    assert!(env.run(&["start"]).0.status.success());
+    assert!(read().contains("apply DesktopChar"), "{}", read());
+    stop();
+    std::fs::remove_file(&path).unwrap();
+    assert!(env.run(&["start"]).0.status.success());
+    assert_eq!(mode(), 0o600, "{:o}", mode());
+}

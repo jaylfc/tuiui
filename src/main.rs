@@ -375,7 +375,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             let Some((program, pargs)) = tuiui::places::remote_argv(&template, place, &la.command, &la.args) else {
                 return Err("tuiui launch --place: invalid place id or empty `remote_launch`".into());
             };
-            tuiui::dbg_log(&format!("launch --place {place}: {program} {pargs:?}"));
+            tuiui::dbg_log(&format!("launch --place {place}: {program}, {} arguments", pargs.len()));
             (la.name.clone().unwrap_or_else(|| format!("{base} @ {place}")), program, pargs)
         }
     };

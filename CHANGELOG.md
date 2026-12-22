@@ -6,6 +6,25 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-22
+
+A security fix for the debug log. Please update.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **Did you ever type a password into "Add Remote…" (host-name menu → Systems)?** Then it was in `~/tuiui-debug.log`. Change that password if other people can log in to that machine, or if you gave the log to someone or have it in a backup.
+- **The debug log is emptied once**, at the first start of this version, together with the record of this update. Copies of it elsewhere are not touched.
+- Roll back by reinstalling 0.3.2 over the binary you run (`command -v tuiui`), then `tuiui reload`. It writes such lines again; the next update empties the log again.
+- **More than one tuiui running for your account** (`--instance`)? Update reloads one of them. Run `tuiui --instance <dir> reload` for each other one too: until then it still writes what you type into its forms to the same log.
+- **Tested for this release:** the automatic tests on Linux and macOS, with every form, a key, launch arguments, an `--answer` rule and `tuiui send`. **Not tested:** the update button in Settings.
+
+### Security
+- **The debug log no longer holds what you type, and only you can read it.**
+  - **What was wrong:** all earlier versions with that form wrote each character typed into a form of tuiui to `~/tuiui-debug.log`, also the SSH password in "Add Remote…". They also wrote the arguments of `tuiui launch`, of apps you start and of `places_command`, and the texts of `--answer` rules, which can hold a token. The file was created with the usual file rights, so on many systems other accounts can read it, and the Logs window has a key to copy it. Keys typed into your apps were not logged.
+  - **Now:** the log names the message and leaves its content out, unless that content is known to be harmless. The file is readable for you alone.
+  - **Upgrade:** nothing to do, see the notes above. **Rollback:** see above.
+  - **Limitations:** the log still holds names, folders, host names and the program an app was started with, so look through it before you give it to someone.
+
 ## [0.3.2] - 2026-12-22
 
 For programs that work with tuiui: a live list of your running apps that also names the coding tool in each terminal. The desktop itself looks and works as before.

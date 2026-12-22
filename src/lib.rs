@@ -82,20 +82,59 @@ pub const REPO_URL: &str = "https://github.com/jaylfc/tuiui";
 /// Max size of `~/tuiui-debug.log` before it's reset, so a long-running session
 /// can't grow it without bound.
 const DBG_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// First line of a log started by 0.3.3 or newer.
+const DBG_LOG_HEADER: &str = "=== tuiui debug log ===";
+/// How a daemon before 0.3.3 announced itself in the log.
+const OLD_DAEMON_BANNER: &str = "=== tuiui session start (";
+
+/// Whether an older version wrote to this log: it logged typed text (also a
+/// password) and launch arguments. True again after a rollback to one, or when
+/// one was still running for another instance.
+fn log_is_from_older_version(log: &[u8]) -> bool {
+    let has = |b: &[u8]| log.windows(b.len()).any(|w| w == b);
+    // What the old lines with content look like: `apply PowerFormChar('x')`,
+    // `ctl: queued Key([1, 2])`, `apply Launch { name: "a", command: "b", ...`.
+    let old_lines = ["Char('", "Key([", "\", command: \""];
+    !log.is_empty()
+        && (!log.starts_with(DBG_LOG_HEADER.as_bytes())
+            || has(OLD_DAEMON_BANNER.as_bytes())
+            || old_lines.iter().any(|l| has(l.as_bytes())))
+}
+
+/// Make an existing log readable for its owner only, and empty it if an older
+/// version wrote to it.
+fn secure_old_log(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    if !meta.is_file() {
+        return;
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::read(path).is_ok_and(|log| log_is_from_older_version(&log)) {
+        let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(path);
+    }
+}
 
 /// Append a timestamped line to `~/tuiui-debug.log`. Always on — events are
 /// low-frequency and the in-app Logs viewer (launcher → tuiui → Logs) reads
 /// this file, so there must be something to show without re-running with an
 /// env var. The log is capped at [`DBG_LOG_MAX_BYTES`]: once exceeded it's
 /// reset (keeping the most recent activity), so it never grows out of hand.
+///
+/// People paste this file into bug reports. Never log typed text, launch
+/// arguments or an environment; a `ClientMsg` goes in as its `log_form`.
 pub fn dbg_log(msg: &str) {
     let Some(home) = dirs::home_dir() else { return };
     let path = home.join("tuiui-debug.log");
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     // Reset the log if it has grown past the cap (events are low-frequency, so the
     // per-call stat is negligible).
     if std::fs::metadata(&path).map(|m| m.len() > DBG_LOG_MAX_BYTES).unwrap_or(false) {
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).truncate(true).open(&path) {
+            let _ = writeln!(f, "{DBG_LOG_HEADER}");
             let _ = writeln!(f, "=== log reset (exceeded {DBG_LOG_MAX_BYTES} bytes) ===");
         }
     }
@@ -103,7 +142,10 @@ pub fn dbg_log(msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path) {
+        if f.metadata().is_ok_and(|m| m.len() == 0) {
+            let _ = writeln!(f, "{DBG_LOG_HEADER}");
+        }
         let _ = writeln!(f, "{ms} {msg}");
     }
 }
@@ -147,12 +189,35 @@ pub fn own_exe() -> std::io::Result<std::path::PathBuf> {
 /// must survive alongside the new banner so the *whole* update is visible in
 /// one log — truncating here is what made update failures invisible (the new
 /// daemon wiped the evidence). `dbg_log`'s size cap keeps the file bounded.
+/// The one exception is a log with lines of a version before 0.3.3.
 pub fn dbg_init() {
+    if let Some(home) = dirs::home_dir() {
+        secure_old_log(&home.join("tuiui-debug.log"));
+    }
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "?".into());
-    dbg_log(&format!("=== tuiui session start (v{VERSION}, git {GIT_SHA}, exe {exe}) ==="));
+    dbg_log(&format!("=== tuiui daemon start (v{VERSION}, git {GIT_SHA}, exe {exe}) ==="));
 }
 pub mod protocol;
 pub mod daemon;
 pub mod client;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_with_lines_of_an_older_version_is_recognised() {
+        let new = |line: &str| log_is_from_older_version(format!("{DBG_LOG_HEADER}\n1 {line}\n").as_bytes());
+        assert!(!log_is_from_older_version(b""));
+        assert!(!new("=== tuiui daemon start (v0.3.3) ==="));
+        assert!(!new("apply PowerFormChar"));
+        assert!(!new(r#"apply Launch { name: "a", cwd: None, maximized: false, 1 arguments, 0 answers }"#));
+        assert!(log_is_from_older_version(b"1 apply PowerFormCommit\n"), "no header");
+        assert!(new("=== tuiui session start (v0.3.2, git x, exe y) ==="));
+        assert!(new("apply PowerFormChar('x')"));
+        assert!(new("ctl: queued Key([115, 51])"));
+        assert!(new(r#"apply Launch { name: "a", command: "b", args: ["--token=x"], cwd: None }"#));
+    }
+}

@@ -492,6 +492,38 @@ pub enum ClientMsg {
     LogsClose,
 }
 
+impl ClientMsg {
+    /// What the debug log says about this message: its name, and content only
+    /// for the variants listed here. A new variant logs its name alone, until
+    /// someone decides that its content is never typed text, an argument or
+    /// anything else private.
+    pub fn log_form(&self) -> String {
+        match self {
+            ClientMsg::Launch { name, args, cwd, maximized, answers, .. } => format!(
+                "Launch {{ name: {name:?}, cwd: {cwd:?}, maximized: {maximized}, {} arguments, {} answers }}",
+                args.len(),
+                answers.len()
+            ),
+            ClientMsg::SnapFocused(_)
+            | ClientMsg::SendToCell(_)
+            | ClientMsg::Resize { .. }
+            | ClientMsg::MouseDown(_)
+            | ClientMsg::MouseUp(_)
+            | ClientMsg::MouseDrag(_)
+            | ClientMsg::MouseDouble(_)
+            | ClientMsg::MouseRightDown(_)
+            | ClientMsg::ScrollAt { .. }
+            | ClientMsg::ClientCaps { .. }
+            | ClientMsg::OpenImage(_)
+            | ClientMsg::SetTheme(_) => format!("{self:?}"),
+            _ => {
+                let all = format!("{self:?}");
+                all.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default().to_string()
+            }
+        }
+    }
+}
+
 // ── Output frame type ─────────────────────────────────────────────────────────
 
 /// One rendered desktop frame, ready for the compositor.
@@ -1680,7 +1712,7 @@ impl SessionCore {
                 match rule.step(grid.as_ref(), now, person_typed, scrolled) {
                     Step::Wait => true,
                     Step::Send(bytes) => {
-                        crate::dbg_log(&format!("autoanswer: answering {:?} with {:?}", rule.text(), bytes));
+                        crate::dbg_log(&format!("autoanswer: answering a question in window {win:?}"));
                         self.apphost.input(aid, &bytes);
                         false
                     }
@@ -1690,7 +1722,7 @@ impl SessionCore {
                         } else {
                             let text = rule.text().to_string();
                             let why = if person_typed { "cancelled" } else { "expired" };
-                            crate::dbg_log(&format!("autoanswer: {why} {:?}", text));
+                            crate::dbg_log(&format!("autoanswer: a rule for window {win:?} {why}"));
                             finished.push(text);
                             false
                         }
@@ -1749,7 +1781,7 @@ impl SessionCore {
         if let Some(rules) = self.auto_answers.remove(&win) {
             let texts: Vec<String> = rules.iter().filter(|r| !r.fired()).map(|r| r.text().to_string()).collect();
             if !texts.is_empty() {
-                crate::dbg_log(&format!("autoanswer: respawn ended {} pending rule(s) for window {win:?}: {texts:?}", texts.len()));
+                crate::dbg_log(&format!("autoanswer: respawn ended {} pending rule(s) for window {win:?}", texts.len()));
                 self.auto_unmatched.entry(win).or_default().extend(texts);
             }
         }
@@ -2433,9 +2465,12 @@ or a remote-side error — its authorized_keys was left untouched)",
                     | ClientMsg::Key(_)
                     | ClientMsg::RenameChar(_)
                     | ClientMsg::RenameBackspace
+                    // One line per character gives away a password's length.
+                    | ClientMsg::PowerFormChar(_)
+                    | ClientMsg::PowerFormBackspace
             )
         {
-            crate::dbg_log(&format!("apply {:?}", msg));
+            crate::dbg_log(&format!("apply {}", msg.log_form()));
         }
         match msg {
             ClientMsg::Launch { name, command, args, cwd, maximized, answers, answer_timeout } => {
@@ -3926,9 +3961,9 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if !answers.is_empty() {
                     let secs = crate::autoanswer::timeout_secs(answer_timeout);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                    crate::dbg_log(&format!("autoanswer: {} rule(s) pending for window {id:?}", answers.len()));
                     let mut rules = Vec::with_capacity(answers.len());
                     for spec in answers {
-                        crate::dbg_log(&format!("autoanswer: pending {:?}", spec.text));
                         rules.push(crate::autoanswer::AnswerRule::new(spec, deadline));
                     }
                     self.auto_answers.insert(id, rules);
@@ -5777,6 +5812,8 @@ fn update_script(branch: &str, instance: Option<&std::path::Path>) -> String {
     // update is visible in the log the user pastes — the install runs in a
     // window whose output is otherwise lost.
     let log = "\"$HOME/tuiui-debug.log\"";
+    // A log that this window creates is for its owner only, as `dbg_log` does it.
+    let private = format!("(umask 077; : >> {log})");
     // Each message is quoted whole: a path in it must never reach the shell.
     let say = |m: String| format!("echo {} >> {log}", crate::systems::sh_quote(&m));
     let installing = say(format!("update: install -> {exe_dir}"));
@@ -5792,7 +5829,7 @@ fn update_script(branch: &str, instance: Option<&std::path::Path>) -> String {
     if branch == "main" {
         format!(
             "clear; echo 'Updating tuiui (latest release)…'; echo; \
-{installing}; \
+{private}; {installing}; \
 if TUIUI_BIN_DIR={dir} sh -c 'curl -fsSL {raw}/main/install.sh | sh'; then \
 {installed}; echo; echo 'Reloading…'; {reload} reload && exit 0; {not_reloaded}; \
 elif cargo install --git {repo}{root_flag} --force; then \
@@ -5802,7 +5839,7 @@ else echo \"update: FAILED (install.sh and cargo both failed)\" >> {log}; echo '
     } else {
         format!(
             "clear; echo 'Updating tuiui (branch {branch})…'; echo; \
-echo \"update: cargo install (branch {branch})\" >> {log}; \
+{private}; echo \"update: cargo install (branch {branch})\" >> {log}; \
 if cargo install --git {repo} --branch {branch}{root_flag} --force; then \
 {built}; echo; echo 'Reloading…'; {reload} reload && exit 0; {not_reloaded}; \
 else echo \"update: FAILED (cargo branch {branch})\" >> {log}; echo 'Update failed — tuiui not reloaded.'; exec \"$SHELL\"; fi",
@@ -6225,6 +6262,7 @@ mod tests {
             let quoted = crate::systems::sh_quote(&dir.to_string_lossy());
             assert!(script.contains(&format!("/tuiui' --instance {quoted} reload")), "{script}");
             // Inside double quotes the shell would run the $(...).
+            assert!(script.contains("(umask 077; : >> \"$HOME/tuiui-debug.log\"); "), "{script}");
             assert!(!script.contains("echo \"update: install.sh ok") && !script.contains("echo \"update: cargo ok"), "{script}");
             // Parse only (-n): nothing in the script runs.
             let o = std::process::Command::new("sh").args(["-n", "-c", &script]).output().unwrap();
