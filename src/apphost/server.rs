@@ -64,14 +64,25 @@ pub fn run() -> std::io::Result<()> {
     // If another apphost is already listening (e.g. the service started it, or the
     // daemon spawned it), exit cleanly rather than rebinding the socket. Combined
     // with "restart on failure only", a redundant service start won't loop.
-    if UnixStream::connect(&path).is_ok() {
-        crate::dbg_log("apphost: another instance already running; exiting");
+    let another_runs = || {
+        let runs = UnixStream::connect(&path).is_ok();
+        if runs {
+            crate::dbg_log("apphost: another instance already running; exiting");
+        }
+        runs
+    };
+    if another_runs() {
         return Ok(());
     }
     let dir = socket_dir();
     if let Err(e) = crate::protocol::ensure_private_dir(&dir) {
         crate::dbg_log(&format!("apphost: refusing socket dir: {e}"));
         return Err(e);
+    }
+    // Ask again: without permission on the directory the first try cannot see a
+    // live server, and binding would take its socket (and hide its apps).
+    if another_runs() {
+        return Ok(());
     }
     let listener = RebindListener::bind(&path, "apphost")?;
     listener.watch();

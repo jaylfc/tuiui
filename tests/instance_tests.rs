@@ -361,6 +361,52 @@ fn the_default_directory_is_still_repaired() {
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
 }
 
+/// A second app server leaves a live one alone, also when it finds the default
+/// directory without the permission it needs to see that one.
+fn a_second_app_server_leaves_the_live_one_alone(mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    let xdg = scratch(&format!("as{mode:o}"));
+    let dir = xdg.join("tuiui-as");
+    let sock = dir.join("apphost.sock");
+    let start = || AppHostChild {
+        child: tuiui(&xdg, "as").arg("--apphost").spawn().expect("spawn apphost"),
+        sock: sock.clone(),
+    };
+    let chmod = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).expect("chmod");
+    let answering = || UnixStream::connect(&sock).ok().and_then(|s| tuiui::peercred::peer_pid(&s));
+    let wait = |f: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !f() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    let first = start();
+    let live = Some(first.child.id() as i32);
+    assert!(wait(&mut || answering() == live), "the first app server never answered");
+
+    chmod(mode);
+    let mut second = start();
+    let ended = wait(&mut || second.child.try_wait().unwrap().is_some());
+    chmod(0o700);
+    assert!(ended, "mode {mode:o}: the second app server must end, not serve");
+    assert_eq!(answering(), live, "mode {mode:o}: the first app server must keep its socket");
+}
+
+#[test]
+fn a_second_app_server_leaves_the_live_one_alone_at_mode_0000() {
+    a_second_app_server_leaves_the_live_one_alone(0o000);
+}
+
+#[test]
+fn a_second_app_server_leaves_the_live_one_alone_at_mode_0600() {
+    a_second_app_server_leaves_the_live_one_alone(0o600);
+}
+
 /// Test files that may run the tuiui binary without naming an instance, each
 /// with its reason. Everything else must pass `--instance` on every invocation,
 /// so no test can ever reach a host outside its own directory.
