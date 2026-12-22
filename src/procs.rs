@@ -9,7 +9,10 @@ pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
     pub pgid: u32,
-    /// Its controlling terminal's device number; 0 = none.
+    /// Its session; 0 = not known. A terminal belongs to one session only.
+    pub sid: u32,
+    /// Its controlling terminal's device number; 0 = none. Each container
+    /// counts its terminals from 0 again, so two terminals can share a number.
     pub tty: u64,
     /// The process group in front in that terminal (0 = none).
     pub front: u32,
@@ -37,6 +40,7 @@ fn parse_stat(line: &str) -> Option<Proc> {
         pid,
         ppid: num(1)? as u32,
         pgid: num(2)? as u32,
+        sid: num(3)? as u32,
         tty: num(4)? as u64,
         front: num(5)? as u32,
         stopped: matches!(state, "T" | "t"),
@@ -93,10 +97,13 @@ mod sys {
         let b: libc::proc_bsdinfo = info(pid, libc::PROC_PIDTBSDINFO)?;
         // "No terminal" is all ones there.
         let tty = if b.e_tdev == u32::MAX { 0 } else { b.e_tdev as u64 };
+        // SAFETY: takes and returns plain numbers; -1 when the process is gone.
+        let sid = unsafe { libc::getsid(pid as libc::pid_t) }.max(0) as u32;
         Some(Proc {
             pid,
             ppid: b.pbi_ppid,
             pgid: b.pbi_pgid,
+            sid,
             tty,
             front: if b.e_tpgid == u32::MAX { 0 } else { b.e_tpgid },
             stopped: b.pbi_status == libc::SSTOP,
@@ -182,8 +189,8 @@ mod tests {
 
     #[test]
     fn a_stat_line_is_read_behind_the_last_bracket() {
-        let line = "42 (a ) b) T 7 42 7 34816 99 4194304 1 2 3 4 5 6 7 8 20 0 1 0 123456 1 2";
-        let want = Proc { pid: 42, ppid: 7, pgid: 42, tty: 34816, front: 99, stopped: true, zombie: false, started: 123456 };
+        let line = "42 (a ) b) T 7 42 41 34816 99 4194304 1 2 3 4 5 6 7 8 20 0 1 0 123456 1 2";
+        let want = Proc { pid: 42, ppid: 7, pgid: 42, sid: 41, tty: 34816, front: 99, stopped: true, zombie: false, started: 123456 };
         assert_eq!(parse_stat(line), Some(want));
         // No terminal: the front group is -1.
         let p = parse_stat("42 (x) S 7 42 7 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 5 1 2").unwrap();
@@ -207,6 +214,7 @@ mod tests {
         let me = std::process::id();
         let p = proc(me).expect("own process");
         assert_eq!(p.pid, me);
+        assert_eq!(p.sid as i32, unsafe { libc::getsid(0) });
         assert!(p.ppid > 0 && p.started > 0 && !p.stopped && !p.zombie, "{p:?}");
         assert!(all().iter().any(|q| q.pid == me && q.started == p.started));
         assert_eq!(argv(me).first(), std::env::args().next().as_ref());

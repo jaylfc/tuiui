@@ -195,7 +195,9 @@ fn a_tool_typed_into_a_shell_is_followed() {
     e.type_line(&app, "hermes");
     let h = s.tool(Some("hermes"), "unknown");
     kill(&h, "-STOP");
-    kill(&s.tool(Some("hermes"), "paused"), "-KILL");
+    let row = s.tool(Some("hermes"), "paused");
+    assert!(row.get("args").is_none(), "{row}");
+    kill(&row, "-KILL");
     s.tool(None, "unknown");
 
     // Inside a wrapper script with another name.
@@ -291,6 +293,24 @@ fn a_reader_that_stops_holds_up_only_itself() {
 /// The app server's pid, from a watch of its own.
 fn server_pid(e: &Env) -> u64 {
     e.watch().until("hello", |v| v["event"] == "hello")["server"]["pid"].as_u64().unwrap()
+}
+
+/// Looking at the list leaves nothing in the debug log, which is emptied when
+/// it is full: a watcher that looks every second would push the rest out.
+#[test]
+fn looking_at_the_list_writes_no_log() {
+    let e = Env::new("log");
+    e.shell();
+    let log = || std::fs::read_to_string(e.root.join("home/tuiui-debug.log")).unwrap();
+    // What the start and the launch still write.
+    std::thread::sleep(Duration::from_secs(1));
+    let before = log();
+    assert!(!before.is_empty());
+    for _ in 0..5 {
+        e.json(&["ps", "--json"]);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(log().strip_prefix(&before), Some(""));
 }
 
 #[test]

@@ -172,7 +172,6 @@ mod tests {
             ("python3 /home/u/.local/bin/hermes", Some("hermes")),
             ("python3.12 -m hermes_cli.main", Some("hermes")),
             ("/opt/x/Python.app/Contents/MacOS/Python /Users/u/bin/hermes", Some("hermes")),
-            ("bash /home/u/bin/devin.sh", Some("devin")),
             // Not a tool: shells, other programs, a tool's name as an argument.
             ("-bash", None),
             ("vim claude", None),
@@ -181,6 +180,14 @@ mod tests {
             ("bash -lc claude", None),
             ("sh -e /x/kilo", Some("kilo")),
             ("python3 -c claude", None),
+            // A script that only begins like a tool, or lies in a folder of that name.
+            ("python3 pi.py", None),
+            ("python3 /home/u/muse.py", None),
+            ("python3 -m pi", None),
+            ("python3 -m muse.train", None),
+            ("bash /home/u/bin/devin.sh", None),
+            ("python3 /home/u/src/command-code/x/build.py", None),
+            ("node /home/u/src/cursor-agent/index.js", None),
             ("agent", None),
             ("cmd", None),
             ("claudette", None),
@@ -194,7 +201,7 @@ mod tests {
 
     /// The app's shell is process 10 and its own group.
     fn p(pid: u32, ppid: u32, pgid: u32, front: u32) -> Proc {
-        Proc { pid, ppid, pgid, tty: 5, front, stopped: false, zombie: false, started: pid as u64 }
+        Proc { pid, ppid, pgid, sid: 10, tty: 5, front, stopped: false, zombie: false, started: pid as u64 }
     }
 
     fn stop(p: Proc) -> Proc {
@@ -256,5 +263,26 @@ mod tests {
         assert_eq!(found(&[stop(shell(10))], &[(10, "claude")]), Some(("claude", 10, true)));
         // Another program in front, the tool still waits.
         assert_eq!(found(&[shell(40), claude, p(40, 10, 40, 40)], &[(20, "claude"), (40, "vim")]), Some(("claude", 20, true)));
+    }
+
+    /// A container counts its terminals from 0 again, and the host sees its
+    /// processes: the same terminal number, another terminal.
+    #[test]
+    fn a_tool_in_another_session_with_the_same_terminal_number_is_not_ours() {
+        let shell = p(10, 1, 10, 10);
+        let names = [(20, "claude"), (54, "grok")];
+        let stranger = Proc { sid: 54, ..p(54, 1, 54, 54) };
+        assert_eq!(found(&[shell, stranger], &names), None);
+        assert_eq!(found(&[shell, stop(stranger)], &names), None);
+        // Nor instead of our own, though it started later.
+        let ours = stop(p(20, 10, 20, 10));
+        assert_eq!(found(&[shell, ours, stop(stranger)], &names), Some(("claude", 20, true)));
+        // Same group number, seen from two process namespaces.
+        let mirror = Proc { sid: 54, ..p(54, 1, 10, 10) };
+        assert_eq!(found(&[shell, mirror], &names), None);
+        // A session that is not known matches nothing but the app itself.
+        let blind = |p: Proc| Proc { sid: 0, ..p };
+        assert_eq!(found(&[blind(shell), blind(stop(stranger))], &names), None);
+        assert_eq!(found(&[blind(shell)], &[(10, "claude")]), Some(("claude", 10, false)));
     }
 }

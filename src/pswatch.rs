@@ -115,7 +115,7 @@ mod tests {
         let e = AppListEntry {
             app: id,
             cmd: "bash".into(),
-            args: vec![],
+            args: vec!["--token".into(), "s3cret".into()],
             pid: Some(100 + id as u32),
             cols: 80,
             rows: 24,
@@ -145,6 +145,7 @@ mod tests {
         assert!(w.step(vec![older, row(2)], t).is_empty(), "the age alone is no news");
         let busy = PsRow { state: State::Working, age_secs: 9, ..row(1) };
         let ev = w.step(vec![busy.clone()], t);
+        let busy = PsRow { args: None, ..busy };
         assert!(matches!(&ev[1], Event::App { app } if **app == busy), "the whole row, with its present age: {ev:?}");
         assert_eq!(lines(ev), [r#"{"event":"gone","id":2,"pid":102,"started":7}"#, "app 1 working t"]);
         // A restarted app keeps its id and is another run.
@@ -184,7 +185,9 @@ mod tests {
                 r#"{"event":"server_gone"}"#,
             ]
         );
-        let v = serde_json::to_value(Event::App { app: Box::new(row(3)) }).unwrap();
+        let ev = Watch::default().step(vec![row(3)], Instant::now()).remove(0);
+        let v = serde_json::to_value(ev).unwrap();
+        assert!(v["app"].get("args").is_none(), "launch arguments can hold secrets: {v}");
         assert_eq!((&v["event"], &v["app"]["id"], &v["app"]["tool"]), (&"app".into(), &3.into(), &serde_json::Value::Null));
     }
 }

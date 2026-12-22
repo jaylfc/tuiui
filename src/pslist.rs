@@ -28,6 +28,10 @@ pub const BUSY_HINT: &str = "tuiui: the app server did not answer within 3s. It 
 (pre-v3) apphost that serves one connection at a time and is busy with the desktop daemon. \
 Restart it to get the multi-client apphost (this closes its apps): `tuiui kill`, then `tuiui`.";
 
+/// Longest title, label and name in a row, in bytes. A program can set a title
+/// of any length, and every change of it is printed again.
+const TITLE_MAX: usize = 1024;
+
 /// One app row.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct PsRow {
@@ -35,7 +39,10 @@ pub struct PsRow {
     pub id: u64,
     pub pid: Option<u32>,
     pub cmd: String,
-    pub args: Vec<String>,
+    /// Launch arguments; left out of `ps --watch`, whose lines are passed on
+    /// to other machines: they can hold secrets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
     pub alive: bool,
     pub age_secs: u64,
     pub cols: i32,
@@ -169,7 +176,7 @@ pub fn rows(apps: &[AppListEntry], look: impl Fn(&AppListEntry) -> Seen) -> Vec<
                 pid: a.pid,
                 answers_unmatched: meta.as_ref().map(|m| m.answers_unmatched.clone()).unwrap_or_default(),
                 cmd: a.cmd.clone(),
-                args: a.args.clone(),
+                args: Some(a.args.clone()),
                 alive: a.alive,
                 age_secs: a.age_secs,
                 cols: a.cols,
@@ -288,6 +295,22 @@ mod tests {
         assert_eq!(e.cwd, None);
         let v = serde_json::to_value(&rows(&[e], |_| Seen::default())[0]).unwrap();
         assert!(v["cwd"].is_null() && v["name"] == "sh");
+    }
+
+    #[test]
+    fn a_huge_title_is_cut() {
+        // Two bytes per letter, and one before them: the limit falls inside a letter.
+        let title = format!("x{}", "é".repeat(1_500_000));
+        let e = entry(1, "sh", "", Some(&title));
+        let r = &rows(std::slice::from_ref(&e), |_| Seen::default())[0];
+        for s in [r.app_title.as_ref().unwrap(), &r.label, &r.name] {
+            assert!(title.starts_with(s.as_str()) && (1000..=TITLE_MAX).contains(&s.len()), "{} bytes", s.len());
+        }
+        assert_eq!(app_targets(&[e])[0].name, r.name, "a target is what `ps` printed");
+        // The same when the desktop passed it on as the window's label.
+        let meta = format!(r#"{{"rect":{{"x":0,"y":0,"w":1,"h":1}},"title":"{title}","z":1,"minimized":false}}"#);
+        let r = &rows(&[entry(1, "sh", &meta, None)], |_| Seen::default())[0];
+        assert!(r.label.len() <= TITLE_MAX && r.name.len() <= TITLE_MAX);
     }
 
     const META: &str = r#"{"rect":{"x":1,"y":2,"w":40,"h":12},"title":"Renamed","z":3,"minimized":true,"app_key":"Claude Code","user_renamed":true}"#;
