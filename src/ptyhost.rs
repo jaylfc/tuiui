@@ -26,7 +26,8 @@ const MAX_PENDING_INPUT: usize = 1 << 20;
 /// Input on its way to one app. A PTY write blocks for as long as the app does
 /// not read, and callers hold a lock (the host's, which every app shares, or
 /// the emulator's), so they only queue; a thread per app does the writing. The
-/// thread ends, and closes its side of the PTY, once every clone is dropped.
+/// thread ends, and closes its side of the PTY, once every clone is dropped and
+/// any write in progress has returned.
 #[derive(Clone)]
 struct PtyWriter {
     queue: std::sync::mpsc::Sender<Vec<u8>>,
@@ -53,11 +54,12 @@ impl PtyWriter {
     }
 
     /// Queue `bytes`. Never blocks, and never delivers part of a message.
-    fn push(&self, bytes: Vec<u8>) {
+    /// False when they were dropped because the queue is full.
+    fn push(&self, bytes: Vec<u8>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let n = bytes.len();
         if n == 0 {
-            return;
+            return true;
         }
         // Added before the check, so two callers cannot both pass it.
         if self.pending.fetch_add(n, Relaxed) + n > MAX_PENDING_INPUT {
@@ -65,9 +67,10 @@ impl PtyWriter {
             if !self.logged_drop.swap(true, Relaxed) {
                 crate::dbg_log("pty: an app is not reading its input; dropping new input for it (logged once)");
             }
-            return;
+            return false;
         }
         let _ = self.queue.send(bytes);
+        true
     }
 }
 
@@ -104,7 +107,9 @@ pub struct SharedEvents {
 impl EventListener for PtyResponder {
     fn send_event(&self, event: Event) {
         match event {
-            Event::PtyWrite(text) => self.writer.push(text.into_bytes()),
+            Event::PtyWrite(text) => {
+                self.writer.push(text.into_bytes());
+            }
             Event::Bell => {
                 self.bells.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.shared.bell_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -193,6 +198,8 @@ pub struct AppInstance {
     term: Arc<Mutex<Term<PtyResponder>>>,
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: PtyWriter,
+    /// Calls to [`write_input`](Self::write_input) dropped over the bound.
+    input_dropped: u64,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     /// Kitty-graphics state captured from the child's output by the reader thread.
     graphics: Arc<Mutex<crate::kittygfx::GraphicsState>>,
@@ -332,7 +339,7 @@ impl AppInstance {
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
+        Ok(AppInstance { term, master: pair.master, writer, input_dropped: 0, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
     }
 
     /// Bell rings since the last call (drained).
@@ -467,7 +474,14 @@ impl AppInstance {
                 t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
             }
         }
-        self.writer.push(bytes.to_vec());
+        if !self.writer.push(bytes.to_vec()) {
+            self.input_dropped += 1;
+        }
+    }
+
+    /// How many inputs were dropped because the app was not reading.
+    pub fn input_dropped(&self) -> u64 {
+        self.input_dropped
     }
 
     /// Scroll the scrollback view by `lines` (positive = back into history).

@@ -1359,13 +1359,21 @@ impl HostConn {
     /// order, so the reply proves the input was applied before we exit; an old
     /// apphost could otherwise drop the connection, input unread, on failing
     /// to write a frame to a CLI that had already gone.
-    fn input(&mut self, app: u64, bytes: Vec<u8>) -> std::io::Result<()> {
+    ///
+    /// `dropped` is the app's `input_dropped` from the last list, and is
+    /// updated. Returns false if it went up: the app is not reading and its
+    /// queue is full, so the input was dropped (another sender's drop in the
+    /// same moment reads the same).
+    fn input(&mut self, app: u64, bytes: Vec<u8>, dropped: &mut u64) -> std::io::Result<bool> {
         use tuiui::apphost::proto::{send, HostReq};
         // Writes use the 3 s write timeout set at connect.
         send(&mut self.r.get_mut(), &HostReq::Input { app, bytes })?;
         // `bracketed_paste` may have left a short read timeout behind.
         let _ = self.r.get_ref().set_read_timeout(Some(IO_TIMEOUT));
-        self.list_apps().map(|_| ())
+        let now = self.list_apps()?.iter().find(|a| a.app == app).map_or(0, |a| a.input_dropped);
+        let taken = now <= *dropped;
+        *dropped = now;
+        Ok(taken)
     }
 }
 
@@ -1573,7 +1581,7 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
     let mut c = HostConn::open("send", 0)?;
     let apps = c.list_apps()?;
     let app = resolve_or_exit(&parsed.app, &apps);
-    match apps.into_iter().find(|a| a.app == app) {
+    let mut dropped = match apps.into_iter().find(|a| a.app == app) {
         None => {
             eprintln!("tuiui: no app {app} (see `tuiui ps`)");
             std::process::exit(1);
@@ -1582,8 +1590,8 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
             eprintln!("tuiui: app {app} has exited");
             std::process::exit(1);
         }
-        Some(_) => {}
-    }
+        Some(a) => a.input_dropped,
+    };
     let bytes = if let Some(k) = keys_bytes {
         k
     } else {
@@ -1596,14 +1604,22 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
         sendkeys::encode_text(&parsed.text, bracketed).unwrap_or_else(|e| usage_err(e))
     };
     let n = bytes.len() + usize::from(parsed.enter);
-    if parsed.enter && !bytes.is_empty() {
-        c.input(app, bytes)?;
-        std::thread::sleep(ENTER_PAUSE);
-        c.input(app, vec![b'\r'])?;
-    } else if parsed.enter {
-        c.input(app, vec![b'\r'])?;
-    } else {
-        c.input(app, bytes)?;
+    let full = |what: &str| -> ! {
+        eprintln!("tuiui: app {app} is not reading its input and its queue is full; {what}");
+        std::process::exit(1);
+    };
+    let text = !bytes.is_empty();
+    // An empty input still makes the round trip that proves the app server answers.
+    if (text || !parsed.enter) && !c.input(app, bytes, &mut dropped)? {
+        full("nothing was sent");
+    }
+    if parsed.enter {
+        if text {
+            std::thread::sleep(ENTER_PAUSE);
+        }
+        if !c.input(app, vec![b'\r'], &mut dropped)? {
+            full(if text { "the text was queued, Enter was not" } else { "nothing was sent" });
+        }
     }
     tuiui::dbg_log(&format!("send: app {app}, {n} bytes"));
     if parsed.json {

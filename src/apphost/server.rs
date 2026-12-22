@@ -310,6 +310,7 @@ fn list_apps(host: &mut LocalAppHost) -> Vec<AppListEntry> {
             meta: host.meta(id).unwrap_or_default(),
             title: AppHost::title(host, id),
             cwd: host.cwd(id).map(str::to_string),
+            input_dropped: host.input_dropped(id),
         });
     }
     apps.sort_by_key(|a| a.app);

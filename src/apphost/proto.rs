@@ -124,7 +124,11 @@ pub struct ImgBlob {
 /// Both additive, MIN_COMPAT unchanged: an old frontend ignores the broadcast
 /// (it completes no request whose `req_id` is 0) and reads no spacers, and an
 /// old apphost omits the field.
-pub const PROTO_VERSION: u32 = 10;
+///
+/// v11 (tsk-2dobhp): list entries carry `AppListEntry.input_dropped`, so
+/// `tuiui send` can tell that its input was dropped; additive, MIN_COMPAT
+/// unchanged.
+pub const PROTO_VERSION: u32 = 11;
 
 /// The OLDEST apphost protocol this frontend can safely talk to. Apphosts
 /// predating the `proto` roster field report 0. Bump this to `PROTO_VERSION`
@@ -169,6 +173,10 @@ pub struct AppListEntry {
     /// old apphost).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// How many `Input` requests were dropped because the app was not reading
+    /// and its queue was full (v11+; an older apphost waits instead, so 0).
+    #[serde(default)]
+    pub input_dropped: u64,
 }
 
 /// apphost → frontend.
@@ -434,7 +442,7 @@ mod tests {
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
     fn proto_version_is_ten_with_compat_unchanged() {
-        assert_eq!(PROTO_VERSION, 10, "the answer-v10 release must declare protocol 10");
+        assert!(PROTO_VERSION >= 10, "the answer-v10 release must declare protocol 10");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }
 

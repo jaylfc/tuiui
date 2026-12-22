@@ -119,6 +119,22 @@ fn an_app_that_never_reads_stalls_only_itself() {
     let o = env.run(&["ps"]);
     assert!(o.status.success(), "ps: {o:?}");
 
+    // Fill the queue to the byte: whatever is sent now is dropped, and says so.
+    let (full, full_pid) = env.launch("full", "stty raw -echo; echo ready; exec sleep 300");
+    let _full = EndOnFailure(full_pid);
+    for _ in 0..16 {
+        send(&mut c, &HostReq::Input { app: full, bytes: vec![b'a'; 65536] }).expect("fill the queue");
+    }
+    // Same connection and in order, so once this shows the queue is full.
+    send(&mut c, &HostReq::Input { app: other, bytes: b"queue-full\n".to_vec() }).expect("send to the other app");
+    poll("the queue to be full", || env.text(other).contains("queue-full").then_some(()));
+    let o = env.run(&["send", "full", "--json", "--enter", "hello"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "send to a full queue: {o:?}");
+    assert!(err.contains("nothing was sent") && o.stdout.is_empty(), "send to a full queue: {o:?}");
+    let o = env.run(&["send", "other", "--enter", "still-taken"]);
+    assert!(o.status.success(), "send to an app that reads: {o:?}");
+
     // `kill` must end the app server while the stuck app still does not read.
     let o = env.run(&["kill"]);
     assert!(o.status.success(), "kill: {o:?}");

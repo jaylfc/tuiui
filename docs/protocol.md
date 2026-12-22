@@ -521,8 +521,10 @@ except `tuiui view`, which renders full-screen in the current one.
   `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `C-<letter>`
   (control byte, `C-c` is 0x03) and `M-<char>` (ESC then the char); an unknown
   name exits 2 and sends nothing. Prints nothing on success; with `--json`,
-  `{"app":ID,"bytes":N}` where N is the number of bytes written. Exit 1 for no
-  apphost, an unknown or exited app (`no app <id>`), or a timeout; 2 for bad
+  `{"app":ID,"bytes":N}` where N is the number of bytes queued for the app
+  (it may not have read them yet). Exit 1 for no apphost, an unknown or exited
+  app (`no app <id>`), a timeout, or an app that is not reading and whose input
+  queue (1 MiB) is full: stderr then says what was not sent; 2 for bad
   arguments, an unknown key name or text over 192 KiB.
 
   Wire path: one `HostReq::Input { app, bytes }` on the apphost socket, with
@@ -622,9 +624,10 @@ to 2 seconds for it to exit. All of this happens under the host lock, so no
 connection sees the app as dead and the daemon's `reap_dead` does not close its
 window. Window metadata is untouched.
 
-`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 10: v8 adds
+`Respawn` arrived in `PROTO_VERSION` 7 (the current value is 11: v8 adds
 `HostEvt::Frame.scroll_offset`, v9 `HostEvt::Gone.exit`, v10 the respawn
-broadcast and the wide-char spacer columns, each read as the old behaviour by
+broadcast and the wide-char spacer columns, v11 `AppListEntry.input_dropped`,
+the count `tuiui send` compares to see that its input was dropped, each read as the old behaviour by
 an older apphost) and `MIN_COMPAT` is unchanged: the daemon never sends
 `Respawn`, and an apphost older than v7 skips the unparseable request line and
 never answers, so the CLI checks the roster `proto >= 7` before sending it.

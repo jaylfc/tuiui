@@ -78,6 +78,11 @@ impl LocalAppHost {
         self.cmds.get(&id).map(|(c, a)| (c.as_str(), a.as_slice()))
     }
 
+    /// How many inputs for `id` were dropped because it was not reading.
+    pub fn input_dropped(&self, id: AppId) -> u64 {
+        self.apps.get(&id).map_or(0, |a| a.input_dropped())
+    }
+
     /// The working directory the app was spawned in, if known.
     pub fn cwd(&self, id: AppId) -> Option<&str> {
         self.cwds.get(&id).map(String::as_str)
