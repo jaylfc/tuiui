@@ -161,7 +161,6 @@ pub fn run() -> std::io::Result<()> {
     // and steps the watch, so a seat comes back after a crash even with no
     // client attached.
     let mut reloading = false;
-    let mut replacer = Replacer::default();
     loop {
         let stream = match listener.accept_tick(|| true, || {
             // The 300 ms tick is for pending `--answer` rules (tsk-4v3kbc review
@@ -173,7 +172,7 @@ pub fn run() -> std::io::Result<()> {
             // a Tick, exactly the old `accept()` behaviour: an idle daemon with
             // no seats, no answers and no pending replace stays untouched
             // (tuiui-dev 13139, and idle_guard_tests stays green).
-            if core.has_pending_answers() || replacer.job.is_some() {
+            if core.has_pending_answers() || core.replacement_running() {
                 Some(crate::rebind::ACCEPT_TICK_PENDING_MS)
             } else if core.seat_watch_needs_tick() || core.apphost_replace_pending() {
                 // The seat watch (tsk-cednkh) and the deferred apphost replace
@@ -193,10 +192,7 @@ pub fn run() -> std::io::Result<()> {
                 // only does work when another-build server is up; the pump is a
                 // no-op otherwise (and after a successful swap the host reports
                 // the current build, so the pending state clears).
-                if replacer.step(&mut core) {
-                    core.restore_windows_from_host();
-                    core.check_apphost_compat();
-                }
+                step_replacement(&mut core);
                 core.sync_app_meta();
                 if core.shutdown_requested() {
                     break;
@@ -223,7 +219,7 @@ pub fn run() -> std::io::Result<()> {
             // not bounce the client that is attaching now.
             core.clear_quit();
             attached.store(true, Ordering::SeqCst);
-            serve_client(&mut core, &mut comp, &mut replacer, stream, &ctl, &ctl_queue);
+            serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue);
             attached.store(false, Ordering::SeqCst);
             // A CLI that saw us attached skipped its wake poke; apply anything
             // it queued now rather than waiting for the next connection.
@@ -245,7 +241,10 @@ pub fn run() -> std::io::Result<()> {
     }
     if !reloading {
         core.shutdown(); // full stop: kills apps + tells the apphost to exit
-        replacer.stop();
+        // An app server the running job still brings up must not outlive us.
+        if let Some(Replaced::Up(mut host)) = core.wait_for_replacement(Duration::from_secs(12)) {
+            host.shutdown_host();
+        }
     } else {
         crate::dbg_log("daemon: reload — exiting to restart, apphost preserved");
     }
@@ -358,123 +357,49 @@ fn bring_up(path: &std::path::Path) -> std::io::Result<crate::apphost::RemoteApp
     crate::apphost::RemoteAppHost::connect(path)
 }
 
-/// What a [`Replacer`] job ended with.
-enum Replaced {
-    /// The old server is busy or alive: keep it.
-    Kept,
-    /// The replacement is up.
-    Up(Box<crate::apphost::RemoteAppHost>),
-    /// The old server is gone and nothing replaced it yet.
-    Failed(std::io::Error),
-}
-
-/// tsk-b7wpsh item 4: the DEFERRED replace. `ensure_apphost` replaces an idle
-/// old-build app server at startup; this covers one that was BUSY then. At the
-/// first moment it owns no running app, ask it to exit and bring up the current
-/// build, so nobody has to run `tuiui kill` by hand. Nothing is ever closed:
-/// the app server decides again, under its own lock, when the request arrives.
+/// tsk-b7wpsh item 4: one non-blocking step of the DEFERRED replace.
+/// `ensure_apphost` replaces an idle old-build app server at startup; this
+/// covers one that was BUSY then. At the first moment it owns no running app,
+/// ask it to exit and bring up the current build, so nobody has to run
+/// `tuiui kill` by hand. Nothing is ever closed: the app server decides again,
+/// under its own lock, when the request arrives.
 ///
 /// Asking, starting and connecting can each wait for seconds, so they run on
-/// one worker thread at a time and the daemon's loop only looks at the result.
-#[derive(Default)]
-struct Replacer {
-    job: Option<mpsc::Receiver<Replaced>>,
-    /// The old server has exited and no replacement is connected yet: the next
-    /// job skips the request, which only a dead connection would get.
-    owed: bool,
-}
-
-impl Replacer {
-    fn start(&mut self, work: impl FnOnce() -> Replaced + Send + 'static) {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(work());
-        });
-        self.job = Some(rx);
+/// one worker thread at a time and the session picks up the result.
+fn step_replacement(core: &mut SessionCore) {
+    core.poll_replacement();
+    if core.replacement_running() || !core.apphost_replace_pending() || !core.replace_backoff_elapsed() {
+        return;
     }
-
-    /// One non-blocking step. Returns true when it swapped the app server (the
-    /// caller then runs the post-connect steps again).
-    fn step(&mut self, core: &mut SessionCore) -> bool {
-        if let Some(job) = &self.job {
-            let done = match job.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return false,
-                Err(mpsc::TryRecvError::Disconnected) => Replaced::Failed(std::io::Error::other("the worker stopped")),
-                Ok(done) => done,
-            };
-            self.job = None;
-            return self.finish_job(core, done);
-        }
-        if !core.apphost_replace_pending() || !core.replace_backoff_elapsed() {
-            return false;
-        }
-        let path = crate::protocol::apphost_socket_path();
-        if self.owed {
-            core.note_replace_request();
-            self.start(move || bring_up_job(&path));
-            return false;
-        }
-        let should_ask = {
-            let host = core.apphost_mut();
-            // Another build? A host that reports no build (in-process, or an app
-            // server too old to say) is not one the daemon can replace. Only a
-            // server that declares protocol v11+ knows `ReplaceIfIdle`: the floor
-            // is fixed, not `PROTO_VERSION`. With a running app, close nothing.
-            host.build_version().is_some_and(|b| b != crate::VERSION)
-                && host.proto_version() >= crate::apphost::proto::REPLACE_IF_IDLE_PROTO
-                && !host.list().iter().any(|id| host.is_alive(*id))
-        };
-        if !should_ask {
-            return false;
-        }
-        // Reap finished seats before asking, so an exit since the last pass is
-        // handled once: `set_apphost` closes windows without `handle_seat_exit`.
-        core.reap_dead();
-        core.note_replace_request();
-        let Some(answer) = core.apphost_mut().ask_replace_if_idle() else { return false };
-        self.start(move || {
-            if !old_server_exited(&answer, &path) {
-                return Replaced::Kept;
-            }
-            wait_for_socket_gone(&path);
-            bring_up_job(&path)
-        });
-        false
+    let path = crate::protocol::apphost_socket_path();
+    if core.replacement_owed() {
+        core.start_replacement(move || bring_up_job(&path));
+        return;
     }
-
-    fn finish_job(&mut self, core: &mut SessionCore, done: Replaced) -> bool {
-        // The job may have taken longer than the backoff; start it from here.
-        core.note_replace_request();
-        match done {
-            Replaced::Kept => false,
-            Replaced::Failed(e) => {
-                self.owed = true;
-                crate::dbg_log(&format!("daemon: no app server after the replace yet: {e}; trying again"));
-                false
-            }
-            Replaced::Up(remote) => {
-                self.owed = false;
-                core.set_apphost(remote);
-                core.clear_replace_state();
-                // The new server may STILL be another build (the service can run
-                // a different binary): it is kept, and the log says so.
-                crate::dbg_log(&match core.apphost_build_version().as_deref() {
-                    Some(b) if b == crate::VERSION => "daemon: the old app server was replaced with the current build".to_string(),
-                    Some(b) => format!("daemon: kept an app server of another build ({b}); Settings shows it is on the older version"),
-                    None => "daemon: kept an app server that reports no build".to_string(),
-                });
-                true
-            }
-        }
+    let should_ask = {
+        let host = core.apphost_mut();
+        // Another build? A host that reports no build (in-process, or an app
+        // server too old to say) is not one the daemon can replace. Only a
+        // server that declares protocol v11+ knows `ReplaceIfIdle`: the floor
+        // is fixed, not `PROTO_VERSION`. With a running app, close nothing.
+        host.build_version().is_some_and(|b| b != crate::VERSION)
+            && host.proto_version() >= crate::apphost::proto::REPLACE_IF_IDLE_PROTO
+            && !host.list().iter().any(|id| host.is_alive(*id))
+    };
+    if !should_ask {
+        return;
     }
-
-    /// The daemon is stopping for good: an app server the running job still
-    /// brings up must not outlive it.
-    fn stop(self) {
-        if let Some(Replaced::Up(mut remote)) = self.job.and_then(|j| j.recv_timeout(Duration::from_secs(12)).ok()) {
-            remote.shutdown_apphost();
+    // Reap finished seats before asking, so an exit since the last pass is
+    // handled once: `set_apphost` closes windows without `handle_seat_exit`.
+    core.reap_dead();
+    let Some(answer) = core.apphost_mut().ask_replace_if_idle() else { return };
+    core.start_replacement(move || {
+        if !old_server_exited(&answer, &path) {
+            return Replaced::Kept;
         }
-    }
+        wait_for_socket_gone(&path);
+        bring_up_job(&path)
+    });
 }
 
 fn bring_up_job(path: &std::path::Path) -> Replaced {
@@ -541,7 +466,6 @@ fn socket_accepts(path: &std::path::Path) -> bool {
 fn serve_client(
     core: &mut SessionCore,
     comp: &mut Compositor,
-    replacer: &mut Replacer,
     stream: UnixStream,
     ctl: &Arc<AtomicU8>,
     ctl_queue: &CtlQueue,
@@ -620,10 +544,7 @@ fn serve_client(
         // tsk-b7wpsh item 4: deferred replace. If the app server is on another
         // build and is now idle (it was busy when the daemon connected), replace
         // it with the current build at this first idle moment; nothing is closed.
-        if replacer.step(core) {
-            core.restore_windows_from_host();
-            core.check_apphost_compat();
-        }
+        step_replacement(core);
         core.pump_app_events();
         core.sync_app_titles();
         core.refresh_app_graphics();
