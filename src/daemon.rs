@@ -422,7 +422,7 @@ fn ensure_apphost(starting: &Mutex<Starting>) -> std::io::Result<(crate::apphost
         if exited {
             crate::dbg_log("daemon: app server of another build exited while idle; bringing up the current build");
             wait_for_socket_gone(&path);
-            return bring_up(&path, starting).map(|r| (r, true));
+            return bring_up(&path, || Starting::by_service(starting), || Starting::spawn(starting)).map(|r| (r, true));
         }
     }
     Ok((remote, false))
@@ -458,9 +458,13 @@ fn old_server_exited(answer: &mpsc::Receiver<bool>, path: &std::path::Path) -> b
 /// it is. The per-user service goes first, so its app server owns the apps;
 /// without one, or if it brings nothing up, start one directly. This can wait
 /// for many seconds: never call it from the render loop.
-fn bring_up(path: &std::path::Path, starting: &Mutex<Starting>) -> std::io::Result<crate::apphost::RemoteAppHost> {
-    if !socket_accepts(path) && (!Starting::by_service(starting) || !wait_for_socket(path)) {
-        Starting::spawn(starting)?;
+fn bring_up(
+    path: &std::path::Path,
+    by_service: impl Fn() -> bool,
+    spawn: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<crate::apphost::RemoteAppHost> {
+    if !socket_accepts(path) && (!by_service() || !wait_for_socket(path)) {
+        spawn()?;
         wait_for_socket(path);
     }
     crate::apphost::RemoteAppHost::connect(path)
@@ -512,10 +516,9 @@ fn step_replacement(core: &mut SessionCore) {
 }
 
 fn bring_up_job(path: &std::path::Path) -> Replaced {
-    let starting = Mutex::new(Starting::default());
-    let up = bring_up(path, &starting);
-    starting.into_inner().unwrap_or_else(|e| e.into_inner()).children.into_iter().for_each(reap);
-    match up {
+    let by_service = || crate::protocol::is_default_instance() && crate::service::ensure_started();
+    // Collected at once: a dead one must not stay for as long as this waits.
+    match bring_up(path, by_service, || spawn_apphost().map(reap)) {
         Ok(remote) => Replaced::Up(Box::new(remote)),
         Err(e) => Replaced::Failed(e),
     }
