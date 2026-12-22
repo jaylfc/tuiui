@@ -228,7 +228,10 @@ impl RebindListener {
             }
             match listener.accept() {
                 // macOS hands the listener's non-blocking flag to the stream.
-                Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => return AcceptOutcome::Client(stream),
+                Ok((stream, _)) => match stream.set_nonblocking(false) {
+                    Ok(()) => return AcceptOutcome::Client(stream),
+                    Err(e) => crate::dbg_log(&format!("{}: dropped a new connection: {e}", self.name)),
+                },
                 Err(e) if e.kind() != ErrorKind::WouldBlock => {
                     // Out of descriptors, say: the peer stays queued, so do not spin.
                     std::thread::sleep(Duration::from_millis(50));

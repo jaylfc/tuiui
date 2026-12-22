@@ -18,7 +18,7 @@ Clippy is currently warning-clean — keep it that way.
 
 ## Versioning & release channels
 
-`Cargo.toml` carries the semver version (currently 0.3.1); update `CHANGELOG.md`
+`Cargo.toml` carries the semver version (currently 0.3.3); update `CHANGELOG.md`
 in the same commit as user-visible changes (roll `[Unreleased]` into a new
 `[x.y.z]` heading).
 
@@ -117,6 +117,8 @@ real terminal              composites frames, routes input    survives UI reload
   Never block the render loop on the network — see the poller's separate
   thread for slow probes.
 - **Logging**: `crate::dbg_log` (always on, `~/tuiui-debug.log`, 4MB cap).
+  Never log typed text, launch arguments or an environment. A `ClientMsg` goes
+  in as `ClientMsg::log_form`, which shows content only for listed variants.
   Log every external effect (ssh, scp, installs, spawns) with enough detail
   to debug from the log alone; users paste it via the in-app Logs viewer.
 - **Geometry/hit-testing**: render and hit-test must share the same rect

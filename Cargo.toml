@@ -1,6 +1,6 @@
 [package]
 name = "tuiui"
-version = "0.3.1"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"

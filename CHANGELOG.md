@@ -9,6 +9,57 @@ carry user-visible feature work and the occasional breaking config change.
 ### Changed
 - **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`. Limitations: the app server still looks at every app 60 times a second; that is a separate change.
 
+### Fixed
+- **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
+  - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
+  - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.
+  - **Upgrade:** `tuiui reload` after the update; your apps keep running. If that one reload has no effect, run it again. **Rollback:** reinstall the previous version, nothing is stored.
+
+## [0.3.3] - 2026-12-22
+
+A security fix for the debug log. Please update.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **Did you ever type a password into "Add Remote…" (host-name menu → Systems)?** Then it was in `~/tuiui-debug.log`. Change that password if other people can log in to that machine, or if you gave the log to someone or have it in a backup.
+- **The debug log is emptied once**, at the first start of this version, together with the record of this update. Copies of it elsewhere are not touched.
+- Roll back by reinstalling 0.3.2 over the binary you run (`command -v tuiui`), then `tuiui reload`. It writes such lines again; the next update empties the log again.
+- **More than one tuiui running for your account** (`--instance`)? Update reloads one of them. Run `tuiui --instance <dir> reload` for each other one too: until then it still writes what you type into its forms to the same log.
+- **Tested for this release:** the automatic tests on Linux and macOS, with every form, a key, launch arguments, an `--answer` rule and `tuiui send`. **Not tested:** the update button in Settings.
+
+### Security
+- **The debug log no longer holds what you type, and only you can read it.**
+  - **What was wrong:** all earlier versions with that form wrote each character typed into a form of tuiui to `~/tuiui-debug.log`, also the SSH password in "Add Remote…". They also wrote the arguments of `tuiui launch`, of apps you start and of `places_command`, and the texts of `--answer` rules, which can hold a token. The file was created with the usual file rights, so on many systems other accounts can read it, and the Logs window has a key to copy it. Keys typed into your apps were not logged.
+  - **Now:** the log names the message and leaves its content out, unless that content is known to be harmless. The file is readable for you alone.
+  - **Upgrade:** nothing to do, see the notes above. **Rollback:** see above.
+  - **Limitations:** the log still holds names, folders, host names and the program an app was started with, so look through it before you give it to someone.
+
+## [0.3.2] - 2026-12-22
+
+For programs that work with tuiui: a live list of your running apps that also names the coding tool in each terminal. The desktop itself looks and works as before.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **The app server you are running keeps its older code** as long as apps run in it; it is replaced on its own once it is idle, and nobody has to end a session for that. The live list works with it. Until then each look of `tuiui ps --watch` adds a line to `~/tuiui-debug.log`.
+- Roll back by reinstalling 0.3.1 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.3.1 cannot read.
+- **Tested for this release:** the automatic tests on Linux and macOS, with stand-ins for the tools. By hand on Linux, `claude`, `grok`, `kilo` and `agy` typed into a shell were each named; the matching of names was made stricter after that and checked against their command lines only. **Not tested:** the other ten tools, real tools on macOS, and the update button in Settings.
+
+### Added
+- **`tuiui ps --watch --json`: the app list as a live stream.** Why: a program that shows your running sessions somewhere else had to ask again and again. What: it prints every app, then one JSON line for each change (new, changed, gone), and says so when the app server ends. How: run `tuiui ps --watch --json`; the lines are described in `docs/protocol.md`. They leave out an app's launch arguments, which can hold a password or token; `tuiui ps --json` still has them. It is a command for scripts, so there is no key or setting for it.
+- **`tuiui ps --json` names the coding tool in each terminal, also one you typed into a shell yourself.** New fields: `tool` (14 known tools, else `null`), `tool_pid`, `tool_started`, `tool_cwd` (the tool's own folder) and `started`.
+  - **How it knows:** it asks the system which program is in front in that terminal, also under `node`, `python` or a wrapper script. It never reads the screen.
+  - **New state `paused`:** a tool stopped with `Ctrl+Z` keeps its name and is `paused` until you type `fg`. `tuiui wait <app> --for paused` waits for it.
+  - **Upgrade:** nothing to restart, it works with the app server you are running. An app server started by an older version writes a line to `~/tuiui-debug.log` for every look of `ps --watch` (about 5 MB a day, and the log is emptied at 4 MB); that ends when it is next started anew. A script that lists every possible `state` should accept `paused`.
+  - **Rollback:** reinstall the previous version; the fields and `--watch` are gone, nothing is stored.
+  - **Limitations:** not seen are tools on another machine or in a container the terminal is connected to, inside `tmux` or `screen`, in the background, or under another name. Another program with exactly a tool's name, such as Debian's `pi`, is taken for the tool. The state is known for Claude Code only; other tools are `unknown` while they run.
+
+### Changed
+- **Titles, labels and names in `tuiui ps --json` end after 1 KB.** A program can set a title of any length, and each change of it is printed again. Nothing to set; rollback: reinstall the previous version.
+- **`state` in `tuiui ps --json` and `tuiui wait` belongs to the tool in front.** With another coding tool in front of a Claude Code session in the same terminal it is now `unknown`; it was the state of that Claude session.
+
+### Fixed
+- **A session file left behind by an earlier Claude Code no longer gives its state or name to another program (Linux).** After a crash the file stays, and the system can give its process number to something else. tuiui now also compares the start time. Nothing to set; rollback: reinstall the previous version. On macOS only the process number is compared, as before.
+
 ## [0.3.1] - 2026-12-22
 
 A fix release: the five steps that 0.3.0 asked you to do by hand are gone, and an app that hangs no longer freezes the others.
