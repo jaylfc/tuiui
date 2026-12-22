@@ -688,7 +688,7 @@ no desktop mode yet.
 `<app>` is an id or the exact launch name (`launch_name` in `tuiui ps --json`).
 Unlike other commands the bridge takes no current title and no prefix: when the
 granted app is not there, a carrier that connects again gets exit 1, not another
-app. Prefer the name: ids start from 1 again after an app server restart. The first stdout line is
+app. Several running apps with that launch name are refused with exit 2. Prefer the name: ids start from 1 again after an app server restart. The first stdout line is
 the `Roster`, cut to that app, with the apphost's `proto` and `build`. The bridge sends
 `Watch` for the app itself. It needs apphost protocol v3 or newer.
 
@@ -700,7 +700,7 @@ the `Roster`, cut to that app, with the apphost's `proto` and `build`. The bridg
 | `ListApps` | passed (reply cut to the app) | same |
 | `ReadText` | the app only (apphost v4+) | same |
 | `Input` | the app only, at most 192 KiB + 12 bytes | dropped |
-| `Resize` | the app only, 2..=1000 cols, 1..=500 rows | dropped |
+| `Resize` | the app only, 2..=500 cols, 1..=200 rows, at most 50000 cells | dropped |
 | `Scroll` | the app only, `lines` clamped to +-10000 | dropped |
 | `Spawn`, `Kill`, `Respawn`, `SetMeta`, `ReplaceIfIdle`, `Shutdown` | dropped | dropped |
 
@@ -726,16 +726,23 @@ does not place is still carried, since it can be placed again and is not
 resent. Carried blobs are limited to 64 MiB of base64; over that, unplaced ones
 are dropped first, oldest first, and are lost to this connection. Other events
 queue in order. While more than 64 requests are unanswered, or more than 64
-non-frame events wait, stdin is left unread.
+non-frame events wait, stdin is left unread. Requests that get no reply are
+limited too: after 64 of them, and after every `Resize`, the bridge sends a
+`ListApps` of its own and reads stdin again when it is answered (that answer is
+not passed on). So a far end that floods only waits for itself.
 
 **End:**
 
-- Stdin EOF, or stdout closed: detach, exit 0. Nothing is stopped.
+- Stdin EOF, stdout closed, or `SIGTERM`, `SIGHUP` or `SIGINT`: detach, exit 0.
+  Nothing is stopped.
 - The app exits: `Gone` is written, exit 0.
 - The apphost closes, or a write to it fails: the queue is written, a message
   goes to stderr, exit 1.
 - After the app or apphost is gone, stdout gets 10 seconds to take the rest.
-- On detach, a size the remote changed is put back, unless the app now has a
-  size the remote never asked for. A signal skips this.
+- On detach, a size the remote changed is put back, unless the newest frame has
+  a size the remote never asked for. This is best effort: the apphost does not
+  confirm it, a resize by another client that no frame has shown yet is
+  overwritten, and after `SIGKILL` nothing is put back. The scroll position
+  stays as the remote left it.
 - Exit codes before attaching are those of `tuiui view`: 1 for no apphost, a
   busy or old one, or an unknown app; 2 for a usage error or an ambiguous name.

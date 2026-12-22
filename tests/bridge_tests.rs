@@ -459,3 +459,104 @@ fn a_closed_app_server_ends_the_bridge_with_exit_1() {
     let gone = br.lines.try_iter().any(|l| l.starts_with("{\"Gone\""));
     assert!((code == Some(1) && err.contains("connection closed")) || (code == Some(0) && gone), "{code:?} {err}");
 }
+
+/// Asked to stop by a signal, the bridge leaves like after a closed stdin.
+#[test]
+fn a_signal_to_stop_puts_the_size_back() {
+    let env = Env::new("sig");
+    let a = env.launch("aaa", "echo ready-A; exec cat", "ready-A");
+    let was = env.settled("aaa");
+    for signal in ["-TERM", "-HUP", "-INT"] {
+        let mut br = Bridge::start(&env, &["--app", "aaa"]);
+        br.expect("a frame", is_frame);
+        br.send(&HostReq::Resize { app: a, cols: 41, rows: 11 });
+        br.expect("a resized frame", |e| matches!(e, HostEvt::Frame { grid, .. } if grid.width() == 41 && grid.height() == 11));
+        let pid = br.child.id().to_string();
+        assert!(Command::new("kill").args([signal, &pid]).status().unwrap().success());
+        let (code, err) = br.wait_exit();
+        assert_eq!(code, Some(0), "{signal}: {err}");
+        poll("the old size", || {
+            let now = env.row("aaa")?;
+            (now["cols"] == was["cols"] && now["rows"] == was["rows"] && now["alive"] == true).then_some(())
+        });
+    }
+}
+
+/// A far end that sends as fast as it can: other apps stay usable, and the
+/// bridge still detaches and puts the size back.
+#[test]
+fn a_flood_of_requests_leaves_the_other_apps_usable() {
+    let env = Env::new("flood");
+    let a = env.launch("aaa", "echo ready-A; exec cat", "ready-A");
+    let b = env.launch("bbb", "echo ready-B; exec cat", "ready-B");
+    let was = env.settled("aaa");
+    let mut br = Bridge::start(&env, &["--app", "aaa"]);
+    br.expect("a frame", is_frame);
+    let mut w = br.stdin.take().unwrap();
+    let flood = {
+        let lines: String = [
+            HostReq::Resize { app: a, cols: 500, rows: 100 },
+            HostReq::Scroll { app: a, lines: 10_000 },
+            HostReq::Input { app: a, bytes: b"x\n".to_vec(), req_id: 0 },
+            HostReq::Watch { apps: vec![b] },
+            HostReq::Resize { app: a, cols: 2, rows: 1 },
+        ]
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap() + "\n")
+        .collect();
+        std::thread::spawn(move || while w.write_all(lines.as_bytes()).is_ok() {})
+    };
+    for n in 0..5 {
+        let word = format!("still-here-{n}");
+        assert!(env.run(&["send", "bbb", "--enter", &word]).status.success());
+        poll("the other app to read", || env.text(b).contains(&word).then_some(()));
+    }
+    // Stopped in the middle of it: what still waits in the pipe is not sent.
+    assert!(Command::new("kill").arg(br.child.id().to_string()).status().unwrap().success());
+    let (code, err) = br.wait_exit();
+    flood.join().unwrap();
+    assert_eq!(code, Some(0), "{err}");
+    poll("the old size", || {
+        let now = env.row("aaa")?;
+        (now["cols"] == was["cols"] && now["rows"] == was["rows"] && now["alive"] == true).then_some(())
+    });
+}
+
+/// An app server that does not get round to the requests has only a few of them
+/// waiting, however many the far end sends.
+#[test]
+fn a_busy_app_server_gets_few_requests_at_once() {
+    let env = Env::empty("busy");
+    let l = std::os::unix::net::UnixListener::bind(env.root.join("inst").join("apphost.sock")).unwrap();
+    let mut br = Bridge::start(&env, &["--app", "7"]);
+    let (mut s, _) = l.accept().unwrap();
+    let mut got = BufReader::new(s.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<HostReq>(&l.unwrap()).unwrap());
+    let mut say = |evt: &HostEvt| writeln!(s, "{}", serde_json::to_string(evt).unwrap()).unwrap();
+    let roster = r#"{"Roster":{"apps":[{"app":7,"meta":[],"pid":null}],"proto":12}}"#;
+    say(&serde_json::from_str(roster).unwrap());
+    assert!(matches!(got.next(), Some(HostReq::Watch { .. })));
+    say(&HostEvt::Frame {
+        app: 7, grid: tuiui::buffer::CellBuffer::new(80, 24), placements: vec![], images: vec![], alive: true,
+        mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
+    });
+    br.expect("the frame", is_frame);
+
+    let mut w = br.stdin.take().unwrap();
+    let line = serde_json::to_string(&HostReq::Scroll { app: 7, lines: 1 }).unwrap() + "\n";
+    std::thread::spawn(move || while w.write_all(line.as_bytes()).is_ok() {});
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || got.for_each(|r| tx.send(r).unwrap_or(())));
+    for round in 0..3 {
+        let mut n = 0;
+        loop {
+            match rx.recv_timeout(DEADLINE).expect("a request") {
+                HostReq::Scroll { .. } => n += 1,
+                HostReq::ListApps => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(n <= 64, "round {round}: {n} requests");
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "round {round}: it waits for the answer");
+        say(&HostEvt::AppList { apps: vec![] });
+    }
+}

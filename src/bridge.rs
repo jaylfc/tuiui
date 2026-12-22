@@ -15,16 +15,19 @@
 use crate::apphost::proto::{recv, send, HostEvt, HostReq, ImgBlob, INPUT_REPLY_PROTO};
 use crate::protocol::{read_line_capped, MAX_HOST_LINE};
 use crate::target::{resolve_app, AppRef, TargetError};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Largest grid a remote `Resize` may ask for. The process that resizes also
-/// hosts every other app, and a huge grid would exhaust its memory.
-const MAX_COLS: i32 = 1000;
-const MAX_ROWS: i32 = 500;
+/// Largest grid a remote `Resize` may ask for: more than a full 4K screen
+/// shows. The process that resizes also hosts every other app and copies the
+/// grid many times a second: one of 1000x500 made typing in the others take
+/// seconds.
+const MAX_COLS: i32 = 500;
+const MAX_ROWS: i32 = 200;
+const MAX_CELLS: i32 = 50_000;
 /// Longest `Input`: a full paste with its markers.
 const MAX_INPUT_BYTES: usize = crate::paste::MAX_PASTE_BYTES + 12;
 /// Largest scroll step either way (the emulator keeps 10k lines).
@@ -33,8 +36,6 @@ const MAX_SCROLL: i32 = 10_000;
 const MAX_WAITING: usize = 64;
 /// Most base64 image bytes carried over from replaced frames.
 const MAX_CARRIED_IMAGE_BYTES: usize = 64 << 20;
-/// Distinct remote sizes remembered for [`restore_size`].
-const MAX_ASKED: usize = 16;
 /// How long the apphost has to answer while attaching.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long stdout has to take what is queued once the app or apphost is gone.
@@ -71,9 +72,13 @@ pub fn parse_args(args: &[String]) -> Result<BridgeOpts, String> {
 
 /// The app a target grants. Whoever starts the bridge again after a lost link
 /// must not reach another app because the granted one is down, so only an id or
-/// the exact launch name counts.
+/// the exact launch name counts. Several running apps with that name are
+/// ambiguous: the current name, which an app can set itself, decides nothing.
 fn granted_app(target: &str, mut apps: Vec<AppRef>) -> Result<u64, TargetError> {
     apps.retain(|a| a.launch_name == target);
+    for a in &mut apps {
+        a.name.clone_from(&a.launch_name);
+    }
     resolve_app(target, &apps)
 }
 
@@ -91,7 +96,10 @@ fn filter_request(mut req: HostReq, app: u64, read_only: bool) -> Option<HostReq
         HostReq::ReadText { app: a, .. } => *a == app,
         HostReq::Input { app: a, bytes, .. } => control(*a) && bytes.len() <= MAX_INPUT_BYTES,
         HostReq::Resize { app: a, cols, rows } => {
-            control(*a) && (2..=MAX_COLS).contains(cols) && (1..=MAX_ROWS).contains(rows)
+            control(*a)
+                && (2..=MAX_COLS).contains(cols)
+                && (1..=MAX_ROWS).contains(rows)
+                && *cols * *rows <= MAX_CELLS
         }
         // Scrolling moves the view everyone shares, so it is control.
         HostReq::Scroll { app: a, lines } => {
@@ -221,11 +229,14 @@ fn carry(old: HostEvt, new: &mut HostEvt) {
     *images = carried;
 }
 
-/// The size to put back on detach: the one seen before the remote resized,
-/// unless the app now has a size the remote never asked for (someone else
-/// changed it). A newest frame still at the original size may only be lagging
-/// behind the remote's last `Resize`, so that restores too.
-fn restore_size(original: (i32, i32), asked: &[(i32, i32)], newest: (i32, i32)) -> Option<(i32, i32)> {
+/// The size to put back on detach: `original`, the one seen before the remote
+/// resized, or `None` to leave the app as it is. It is left alone when the
+/// remote changed nothing, and when the newest frame has a size the remote
+/// never asked for (someone else changed it). A newest frame that still shows
+/// `original` may lag behind the remote's last `Resize`, so `original` is sent
+/// then as well. Best effort: a resize by someone else that no frame has shown
+/// yet is overwritten.
+fn restore_size(original: (i32, i32), asked: &HashSet<(i32, i32)>, newest: (i32, i32)) -> Option<(i32, i32)> {
     let changed = asked.iter().any(|a| *a != original);
     (changed && (newest == original || asked.contains(&newest))).then_some(original)
 }
@@ -238,8 +249,14 @@ struct State {
     /// newest frame.
     original: Option<(i32, i32)>,
     newest: (i32, i32),
-    /// Sizes the remote asked for, most recent last.
-    asked: Vec<(i32, i32)>,
+    /// Every size the remote asked for; [`filter_request`] bounds how many
+    /// there can be.
+    asked: HashSet<(i32, i32)>,
+    /// Weight of the requests without a reply since the last check. See
+    /// [`State::forward`].
+    unchecked: usize,
+    /// For each `ListApps` the apphost still has to answer: is it a check?
+    lists: VecDeque<bool>,
     /// Nothing more will be queued (the app or the apphost is gone).
     closed: bool,
 }
@@ -251,6 +268,10 @@ impl State {
             return;
         }
         let Some(evt) = filter_event(evt, app) else { return };
+        // Answers come in the order of the requests; the remote sees only its own.
+        if matches!(evt, HostEvt::AppList { .. }) && self.lists.pop_front() == Some(true) {
+            return;
+        }
         match &evt {
             HostEvt::Frame { grid, .. } => {
                 self.newest = (grid.width(), grid.height());
@@ -264,12 +285,46 @@ impl State {
         self.outbox.push(evt);
     }
 
-    fn ask(&mut self, size: (i32, i32)) {
-        self.asked.retain(|a| *a != size);
-        self.asked.push(size);
-        if self.asked.len() > MAX_ASKED {
-            self.asked.remove(0);
+    /// Note a request about to be forwarded. `true`: a check must follow it.
+    ///
+    /// The apphost queues what a connection sends without a limit, and applies
+    /// it under the lock every app shares. Requests that get a reply are
+    /// limited by [`Outbox::is_full`]. For the others the bridge now and then
+    /// sends a `ListApps` of its own, the check, and leaves stdin unread until
+    /// the answer shows that the apphost has caught up. A `Resize` rebuilds the
+    /// whole grid, so each one is checked.
+    fn forward(&mut self, req: &HostReq) -> bool {
+        self.unchecked += match req {
+            HostReq::ListApps => {
+                self.lists.push_back(false);
+                self.outbox.expect_reply();
+                0
+            }
+            HostReq::ReadText { .. } => {
+                self.outbox.expect_reply();
+                0
+            }
+            HostReq::Input { req_id, .. } if *req_id != 0 => {
+                self.outbox.expect_reply();
+                0
+            }
+            HostReq::Resize { cols, rows, .. } => {
+                self.asked.insert((*cols, *rows));
+                MAX_WAITING
+            }
+            _ => 1,
+        };
+        let check = self.unchecked >= MAX_WAITING;
+        if check {
+            self.unchecked = 0;
+            self.lists.push_back(true);
         }
+        check
+    }
+
+    /// Whether stdin should be left unread.
+    fn is_full(&self) -> bool {
+        self.outbox.is_full() || self.lists.contains(&true)
     }
 }
 
@@ -291,7 +346,7 @@ impl Shared {
 
 /// Why the bridge is ending.
 enum End {
-    /// Stdin ended, or stdout is closed.
+    /// Stdin ended, stdout is closed, or a signal asked the bridge to stop.
     Detach,
     /// The app exited; `Gone` is queued.
     Gone,
@@ -395,6 +450,10 @@ fn read_apphost(mut r: BufReader<UnixStream>, shared: &Shared, app: u64, end: &m
     loop {
         let evt = recv::<HostEvt, _>(&mut r);
         let mut st = shared.lock();
+        if st.closed {
+            // `read_stdin` found the connection broken and has said so.
+            return;
+        }
         let why = match evt {
             Ok(Some(evt)) => {
                 st.admit(evt, app);
@@ -457,7 +516,7 @@ fn read_stdin(
     loop {
         {
             let mut st = shared.lock();
-            while st.outbox.is_full() && !st.closed {
+            while st.is_full() && !st.closed {
                 st = shared.wait(st);
             }
         }
@@ -490,26 +549,53 @@ fn read_stdin(
             }
             continue;
         };
-        {
-            let mut st = shared.lock();
-            match &req {
-                HostReq::ReadText { .. } | HostReq::ListApps => st.outbox.expect_reply(),
-                HostReq::Input { req_id, .. } if *req_id != 0 => st.outbox.expect_reply(),
-                HostReq::Resize { cols, rows, .. } => st.ask((*cols, *rows)),
-                _ => {}
-            }
-        }
+        let check = shared.lock().forward(&req);
         let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(w) = w.as_mut() else { return };
+        let sent = send(w, &req).and_then(|()| if check { send(w, &HostReq::ListApps) } else { Ok(()) });
         // A failed write can leave half a line on the socket: it is unusable.
-        if send(w, &req).is_err() {
-            shared.lock().closed = true;
+        if sent.is_err() {
+            let mut st = shared.lock();
+            if !std::mem::replace(&mut st.closed, true) {
+                // Under the lock, as in `read_apphost`.
+                let _ = end.send(End::Closed);
+            }
             shared.changed.notify_all();
-            let _ = end.send(End::Closed);
             return;
         }
     }
     let _ = end.send(End::Detach);
+}
+
+/// Make the signals that ask a process to stop end the bridge like a closed
+/// stdin does, so the size is put back. Call it before other threads start:
+/// they inherit the mask, and only the waiting thread gets the signal. A second
+/// signal ends the process at once.
+fn detach_on_signal(end: mpsc::Sender<End>) {
+    // SAFETY: `set` is initialised by `sigemptyset` before any other use, and
+    // the calls only read or write it and `got`.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let wait = || {
+            let mut got = 0;
+            // SAFETY: as above.
+            unsafe { libc::sigwait(&set, &mut got) == 0 }
+        };
+        if wait() {
+            let _ = end.send(End::Detach);
+        }
+        if wait() {
+            std::process::exit(1);
+        }
+    });
 }
 
 /// Run the bridge. Returns the process exit code. The caller must exit with
@@ -535,6 +621,7 @@ pub fn run(opts: BridgeOpts) -> std::io::Result<i32> {
     let shared = Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new() });
     let writer = Arc::new(Mutex::new(Some(w)));
     let (end, ends) = mpsc::channel();
+    detach_on_signal(end.clone());
     if gone {
         let _ = end.send(End::Gone);
     } else {
@@ -698,11 +785,11 @@ mod tests {
     #[test]
     fn request_filter_bounds_the_numbers_it_forwards() {
         let pass = |r| filter_request(r, 1, false);
-        for (cols, rows) in [(1, 10), (0, 10), (10, 0), (-1, 10), (MAX_COLS + 1, 10), (10, MAX_ROWS + 1), (i32::MAX, i32::MAX), (65537, 24)] {
+        for (cols, rows) in [(1, 10), (0, 10), (10, 0), (-1, 10), (MAX_COLS + 1, 10), (10, MAX_ROWS + 1), (i32::MAX, i32::MAX), (65537, 24), (MAX_COLS, MAX_ROWS)] {
             assert!(pass(HostReq::Resize { app: 1, cols, rows }).is_none(), "resize {cols}x{rows}");
         }
         assert!(pass(HostReq::Resize { app: 1, cols: 2, rows: 1 }).is_some());
-        assert!(pass(HostReq::Resize { app: 1, cols: MAX_COLS, rows: MAX_ROWS }).is_some());
+        assert!(pass(HostReq::Resize { app: 1, cols: MAX_COLS, rows: 100 }).is_some());
         for (asked, sent) in [(i32::MAX, MAX_SCROLL), (i32::MIN, -MAX_SCROLL), (-3, -3)] {
             match pass(HostReq::Scroll { app: 1, lines: asked }) {
                 Some(HostReq::Scroll { lines, .. }) => assert_eq!(lines, sent),
@@ -720,9 +807,13 @@ mod tests {
     }
 
     fn frame(app: u64, mark: &str, images: &[(u32, &str)], bells: u32, clip: Option<&str>) -> HostEvt {
+        sized_frame(app, (2, 1), mark, images, bells, clip)
+    }
+
+    fn sized_frame(app: u64, size: (i32, i32), mark: &str, images: &[(u32, &str)], bells: u32, clip: Option<&str>) -> HostEvt {
         HostEvt::Frame {
             app,
-            grid: CellBuffer::new(2, 1),
+            grid: CellBuffer::new(size.0, size.1),
             placements: vec![],
             images: images.iter().map(|(i, d)| ImgBlob { image_id: *i, png_b64: d.to_string() }).collect(),
             alive: true,
@@ -904,32 +995,62 @@ mod tests {
     }
 
     #[test]
+    fn requests_without_a_reply_are_checked_and_the_check_stays_private() {
+        let list = || HostEvt::AppList { apps: vec![list_entry(1)] };
+        let mut st = State::default();
+        let scroll = HostReq::Scroll { app: 1, lines: 1 };
+        assert!(!st.forward(&HostReq::ListApps), "the remote's own");
+        for n in 1..=MAX_WAITING {
+            assert!(!st.is_full(), "{n}");
+            assert_eq!(st.forward(&scroll), n == MAX_WAITING, "{n}");
+        }
+        assert!(st.is_full());
+        st.admit(list(), 1);
+        assert!(st.is_full(), "that was the answer to the remote");
+        assert_eq!(st.outbox.events.len(), 1);
+        st.admit(list(), 1);
+        assert!(!st.is_full());
+        assert_eq!(st.outbox.events.len(), 1, "the remote does not see the check");
+        assert!(st.outbox.pop().is_some() && st.outbox.owed == 0);
+        assert!(st.forward(&HostReq::Resize { app: 1, cols: 9, rows: 9 }), "each resize is checked");
+    }
+
+    #[test]
+    fn two_running_apps_with_the_granted_name_are_refused() {
+        let app = |id, name: &str, alive| AppRef { id, launch_name: "shell".into(), name: name.into(), alive };
+        let two = vec![app(1, "shell", true), app(2, "vim", true)];
+        assert_eq!(granted_app("shell", two), Err(TargetError::Ambiguous("shell".into(), vec![1, 2])));
+        assert_eq!(granted_app("shell", vec![app(1, "shell", false), app(2, "vim", true)]), Ok(2));
+    }
+
+    #[test]
     fn restores_the_size_only_if_the_remote_changed_it_and_nobody_else_did() {
         let was = (80, 24);
-        assert_eq!(restore_size(was, &[], was), None, "never resized");
-        assert_eq!(restore_size(was, &[], (100, 30)), None, "someone else resized");
-        assert_eq!(restore_size(was, &[(50, 10)], (50, 10)), Some(was));
-        assert_eq!(restore_size(was, &[(50, 10)], was), Some(was), "the frame may lag behind");
-        assert_eq!(restore_size(was, &[(50, 10), (60, 12)], (50, 10)), Some(was), "an earlier ask");
-        assert_eq!(restore_size(was, &[(50, 10)], (100, 30)), None, "changed by someone else since");
-        assert_eq!(restore_size(was, &[was], was), None, "asked for what it already was");
+        let back = |asked: &[(i32, i32)], newest| restore_size(was, &asked.iter().copied().collect(), newest);
+        assert_eq!(back(&[], was), None, "never resized");
+        assert_eq!(back(&[], (100, 30)), None, "someone else resized");
+        assert_eq!(back(&[(50, 10)], (50, 10)), Some(was));
+        assert_eq!(back(&[(50, 10)], was), Some(was), "the frame may lag behind");
+        assert_eq!(back(&[(50, 10), (60, 12)], (50, 10)), Some(was), "an earlier ask");
+        assert_eq!(back(&[(50, 10)], (100, 30)), None, "changed by someone else since");
+        assert_eq!(back(&[was], was), None, "asked for what it already was");
     }
 
     #[test]
     fn the_size_to_restore_is_the_newest_before_the_remote_asks() {
-        let sized = |cols, rows| match frame(1, "F", &[], 0, None) {
-            HostEvt::Frame { app, placements, images, alive, mouse, .. } => HostEvt::Frame {
-                app, grid: CellBuffer::new(cols, rows), placements, images, alive, mouse, bells: 0, clip: None,
-                title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
-            },
-            other => other,
-        };
+        let sized = |cols, rows| sized_frame(1, (cols, rows), "F", &[], 0, None);
+        let resize = |cols, rows| HostReq::Resize { app: 1, cols, rows };
         let mut st = State::default();
         st.admit(sized(80, 24), 1);
         st.admit(sized(100, 30), 1);
         assert_eq!(st.original, Some((100, 30)), "someone else resized it first");
-        st.ask((50, 10));
+        st.forward(&resize(50, 10));
         st.admit(sized(50, 10), 1);
         assert_eq!(st.original, Some((100, 30)), "the remote's own size does not count");
+        // Many later sizes, no newer frame: the size seen is still the remote's.
+        for n in 0..100 {
+            st.forward(&resize(200 + n, 10));
+        }
+        assert_eq!(restore_size((100, 30), &st.asked, st.newest), Some((100, 30)));
     }
 }
