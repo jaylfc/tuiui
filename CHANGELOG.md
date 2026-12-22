@@ -14,6 +14,10 @@ carry user-visible feature work and the occasional breaking config change.
   - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
   - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.
   - **Upgrade:** `tuiui reload` after the update; your apps keep running. If that one reload has no effect, run it again. **Rollback:** reinstall the previous version, nothing is stored.
+- **A Claude Code session that waits for you while its background shell runs now shows as `idle`.**
+  - **What was wrong:** `tuiui ps`, `tuiui wait` and programs that read `tuiui ps --json` showed `unknown` for it, so `tuiui wait <app> --for idle` never ended. Renaming its window did not rename the session until the shell was done.
+  - **Now:** it counts as `idle`, because you can type the next message. The background shell may still be working.
+  - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
 
 - **`tuiui kill` also works at once while tuiui is still starting.**
   - **What was wrong:** the daemon did not look at a `kill` that came during its start. If its app server was stopped by that same `kill`, or did not answer, the daemon went on waiting for it, for 5 to 10 seconds or more. A `tuiui start` in that time said "already running", and nothing was running soon after.
@@ -46,7 +50,10 @@ For programs that work with tuiui: a live list of your running apps that also na
 
 Upgrade notes:
 - Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
-- **The app server you are running keeps its older code** as long as apps run in it; it is replaced on its own once it is idle, and nobody has to end a session for that. The live list works with it. Until then each look of `tuiui ps --watch` adds a line to `~/tuiui-debug.log`.
+- **The app server you are running keeps its older code** as long as apps run in it, and nobody has to end a session for this update: the live list works with it.
+  - **Started by 0.3.1 or newer:** it is replaced on its own once no app is running.
+  - **Started by 0.3.0 or older** (corrected after the release; this note first said that it is replaced on its own too): it is never replaced on its own, also not when it is idle. When it suits you, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.** Settings → Updates shows whether yours is still on an older version.
+  - Until it is replaced, each look of `tuiui ps --watch` adds a line to `~/tuiui-debug.log`.
 - Roll back by reinstalling 0.3.1 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.3.1 cannot read.
 - **Tested for this release:** the automatic tests on Linux and macOS, with stand-ins for the tools. By hand on Linux, `claude`, `grok`, `kilo` and `agy` typed into a shell were each named; the matching of names was made stricter after that and checked against their command lines only. **Not tested:** the other ten tools, real tools on macOS, and the update button in Settings.
 

@@ -49,7 +49,8 @@ pub fn state_of(session: Option<&SessionRef>, alive: bool) -> State {
     }
     match session.and_then(|s| s.status.as_deref()) {
         Some("busy") => State::Working,
-        Some("idle") => State::Idle,
+        // "shell": the turn is over, only a background shell still runs.
+        Some("idle" | "shell") => State::Idle,
         Some("waiting") => State::Blocked,
         _ => State::Unknown,
     }
@@ -165,6 +166,12 @@ mod tests {
         let s = sess("idle", None, 0);
         assert_eq!(state_of(Some(&s), true), State::Idle);
         assert_eq!(state_since(Some(&s), true), 0);
+    }
+
+    /// Claude Code's word for: the turn is over, a background shell still runs.
+    #[test]
+    fn a_background_shell_maps_to_idle() {
+        assert_eq!(state_of(Some(&sess("shell", None, 7)), true), State::Idle);
     }
 
     #[test]
