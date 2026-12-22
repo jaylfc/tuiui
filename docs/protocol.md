@@ -785,7 +785,9 @@ queue in order. While more than 64 requests are unanswered, or more than 64
 non-frame events wait, stdin is left unread. Requests that get no reply are
 limited too: after 64 of them, and after every `Resize`, the bridge sends a
 `ListApps` of its own and reads stdin again when it is answered (that answer is
-not passed on). So a far end that floods only waits for itself.
+not passed on) and four more times as long as the answer took have passed, at
+most 3 seconds. So a far end that floods waits for itself, and the other apps
+keep most of the app server's time.
 
 **End:**
 

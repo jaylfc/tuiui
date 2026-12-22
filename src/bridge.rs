@@ -34,6 +34,11 @@ const MAX_INPUT_BYTES: usize = crate::paste::MAX_PASTE_BYTES + 12;
 const MAX_SCROLL: i32 = 10_000;
 /// Most non-frame events (and unanswered requests) before stdin is left unread.
 const MAX_WAITING: usize = 64;
+/// After a check the bridge sends nothing for this many times as long as the
+/// answer took, so that the other apps get most of the apphost's time.
+const REST_FACTOR: u32 = 4;
+/// Longest such rest.
+const MAX_REST: Duration = Duration::from_secs(3);
 /// Most base64 image bytes carried over from replaced frames.
 const MAX_CARRIED_IMAGE_BYTES: usize = 64 << 20;
 /// How long the apphost has to answer while attaching.
@@ -241,6 +246,11 @@ fn restore_size(original: (i32, i32), asked: &HashSet<(i32, i32)>, newest: (i32,
     (changed && (newest == original || asked.contains(&newest))).then_some(original)
 }
 
+/// How long to leave the apphost alone after a check that took `took`.
+fn rest_after(took: Duration) -> Duration {
+    took.saturating_mul(REST_FACTOR).min(MAX_REST)
+}
+
 /// What the threads share.
 #[derive(Default)]
 struct State {
@@ -257,6 +267,11 @@ struct State {
     unchecked: usize,
     /// For each `ListApps` the apphost still has to answer: is it a check?
     lists: VecDeque<bool>,
+    /// When the newest check was noted. One at a time: stdin is unread until
+    /// it is answered.
+    checked: Option<Instant>,
+    /// Stdin is left unread until then.
+    rest_until: Option<Instant>,
     /// Nothing more will be queued (the app or the apphost is gone).
     closed: bool,
 }
@@ -270,6 +285,8 @@ impl State {
         let Some(evt) = filter_event(evt, app) else { return };
         // Answers come in the order of the requests; the remote sees only its own.
         if matches!(evt, HostEvt::AppList { .. }) && self.lists.pop_front() == Some(true) {
+            let now = Instant::now();
+            self.rest_until = self.checked.take().map(|t| now + rest_after(now - t));
             return;
         }
         match &evt {
@@ -291,8 +308,9 @@ impl State {
     /// it under the lock every app shares. Requests that get a reply are
     /// limited by [`Outbox::is_full`]. For the others the bridge now and then
     /// sends a `ListApps` of its own, the check, and leaves stdin unread until
-    /// the answer shows that the apphost has caught up. A `Resize` rebuilds the
-    /// whole grid, so each one is checked.
+    /// the answer shows that the apphost has caught up, and for a while after
+    /// that ([`rest_after`]): one request at a time can still hold the lock
+    /// nearly always. A `Resize` rebuilds the whole grid, so each one is checked.
     fn forward(&mut self, req: &HostReq) -> bool {
         self.unchecked += match req {
             HostReq::ListApps => {
@@ -318,6 +336,7 @@ impl State {
         if check {
             self.unchecked = 0;
             self.lists.push_back(true);
+            self.checked = Some(Instant::now());
         }
         check
     }
@@ -516,8 +535,16 @@ fn read_stdin(
     loop {
         {
             let mut st = shared.lock();
-            while st.is_full() && !st.closed {
-                st = shared.wait(st);
+            while !st.closed {
+                if st.is_full() {
+                    st = shared.wait(st);
+                    continue;
+                }
+                let rest = st.rest_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+                if rest.is_zero() {
+                    break;
+                }
+                st = shared.changed.wait_timeout(st, rest).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
         line.clear();
@@ -1052,5 +1079,11 @@ mod tests {
             st.forward(&resize(200 + n, 10));
         }
         assert_eq!(restore_size((100, 30), &st.asked, st.newest), Some((100, 30)));
+    }
+
+    #[test]
+    fn the_rest_grows_with_the_request_and_is_bounded() {
+        assert_eq!(rest_after(Duration::from_millis(5)), Duration::from_millis(20));
+        assert_eq!(rest_after(Duration::from_secs(60)), MAX_REST);
     }
 }
