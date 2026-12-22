@@ -19,7 +19,7 @@
 //! **Exit:** the tuiui leader `Ctrl+Space` then `q` (leader twice sends a
 //! literal `Ctrl+Space`/NUL to the app), or when the app exits.
 
-use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+use crate::apphost::proto::{recv, send, HostEvt, HostReq, InputOutcome};
 use crate::buffer::CellBuffer;
 use crate::compositor::{Compositor, Layer};
 use crate::geometry::Point;
@@ -27,7 +27,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Whether `tuiui view` may change the app's PTY size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +327,8 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
     let mut leader = false;
     let mut dirty = true;
     let mut exit_msg: Option<String> = None;
+    // The last input the app did not get, and when.
+    let mut refused: Option<(InputOutcome, Instant)> = None;
 
     'main: loop {
         // Apphost events.
@@ -339,6 +341,10 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                     grid = Some(g);
                     mouse = m;
                     cursor = c;
+                    dirty = true;
+                }
+                Ok(HostEvt::InputDone { app: ia, outcome, .. }) if ia == app => {
+                    refused = Some((outcome, Instant::now()));
                     dirty = true;
                 }
                 Ok(HostEvt::Gone { app: ga, .. }) if ga == app => {
@@ -366,11 +372,20 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
             .as_ref()
             .map(|g| place((g.width(), g.height()), (vw, vh), cursor))
             .unwrap_or(Point::new(0, 0));
+        if refused.is_some_and(|(_, at)| at.elapsed() >= crate::inputnotice::SHOWN_FOR) {
+            refused = None;
+            dirty = true;
+        }
         if dirty {
             if let Some(g) = &grid {
-                let layer = Layer { z: 0, origin, buf: g.clone(), opacity: 1.0, scissor: None };
+                let mut layers = vec![Layer { z: 0, origin, buf: g.clone(), opacity: 1.0, scissor: None }];
+                if let Some((outcome, text)) = refused.and_then(|(o, _)| Some((o, crate::inputnotice::text(o)?))) {
+                    let mut buf = CellBuffer::new(vw.min(text.chars().count() as i32), 1);
+                    crate::inputnotice::draw(&mut buf, vw, 1, outcome);
+                    layers.push(Layer { z: 1, origin: Point::new(0, vh - 1), buf, opacity: 1.0, scissor: None });
+                }
                 let cur = cursor.map(|(x, y)| Point::new(origin.x + x as i32, origin.y + y as i32));
-                comp.composite(&[layer], cur);
+                comp.composite(&layers, cur);
                 let mut ansi = crate::terminal::frame_to_ansi(&comp.diff(), &caps);
                 if opts.read_only {
                     let status = " read-only  (Ctrl+Space q to quit) ";
@@ -395,13 +410,13 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                 match handle_key(&mut leader, k.code, k.modifiers) {
                     KeyOutcome::Quit => break 'main,
                     KeyOutcome::Send(bytes) => {
-                        let _ = sink.send(&mut writer, &HostReq::Input { app, bytes })?;
+                        let _ = sink.send(&mut writer, &HostReq::Input { app, bytes, req_id: 0 })?;
                     }
                     KeyOutcome::Nothing => {}
                 }
             }
             Event::Paste(text) => {
-                let _ = sink.send(&mut writer, &HostReq::Input { app, bytes: text.into_bytes() })?;
+                let _ = sink.send(&mut writer, &HostReq::Input { app, bytes: crate::paste::clip_paste(&text).as_bytes().to_vec(), req_id: 0 })?;
             }
             Event::Mouse(me) => {
                 let mods = crate::mouse::MouseMods {
@@ -416,7 +431,7 @@ pub fn run(opts: ViewOpts) -> std::io::Result<i32> {
                 if inside {
                     if let Some(ev) = crate::client::to_mouse_input(&me, local, mods) {
                         if let Some(bytes) = crate::mouse::encode(&ev, &mouse) {
-                            let _ = sink.send(&mut writer, &HostReq::Input { app, bytes })?;
+                            let _ = sink.send(&mut writer, &HostReq::Input { app, bytes, req_id: 0 })?;
                         }
                     }
                 }
@@ -488,7 +503,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
             },
-            HostReq::Input { app: 1, bytes: vec![b'x'] },
+            HostReq::Input { app: 1, bytes: vec![b'x'], req_id: 0 },
             HostReq::Resize { app: 1, cols: 80, rows: 24 },
             HostReq::Scroll { app: 1, lines: 1 },
             HostReq::SetMeta { app: 1, meta: vec![1] },
@@ -553,7 +568,7 @@ mod tests {
     #[test]
     fn normal_sink_passes_input() {
         let sink = ViewSink::new(false);
-        assert!(sink.allows(&HostReq::Input { app: 1, bytes: vec![b'a'] }));
+        assert!(sink.allows(&HostReq::Input { app: 1, bytes: vec![b'a'], req_id: 0 }));
         assert!(sink.allows(&HostReq::Resize { app: 1, cols: 80, rows: 24 }));
         assert!(sink.allows(&HostReq::Watch { apps: vec![1] }));
     }

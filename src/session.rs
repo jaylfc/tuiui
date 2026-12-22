@@ -565,6 +565,9 @@ pub struct SessionCore {
     /// `--answer` rules that ended without matching, per window (shown by
     /// `tuiui ps --json` as `answers_unmatched`).
     auto_unmatched: HashMap<WindowId, Vec<String>>,
+    /// Windows whose app did not get its input, and when. Drawn by
+    /// [`crate::inputnotice`] until it expires.
+    input_refused: HashMap<WindowId, (crate::apphost::proto::InputOutcome, std::time::Instant)>,
     /// When the user last typed / clicked into each app (the Claude rename
     /// never types over fresh input).
     last_app_input: HashMap<AppId, std::time::Instant>,
@@ -774,6 +777,7 @@ impl SessionCore {
             claude_renames: HashMap::new(),
             auto_answers: HashMap::new(),
             auto_unmatched: HashMap::new(),
+            input_refused: HashMap::new(),
             last_app_input: HashMap::new(),
             dock_popup: None,
             dock_ctx: None,
@@ -1072,7 +1076,14 @@ impl SessionCore {
                 _ => None,
             })
             .collect();
+        self.input_refused.retain(|_, (_, at)| at.elapsed() < crate::inputnotice::SHOWN_FOR);
         for (id, aid, title) in wins {
+            if let Some(outcome) = self.apphost.take_input_refused(aid) {
+                let first = self.input_refused.insert(id, (outcome, std::time::Instant::now())).is_none();
+                if first && (focused != Some(id) || minimized.contains(&id)) {
+                    self.tray.notify(id.0, format!("{title}: input not delivered"), now.clone());
+                }
+            }
             let bells = self.apphost.take_bells(aid);
             if bells > 0 && (focused != Some(id) || minimized.contains(&id)) {
                 crate::dbg_log(&format!("notify: '{title}' rang the bell x{bells}"));
@@ -1081,6 +1092,15 @@ impl SessionCore {
             if let Some(text) = self.apphost.take_clipboard(aid) {
                 crate::dbg_log(&format!("clipboard: forwarding {} bytes from '{title}' (OSC 52)", text.len()));
                 self.pending_clipboard = Some(text);
+            }
+        }
+    }
+
+    /// Say over the app's bottom row that it did not get its input.
+    fn draw_input_notice(&self, id: WindowId, content: &mut crate::buffer::CellBuffer, w: i32, h: i32) {
+        if let Some((outcome, at)) = self.input_refused.get(&id) {
+            if at.elapsed() < crate::inputnotice::SHOWN_FOR {
+                crate::inputnotice::draw(content, w, h, *outcome);
             }
         }
     }
@@ -4653,9 +4673,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                 continue; // hidden to the dock
             }
             let cr = w.content_rect();
-            let content = self.contents.get(&w.id)
+            let mut content = self.contents.get(&w.id)
                 .map(|c| c.render(self.apphost.as_ref(), cr.w, cr.h, Some(w.id) == focused))
                 .unwrap_or_else(|| crate::buffer::CellBuffer::new(cr.w, cr.h));
+            // The last row above the dock, if the window reaches below it.
+            self.draw_input_notice(w.id, &mut content, cr.w, cr.h.min(self.h - 1 - cr.y));
             layers.extend(render_window(w, &content, Some(w.id) == focused, self.cfg.window_shadows));
         }
 
@@ -4871,7 +4893,8 @@ or a remote-side error — its authorized_keys was left untouched)",
         // Focused window full-screen (no chrome), or a hint when nothing is open.
         if let Some(fid) = focused {
             if let Some(content) = self.contents.get(&fid) {
-                let buf = content.render(self.apphost.as_ref(), wa.w, wa.h, true);
+                let mut buf = content.render(self.apphost.as_ref(), wa.w, wa.h, true);
+                self.draw_input_notice(fid, &mut buf, wa.w, wa.h);
                 layers.push(Layer { z: 1, origin: Point::new(wa.x, wa.y), buf, opacity: 1.0, scissor: None });
             }
         } else {

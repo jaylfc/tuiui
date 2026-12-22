@@ -2,7 +2,7 @@
 //! apphost server over a socket and serving reads from a locally-cached copy of
 //! the last frame each app pushed.
 
-use crate::apphost::proto::{recv, send, HostEvt, HostReq};
+use crate::apphost::proto::{recv, send, HostEvt, HostReq, InputOutcome};
 use crate::apphost::{AppHost, AppId};
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
@@ -55,6 +55,8 @@ struct Cached {
     /// `None` while the app runs, for a deliberate stop, or against an older
     /// apphost. The daemon's seat watcher reads it via `take_exit_code`.
     exit: Option<u32>,
+    /// The latest input of ours the app did not get, until it is read (v12+).
+    refused: Option<InputOutcome>,
 }
 
 #[derive(Default)]
@@ -283,6 +285,13 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending
             // The remote handle isn't the consumer — those CLI commands open a
             // short-lived connection and read the reply themselves, so we drop it.
         }
+        HostEvt::InputDone { app, outcome, .. } => {
+            if matches!(outcome, InputOutcome::Full | InputOutcome::EnterHeld) {
+                if let Some(e) = cache.lock().unwrap().apps.get_mut(&AppId(app)) {
+                    e.refused = Some(outcome);
+                }
+            }
+        }
         HostEvt::ReplaceResult { req_id, replaced, .. } => {
             // Reply to HostReq::ReplaceIfIdle (tsk-b7wpsh). A dropped
             // receiver just means nobody is waiting any more.
@@ -334,7 +343,7 @@ impl AppHost for RemoteAppHost {
     }
 
     fn input(&mut self, id: AppId, bytes: &[u8]) {
-        let _ = send(&mut self.writer, &HostReq::Input { app: id.0, bytes: bytes.to_vec() });
+        let _ = send(&mut self.writer, &HostReq::Input { app: id.0, bytes: bytes.to_vec(), req_id: 0 });
     }
 
     fn resize(&mut self, id: AppId, cols: i32, rows: i32) {
@@ -383,6 +392,10 @@ impl AppHost for RemoteAppHost {
 
     fn take_clipboard(&mut self, id: AppId) -> Option<String> {
         self.cache.lock().unwrap().apps.get_mut(&id).and_then(|c| c.clip.take())
+    }
+
+    fn take_input_refused(&mut self, id: AppId) -> Option<InputOutcome> {
+        self.cache.lock().unwrap().apps.get_mut(&id).and_then(|c| c.refused.take())
     }
 
     fn take_respawned(&mut self, id: AppId) -> bool {
@@ -596,7 +609,7 @@ mod tests {
         send(&mut s, &HostReq::Watch { apps: vec![id.0] }).unwrap();
         s.shutdown(std::net::Shutdown::Read).unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        let _ = send(&mut s, &HostReq::Input { app: id.0, bytes: b"after-gone\r".to_vec() });
+        let _ = send(&mut s, &HostReq::Input { app: id.0, bytes: b"after-gone\r".to_vec(), req_id: 0 });
         drop(s);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut seen = String::new();
