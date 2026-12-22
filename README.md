@@ -291,9 +291,13 @@ Per platform (chosen automatically):
 
 - **Linux / WSL with systemd** → two `systemctl --user` units: `tuiui-apphost.service`
   and `tuiui-seats.service`, which runs `tuiui start` once. They start **at boot** when
-  lingering is on for your user; `service install` and `service status` check that and
-  name the missing step, `loginctl enable-linger <user>`. tuiui never runs it for you.
-  Without lingering they start at your first login and end at your last logout.
+  lingering is on for your user, and `service install` turns it on if it is off
+  (`loginctl --no-ask-password enable-linger <uid>`, never with sudo). Lingering keeps your
+  user services, not only tuiui's, running after you log out. `service uninstall` turns
+  it off only if tuiui turned it on. If the system refuses, the install still succeeds
+  and prints the command to run, `loginctl enable-linger <user>`; `service status` shows
+  where you stand. An update never turns lingering on. Without lingering the units start
+  at your first login and end at your last logout.
 - **macOS** → two launchd **LaunchAgents** in `~/Library/LaunchAgents`
   (`co.uk.janlabs.tuiui-apphost` and `co.uk.janlabs.tuiui-seats`). They start **when you
   log in**, not at boot. Because they run inside your GUI login session, the apphost gets
@@ -313,7 +317,14 @@ seats keep running.
 The installer bakes your current `PATH`/`HOME`/`SHELL`/`LANG` into the service so it
 can find and launch your apps, and `USER`/`TMPDIR`/`XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`
 so it uses the same socket directory and the same saved seats as your shell. Run
-`tuiui service install` again to refresh them. The apphost is idempotent: a redundant
+`tuiui service install` again to pick up new values.
+
+After an update, the next start of the desktop (the default instance) also brings the
+installed files up to date, and creates the seats unit or LaunchAgent if only the app
+server's was installed. It keeps the program path and values stored in them, and starts
+or restarts nothing. It leaves alone a file you edited or symlinked (`tuiui service status`
+names it, and `tuiui service install` replaces it) and a service that runs another copy of
+tuiui. The apphost is idempotent: a redundant
 start (service + the daemon's on-demand spawn) exits cleanly instead of fighting over
 the socket.
 

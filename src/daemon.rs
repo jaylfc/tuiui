@@ -68,6 +68,12 @@ pub fn run() -> std::io::Result<()> {
         std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached));
     }
 
+    // An update may have changed what `service install` writes. The service only
+    // serves the default instance; `systemctl` must not hold up the desktop.
+    if crate::protocol::is_default_instance() {
+        std::thread::spawn(crate::service::refresh_installed);
+    }
+
     let cfg = Config::load();
     crate::theme::set(&cfg.theme);
     // Provisional until the first client reports its size. `tuiui start --size`
@@ -596,7 +602,7 @@ fn wait_for_socket_gone(path: &std::path::Path) -> bool {
 /// Spawn `tuiui --apphost` detached into its own process group, tagged with
 /// this instance's socket dir so its processes are distinguishable in `ps`.
 fn spawn_detached_apphost() -> std::io::Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::own_exe()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(server_argv("--apphost", &socket_dir()))
         .stdin(std::process::Stdio::null())
