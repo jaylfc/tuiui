@@ -295,22 +295,27 @@ fn server_pid(e: &Env) -> u64 {
     e.watch().until("hello", |v| v["event"] == "hello")["server"]["pid"].as_u64().unwrap()
 }
 
-/// Looking at the list leaves nothing in the debug log, which is emptied when
+/// Looking at the list writes no line to the debug log, which is emptied when
 /// it is full: a watcher that looks every second would push the rest out.
 #[test]
 fn looking_at_the_list_writes_no_log() {
     let e = Env::new("log");
-    e.shell();
-    let log = || std::fs::read_to_string(e.root.join("home/tuiui-debug.log")).unwrap();
-    // What the start and the launch still write.
-    std::thread::sleep(Duration::from_secs(1));
-    let before = log();
-    assert!(!before.is_empty());
+    let app = e.shell();
+    let lines = || {
+        // The app server writes the line after the command has ended.
+        std::thread::sleep(Duration::from_secs(1));
+        let log = std::fs::read_to_string(e.root.join("home/tuiui-debug.log")).unwrap();
+        log.matches("frontend detached").count()
+    };
+    let before = lines();
     for _ in 0..5 {
         e.json(&["ps", "--json"]);
     }
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(log().strip_prefix(&before), Some(""));
+    assert_eq!(lines(), before);
+    // A command that asks for an app's screen still leaves its line, as this
+    // one does: it looks whether the app takes pasted text.
+    e.type_line(&app, ":\n:");
+    assert_eq!(lines(), before + 1);
 }
 
 #[test]
