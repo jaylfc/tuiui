@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 struct Env {
     root: PathBuf,
     user: String,
+    inst: PathBuf,
 }
 
 impl Env {
@@ -24,13 +25,14 @@ impl Env {
         for d in ["home", "tmp", "inst"] {
             std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        Env { root, user }
+        let inst = root.join("inst");
+        Env { root, user, inst }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tuiui"));
         c.arg("--instance")
-            .arg(self.root.join("inst"))
+            .arg(&self.inst)
             .args(args)
             .env("HOME", self.root.join("home"))
             .env("TMPDIR", self.root.join("tmp"))
@@ -53,7 +55,7 @@ impl Drop for Env {
         std::thread::sleep(Duration::from_millis(300));
         // If `kill` is what broke, stop this test's own servers anyway: match
         // the whole command line with its private instance dir.
-        let dir = self.root.join("inst");
+        let dir = &self.inst;
         let servers = format!(".*/tuiui --(daemon|apphost) --instance {}", dir.display());
         let _ = Command::new("pkill").args(["-x", "-f", "--", &servers]).status();
         let _ = std::fs::remove_dir_all(&self.root);
@@ -471,4 +473,135 @@ fn a_shutdown_works_without_the_wake_poke() {
     control_without_poke("pokes", "\"Shutdown\"", |env| {
         std::os::unix::net::UnixStream::connect(env.root.join("inst/daemon-ctl.sock")).is_err()
     });
+}
+
+/// Starts a daemon, kills it as soon as its control socket answers, which is
+/// before its start is done, and says how long the daemon took to end.
+fn kill_during_start(env: &Env) -> Duration {
+    kill_during_start_with(env, |_| {})
+}
+
+fn kill_during_start_with(env: &Env, setup: impl Fn(&mut Command)) -> Duration {
+    let log = || std::fs::read_to_string(env.root.join("home/tuiui-debug.log")).unwrap_or_default();
+    // The argument order that `Env::drop` looks for.
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_tuiui"));
+    daemon
+        .args(["--daemon", "--instance"])
+        .arg(&env.inst)
+        .env("HOME", env.root.join("home"))
+        .env("TMPDIR", env.root.join("tmp"))
+        .env("USER", &env.user)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    setup(&mut daemon);
+    let mut daemon = daemon.spawn().expect("run the daemon");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::os::unix::net::UnixStream::connect(env.inst.join("daemon-ctl.sock")).is_err() {
+        assert!(Instant::now() < deadline, "the daemon did not start:\n{}", log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let killed = Instant::now();
+    let mut kill = env.cmd(&["kill"]).stdout(Stdio::null()).spawn().expect("run tuiui kill");
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(killed.elapsed() < Duration::from_secs(30), "the daemon never ended:\n{}", log());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let took = killed.elapsed();
+    let _ = kill.wait();
+    assert!(status.success(), "a kill is not an error: {status:?} after {took:?}\n{}", log());
+    for sock in ["daemon.sock", "daemon-ctl.sock"] {
+        assert!(!env.inst.join(sock).exists(), "{sock} was left behind");
+    }
+    took
+}
+
+/// An app server that takes connections and never says anything must not hold
+/// up `tuiui kill` for as long as the daemon waits for its first message.
+#[test]
+fn kill_ends_a_daemon_that_waits_for_a_silent_app_server() {
+    use std::io::Read;
+    let env = Env::new("kmute");
+    let server = std::os::unix::net::UnixListener::bind(env.root.join("inst/apphost.sock")).unwrap();
+    std::thread::spawn(move || {
+        for mut s in server.incoming().flatten() {
+            // Held open until the peer says something or leaves.
+            std::thread::spawn(move || s.read(&mut [0u8; 1]));
+        }
+    });
+    let took = kill_during_start(&env);
+    assert!(took < Duration::from_secs(4), "it took {took:?}");
+}
+
+/// The same while the daemon waits for an app server that never comes up.
+#[test]
+fn kill_ends_a_daemon_whose_app_server_never_comes_up() {
+    let env = Env::new("knone");
+    // A directory in its place: the app server cannot bind its socket.
+    std::fs::create_dir(env.root.join("inst/apphost.sock")).unwrap();
+    let took = kill_during_start(&env);
+    assert!(took < Duration::from_secs(4), "it took {took:?}");
+}
+
+/// `kill` can come before the app server listens, so that it cannot reach it.
+/// The daemon that started it must not leave it running.
+#[test]
+fn kill_during_the_start_leaves_no_app_server_behind() {
+    let env = Env::new("korph");
+    for round in 0..5 {
+        kill_during_start(&env);
+        // Longer than an app server needs to come up.
+        std::thread::sleep(Duration::from_millis(700));
+        let up = std::os::unix::net::UnixStream::connect(env.root.join("inst/apphost.sock")).is_ok();
+        assert!(!up, "round {round}: an app server was left behind");
+    }
+}
+
+/// The same when the installed service starts the app server, and slowly: the
+/// daemon has no child to stop then, so it has to wait for that app server.
+#[test]
+fn kill_during_the_start_stops_a_late_app_server_of_the_service() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut env = Env::new("ksvc");
+    // The service serves only the default instance: make this one the default
+    // of a private runtime directory.
+    env.inst = env.root.join(format!("tuiui-{}", env.user));
+    std::fs::create_dir(&env.inst).unwrap();
+    for d in [&env.root, &env.inst] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // Installed for both service managers, and a stand-in for their commands.
+    for f in ["config/systemd/user/tuiui-apphost.service", "home/Library/LaunchAgents/co.uk.janlabs.tuiui-apphost.plist"] {
+        let f = env.root.join(f);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "a stand-in\n").unwrap();
+    }
+    std::fs::create_dir(env.root.join("bin")).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*start*tuiui-apphost*)\n  echo asked >> '{asked}'\n  \
+         (sleep 2; exec '{exe}' --apphost --instance '{inst}') >/dev/null 2>&1 &\n;;\nesac\nexit 0\n",
+        asked = env.root.join("asked").display(),
+        exe = env!("CARGO_BIN_EXE_tuiui"),
+        inst = env.inst.display(),
+    );
+    for name in ["systemctl", "launchctl"] {
+        let f = env.root.join("bin").join(name);
+        std::fs::write(&f, &script).unwrap();
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", env.root.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+    let begun = Instant::now();
+    let took = kill_during_start_with(&env, |c| {
+        c.env("PATH", &path).env("XDG_RUNTIME_DIR", &env.root).env("XDG_CONFIG_HOME", env.root.join("config"));
+    });
+    assert!(env.root.join("asked").exists(), "the service was never asked");
+    // Past the moment that the late app server comes up.
+    std::thread::sleep(Duration::from_millis(3500).saturating_sub(begun.elapsed()));
+    let up = std::os::unix::net::UnixStream::connect(env.inst.join("apphost.sock")).is_ok();
+    assert!(!up, "the app server of the service was left behind after {took:?}");
+    let asked = std::fs::read_to_string(env.root.join("asked")).unwrap();
+    assert_eq!(asked.lines().count(), 1, "asked again after the kill");
 }

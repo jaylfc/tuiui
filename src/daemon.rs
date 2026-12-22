@@ -19,12 +19,12 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Out-of-band control messages (`tuiui launch/tile/theme/msg`) queued by the
 /// control-socket thread and drained into the session by the render loop.
-type CtlQueue = Arc<std::sync::Mutex<Vec<ClientMsg>>>;
+type CtlQueue = Arc<Mutex<Vec<ClientMsg>>>;
 
 /// Shared out-of-band control state, set by the control-socket thread and polled
 /// by the render loop: 0 = none, 1 = shutdown, 2 = reload.
@@ -55,7 +55,7 @@ pub fn run() -> std::io::Result<()> {
     // render loop polls each tick.
     let ctl_path = daemon_ctl_path();
     let ctl = Arc::new(AtomicU8::new(CTL_NONE));
-    let ctl_queue: CtlQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ctl_queue: CtlQueue = Arc::new(Mutex::new(Vec::new()));
     // Whether a desktop client is attached right now (answered on the control
     // socket so a second `tuiui attach` can refuse / take over instead of hanging).
     let attached = Arc::new(AtomicBool::new(false));
@@ -92,7 +92,14 @@ pub fn run() -> std::io::Result<()> {
         Err(_) => cfg.headless_size(),
     };
     crate::dbg_log(&format!("daemon: provisional desktop {w}x{h}"));
-    let (apphost, replaced_at_startup) = ensure_apphost()?;
+    let started = start_apphost(&ctl);
+    if !matches!(started, Ok(Some(_))) {
+        listener.close();
+        if let Some(ctl_listener) = &ctl_listener {
+            ctl_listener.close();
+        }
+    }
+    let Some((apphost, replaced_at_startup)) = started? else { return Ok(()) };
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
     // tsk-b7wpsh review 13436 item B: the first replacement can also happen in
     // `ensure_apphost()` above. Record it so a replacement that STILL reports
@@ -270,13 +277,103 @@ pub fn run() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The app servers that [`ensure_apphost`] started itself, and whether it has
+/// to give up. Under one lock, so none can be started after giving up.
+#[derive(Default)]
+struct Starting {
+    children: Vec<std::process::Child>,
+    /// The per-user service was asked for one, which is not our child.
+    service: bool,
+    given_up: bool,
+}
+
+impl Starting {
+    fn spawn(this: &Mutex<Starting>) -> std::io::Result<()> {
+        let mut st = this.lock().unwrap_or_else(|e| e.into_inner());
+        if st.given_up {
+            return Err(std::io::Error::other("the start was given up"));
+        }
+        st.children.push(spawn_apphost()?);
+        Ok(())
+    }
+
+    /// Ask the installed service for an app server; `false` if there is none.
+    /// It serves the default instance only, so no other one may start it.
+    fn by_service(this: &Mutex<Starting>) -> bool {
+        let lock = || this.lock().unwrap_or_else(|e| e.into_inner());
+        let before = {
+            let mut st = lock();
+            if st.given_up || !crate::protocol::is_default_instance() {
+                return false;
+            }
+            // Before asking, and without the lock while it runs: it can take long.
+            std::mem::replace(&mut st.service, true)
+        };
+        let asked = crate::service::ensure_started();
+        lock().service = before || asked;
+        asked
+    }
+}
+
+/// [`ensure_apphost`], given up when `tuiui kill` comes meanwhile (`None`).
+/// Bringing the app server up can wait for many seconds, so it runs on its own
+/// thread while this one looks at the control flag.
+fn start_apphost(ctl: &AtomicU8) -> std::io::Result<Option<(crate::apphost::RemoteAppHost, bool)>> {
+    let starting = Arc::new(Mutex::new(Starting::default()));
+    let (tx, rx) = mpsc::channel();
+    let shared = Arc::clone(&starting);
+    std::thread::spawn(move || tx.send(ensure_apphost(&shared)));
+    let result = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Err(mpsc::RecvTimeoutError::Timeout) if ctl.load(Ordering::SeqCst) == CTL_SHUTDOWN => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(result) => break Some(result),
+            Err(e) => break Some(Err(std::io::Error::other(e))),
+        }
+    };
+    let lock = || starting.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Some(Ok(up)) => {
+            lock().children.drain(..).for_each(reap);
+            return Ok(Some(up));
+        }
+        // `kill` stops the app server too, so the start can also fail on that.
+        Some(Err(e)) if ctl.load(Ordering::SeqCst) != CTL_SHUTDOWN => {
+            crate::dbg_log(&format!("daemon: no app server: {e}"));
+            return Err(e);
+        }
+        _ => {}
+    }
+    crate::dbg_log("daemon: told to shut down while starting");
+    let service = {
+        let mut st = lock();
+        st.given_up = true;
+        st.service
+    };
+    // `kill` reaches only an app server that listens already. One that is just
+    // coming up is stopped here, or it would stay without a daemon. One of the
+    // service is not our child, so it can only be waited for; the worker ends
+    // on its own when none comes up.
+    let grace = Duration::from_secs(if service { 15 } else { 1 });
+    if let Ok(Ok((mut host, _))) = rx.recv_timeout(grace) {
+        host.shutdown_host();
+    } else {
+        // Ours, and no app was launched in it yet.
+        for child in &mut lock().children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    Ok(None)
+}
+
 /// Ensure the apphost process is running and return a connected handle. Spawns
 /// `tuiui --apphost` (detached) if its socket is absent, then connects.
 /// Connect to the app server, replacing an idle old-build one (tsk-b7wpsh).
 /// Returns the app server handle and whether a replacement was performed this
 /// startup, so the caller can record the give-up flag (review 13436 item B:
 /// also when the first replacement happened in `ensure_apphost()`).
-fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
+fn ensure_apphost(starting: &Mutex<Starting>) -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
     use crate::protocol::apphost_socket_path;
     let path = apphost_socket_path();
     if UnixStream::connect(&path).is_err() {
@@ -286,11 +383,9 @@ fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
         // detached on-demand apphost we spawn here would not. Only spawn our own
         // when no service is installed, or as a fallback if the service didn't
         // bring its socket up in time.
-        // The service only serves the default instance, so any other instance
-        // must never start it.
-        let used_service = crate::protocol::is_default_instance() && crate::service::ensure_started();
+        let used_service = Starting::by_service(starting);
         if !used_service {
-            spawn_detached_apphost()?;
+            Starting::spawn(starting)?;
         }
         if !wait_for_socket(&path) && used_service {
             // The service was installed but didn't start in time; fall back so the
@@ -301,9 +396,9 @@ fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
             // still activating is a no-op), and the detached fallback would lose
             // the login session on macOS (Keychain). Only spawn detached if the
             // service still brings nothing up after this second ask.
-            let retried = crate::service::ensure_started();
+            let retried = Starting::by_service(starting);
             if !retried || !wait_for_socket(&path) {
-                spawn_detached_apphost()?;
+                Starting::spawn(starting)?;
                 wait_for_socket(&path);
             }
         }
@@ -327,7 +422,7 @@ fn ensure_apphost() -> std::io::Result<(crate::apphost::RemoteAppHost, bool)> {
         if exited {
             crate::dbg_log("daemon: app server of another build exited while idle; bringing up the current build");
             wait_for_socket_gone(&path);
-            return bring_up(&path).map(|r| (r, true));
+            return bring_up(&path, || Starting::by_service(starting), || Starting::spawn(starting)).map(|r| (r, true));
         }
     }
     Ok((remote, false))
@@ -363,13 +458,14 @@ fn old_server_exited(answer: &mpsc::Receiver<bool>, path: &std::path::Path) -> b
 /// it is. The per-user service goes first, so its app server owns the apps;
 /// without one, or if it brings nothing up, start one directly. This can wait
 /// for many seconds: never call it from the render loop.
-fn bring_up(path: &std::path::Path) -> std::io::Result<crate::apphost::RemoteAppHost> {
-    if !socket_accepts(path) {
-        let by_service = crate::protocol::is_default_instance() && crate::service::ensure_started();
-        if !by_service || !wait_for_socket(path) {
-            spawn_detached_apphost()?;
-            wait_for_socket(path);
-        }
+fn bring_up(
+    path: &std::path::Path,
+    by_service: impl Fn() -> bool,
+    spawn: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<crate::apphost::RemoteAppHost> {
+    if !socket_accepts(path) && (!by_service() || !wait_for_socket(path)) {
+        spawn()?;
+        wait_for_socket(path);
     }
     crate::apphost::RemoteAppHost::connect(path)
 }
@@ -420,7 +516,9 @@ fn step_replacement(core: &mut SessionCore) {
 }
 
 fn bring_up_job(path: &std::path::Path) -> Replaced {
-    match bring_up(path) {
+    let by_service = || crate::protocol::is_default_instance() && crate::service::ensure_started();
+    // Collected at once: a dead one must not stay for as long as this waits.
+    match bring_up(path, by_service, || spawn_apphost().map(reap)) {
         Ok(remote) => Replaced::Up(Box::new(remote)),
         Err(e) => Replaced::Failed(e),
     }
@@ -441,19 +539,21 @@ fn wait_for_socket_gone(path: &std::path::Path) -> bool {
 
 /// Spawn `tuiui --apphost` detached into its own process group, tagged with
 /// this instance's socket dir so its processes are distinguishable in `ps`.
-fn spawn_detached_apphost() -> std::io::Result<()> {
+/// Hand the child to [`reap`] when it is to stay.
+fn spawn_apphost() -> std::io::Result<std::process::Child> {
     let exe = crate::own_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    let mut child = cmd
-        .args(server_argv("--apphost", &socket_dir()))
+    cmd.args(server_argv("--apphost", &socket_dir()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0)
-        .spawn()?;
-    // Collect it when it ends, or it stays in the process table as a zombie.
+        .spawn()
+}
+
+/// Collect the child when it ends, or it stays in the process table as a zombie.
+fn reap(mut child: std::process::Child) {
     std::thread::spawn(move || child.wait());
-    Ok(())
 }
 
 /// Poll the apphost socket for up to ~5s. Returns whether it came up.

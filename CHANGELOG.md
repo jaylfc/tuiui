@@ -16,6 +16,11 @@ carry user-visible feature work and the occasional breaking config change.
   - **Now:** it counts as `idle`, because you can type the next message. The background shell may still be working.
   - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
 
+- **`tuiui kill` also works at once while tuiui is still starting.**
+  - **What was wrong:** the daemon did not look at a `kill` that came during its start. If its app server was stopped by that same `kill`, or did not answer, the daemon went on waiting for it, for 5 to 10 seconds or more. A `tuiui start` in that time said "already running", and nothing was running soon after.
+  - **Now:** the daemon gives up its start within about a second, and stops the app server it was starting. If the installed service (`tuiui service install`) is starting it, the daemon waits until it is up and stops it then, at most 15 seconds. If no app server comes up, `~/tuiui-debug.log` says why.
+  - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
+
 ## [0.3.3] - 2026-12-22
 
 A security fix for the debug log. Please update.
