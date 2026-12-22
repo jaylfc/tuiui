@@ -106,6 +106,11 @@ impl LocalAppHost {
         self.apps.get(&id).map(|a| (a.snapshot().width(), a.snapshot().height()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn copies(&self, id: AppId) -> u64 {
+        self.apps.get(&id).map(|a| a.copies()).unwrap_or(0)
+    }
+
     /// Total bell rings since spawn (monotonic; for per-frontend bookkeeping).
     pub fn bell_total(&self, id: AppId) -> u64 {
         self.apps.get(&id).map(|a| a.bell_total()).unwrap_or(0)

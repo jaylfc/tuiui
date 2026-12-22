@@ -540,3 +540,174 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
 pub fn server_serve_for_test(local: &SharedHost, stream: UnixStream, shutdown: &AtomicBool) {
     serve_frontend(local, stream, shutdown);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// One app of 20x5 cells and one connection that has its picture already.
+    struct One {
+        host: LocalAppHost,
+        st: ConnState,
+        id: AppId,
+    }
+
+    impl One {
+        /// Runs `script`, which prints `ready` when it is done with its start.
+        fn new(script: &str) -> One {
+            let mut host = LocalAppHost::new();
+            let id = host.spawn("sh", &["-c".into(), script.into()], None, 20, 5).unwrap();
+            let mut one = One { host, st: ConnState::default(), id };
+            one.frame_with("the start", |f| text(f).contains("ready"));
+            one.settle();
+            one
+        }
+
+        /// Ticks until a frame fits, or fails after 5 s.
+        fn frame_with(&mut self, what: &str, fits: impl Fn(&HostEvt) -> bool) -> HostEvt {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(f) = collect_frames(&mut self.host, &mut self.st).into_iter().find(|e| fits(e)) {
+                    return f;
+                }
+                assert!(Instant::now() < deadline, "{what}: no frame shows it");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Ticks until nothing came for a while.
+        fn settle(&mut self) {
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(150) {
+                if !collect_frames(&mut self.host, &mut self.st).is_empty() {
+                    quiet = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn input(&mut self, line: &str) {
+            assert_eq!(self.host.try_input(self.id, line.as_bytes()), InputOutcome::Queued);
+        }
+    }
+
+    impl Drop for One {
+        fn drop(&mut self) {
+            self.host.kill(self.id);
+        }
+    }
+
+    fn text(e: &HostEvt) -> String {
+        let HostEvt::Frame { grid, .. } = e else { return String::new() };
+        (0..grid.height()).flat_map(|y| (0..grid.width()).map(move |x| (x, y))).filter_map(|(x, y)| grid.get(x, y).map(|c| c.ch)).collect()
+    }
+
+    /// The app server looked at every screen 60 times a second by copying it,
+    /// for every connection.
+    #[test]
+    fn a_screen_that_did_not_change_is_not_copied() {
+        let mut one = One::new("echo ready; exec cat");
+        let mut viewer = ConnState { watch: Some(HashSet::from([one.id.0])), ..Default::default() };
+        assert!(!collect_frames(&mut one.host, &mut viewer).is_empty(), "a new connection gets the picture");
+        let before = one.host.copies(one.id);
+        for _ in 0..50 {
+            assert!(collect_frames(&mut one.host, &mut one.st).is_empty());
+            assert!(collect_frames(&mut one.host, &mut viewer).is_empty());
+        }
+        assert_eq!(one.host.copies(one.id) - before, 0, "copies of a screen that did not change");
+        list_apps(&mut one.host);
+        assert_eq!(one.host.copies(one.id) - before, 0, "copies for the size in `tuiui ps`");
+    }
+
+    /// Every connection notices a change for itself.
+    #[test]
+    fn a_change_reaches_every_connection() {
+        let mut one = One::new("echo ready; exec cat");
+        let mut other = ConnState::default();
+        collect_frames(&mut one.host, &mut other);
+        one.input("word\r");
+        one.frame_with("typed text", |f| text(f).contains("word"));
+        let late = collect_frames(&mut one.host, &mut other);
+        assert!(late.iter().any(|f| text(f).contains("word")), "the other connection missed it");
+    }
+
+    // One test for each thing that changes a frame. A source that is forgotten
+    // means a picture that stays old until something else changes.
+
+    #[test]
+    fn output_modes_title_and_cursor_reach_the_frame() {
+        // Each line typed makes the app send one sequence.
+        let mut one = One::new("stty -echo; echo ready; while read -r l; do printf \"$l\"; done");
+        one.input("out\r");
+        one.frame_with("output", |f| text(f).contains("out"));
+        one.settle();
+        one.input("\\033]2;a title\\007\r");
+        one.frame_with("title", |f| matches!(f, HostEvt::Frame { title: Some(t), .. } if t == "a title"));
+        one.settle();
+        one.input("\\033[4;7H\r");
+        one.frame_with("cursor", |f| matches!(f, HostEvt::Frame { cursor: Some((6, 3)), .. }));
+        one.settle();
+        one.input("\\033[?25l\r");
+        one.frame_with("hidden cursor", |f| matches!(f, HostEvt::Frame { cursor: None, .. }));
+        one.settle();
+        one.input("\\033[?1000h\r");
+        one.frame_with("mouse mode", |f| matches!(f, HostEvt::Frame { mouse, .. } if mouse.report_click));
+        one.settle();
+        one.input("\\033[?2004h\r");
+        one.frame_with("bracketed paste", |f| matches!(f, HostEvt::Frame { bracketed_paste: true, .. }));
+        one.settle();
+        one.input("\\007\r");
+        one.frame_with("bell", |f| matches!(f, HostEvt::Frame { bells: 1, .. }));
+        one.settle();
+        one.input("\\033]52;c;aGk=\\007\r");
+        one.frame_with("clipboard", |f| matches!(f, HostEvt::Frame { clip: Some(c), .. } if c == "hi"));
+    }
+
+    #[test]
+    fn a_resize_reaches_the_frame() {
+        let mut one = One::new("trap '' WINCH; echo ready; exec sleep 60");
+        one.host.resize(one.id, 30, 7);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { grid, .. }] if (grid.width(), grid.height()) == (30, 7)), "{f:?}");
+    }
+
+    #[test]
+    fn scrolling_and_the_jump_back_on_input_reach_the_frame() {
+        let mut one = One::new("stty -echo; seq 1 40; echo ready; exec sleep 60");
+        one.host.scroll(one.id, 3);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { scroll_offset: 3, .. }]), "{f:?}");
+        one.input("x");
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { scroll_offset: 0, .. }]), "{f:?}");
+    }
+
+    #[test]
+    fn an_image_reaches_the_frame() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        one.host.inject_test_image(one.id, b"png");
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { images, placements, .. }] if images.len() == 1 && placements.len() == 1), "{f:?}");
+    }
+
+    /// The new program has a new emulator: nothing may take it for the old one.
+    #[test]
+    fn the_first_picture_after_a_respawn_reaches_the_frame() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        for n in 0..3 {
+            one.host.respawn(one.id, None, Some(&["-c".into(), format!("echo run{n}; exec sleep 60")]), None).unwrap();
+            one.frame_with("the new program", |f| text(f).contains(&format!("run{n}")));
+            one.settle();
+        }
+    }
+
+    /// Also when it stops watching an app and takes it up again.
+    #[test]
+    fn a_connection_that_watches_again_gets_the_picture() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        one.st.forget(one.id);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(f.iter().any(|f| text(f).contains("ready")), "{f:?}");
+    }
+}

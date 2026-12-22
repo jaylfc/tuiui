@@ -226,6 +226,9 @@ pub struct AppInstance {
     /// [`ExitCodeOnce`] (a deliberate stop or a drained code is never captured
     /// again; see [`kill`](Self::kill) and [`take_exit_code`](Self::take_exit_code)).
     exit: ExitCodeOnce,
+    /// How often [`snapshot`](Self::snapshot) copied the screen.
+    #[cfg(test)]
+    copies: std::sync::atomic::AtomicU64,
 }
 
 impl AppInstance {
@@ -349,7 +352,7 @@ impl AppInstance {
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
+        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default(), #[cfg(test)] copies: Default::default() })
     }
 
     /// Bell rings since the last call (drained).
@@ -391,6 +394,8 @@ impl AppInstance {
 
     /// Convert the current emulator grid into a Tuiui [`CellBuffer`].
     pub fn snapshot(&self) -> CellBuffer {
+        #[cfg(test)]
+        self.copies.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = self.term.lock().unwrap();
         let grid = t.grid();
         // `Line(0)` is the top of the LIVE screen; history is at negative
@@ -427,6 +432,11 @@ impl AppInstance {
             }
         }
         buf
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copies(&self) -> u64 {
+        self.copies.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Plain text of lines `from..from+count`, numbered from the oldest
