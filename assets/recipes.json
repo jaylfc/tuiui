@@ -3718,7 +3718,7 @@
   "verified": true
  },
  "numr": {
-  "install": "cargo install --git https://github.com/nasedkinpv/numr --locked numr-tui",
+  "install": "if [ \"$(uname)\" = Darwin ]; then brew install nasedkinpv/tap/numr; else cargo install --git https://github.com/nasedkinpv/numr --locked numr-tui; fi",
   "method": "cargo",
   "os": [
    "macos",
