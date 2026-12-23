@@ -440,6 +440,12 @@ fn marker_lines(r: &Root, file: &str) -> usize {
     std::fs::read_to_string(r.dir.join("w1").join(file)).map(|t| t.lines().count()).unwrap_or(0)
 }
 
+/// `start` returns when the app is there, which can be before its script has
+/// written its first line.
+fn ran_once(r: &Root, file: &str) -> bool {
+    wait_until(Duration::from_secs(10), || marker_lines(r, file) == 1)
+}
+
 /// Wait until `pred` holds or the deadline passes; returns whether it held.
 fn wait_until(deadline: Duration, pred: impl Fn() -> bool) -> bool {
     let end = Instant::now() + deadline;
@@ -461,7 +467,7 @@ fn a_crashed_seat_is_relaunched_while_nobody_is_attached() {
     let script = exit_script("crash.marker", 3);
     r.ok("a", &["seat", "add", "crashy", "--cwd", &r.path("w1"), "--", "sh", "-c", &script]);
     r.ok("a", &["start"]);
-    assert_eq!(marker_lines(&r, "crash.marker"), 1, "the seat ran once to start");
+    assert!(ran_once(&r, "crash.marker"), "the seat ran once to start");
     // First restart delay is 5 s; give it a generous window.
     assert!(
         wait_until(Duration::from_secs(25), || marker_lines(&r, "crash.marker") >= 2),
@@ -497,7 +503,7 @@ fn a_seat_that_exits_cleanly_is_not_relaunched() {
     let script = exit_script("clean.marker", 0);
     r.ok("a", &["seat", "add", "cleany", "--cwd", &r.path("w1"), "--", "sh", "-c", &script]);
     r.ok("a", &["start"]);
-    assert_eq!(marker_lines(&r, "clean.marker"), 1, "the seat ran once to start");
+    assert!(ran_once(&r, "clean.marker"), "the seat ran once to start");
     std::thread::sleep(Duration::from_millis(8000));
     assert_eq!(marker_lines(&r, "clean.marker"), 1, "a clean exit must not be restarted");
 }
@@ -556,7 +562,7 @@ fn an_ordinary_app_that_exits_while_detached_is_not_relaunched() {
     r.ok("a", &["start"]);
     // Pin the app's cwd to w1 so the marker lands where marker_lines reads it.
     r.ok("a", &["launch", "--name", "plain", "--cwd", &r.path("w1"), "sh", "-c", &script]);
-    assert_eq!(marker_lines(&r, "plain.marker"), 1, "the app ran once");
+    assert!(ran_once(&r, "plain.marker"), "the app ran once");
     std::thread::sleep(Duration::from_millis(8000));
     assert_eq!(marker_lines(&r, "plain.marker"), 1, "a non-seat app must never be relaunched");
 }

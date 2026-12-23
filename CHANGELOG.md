@@ -32,6 +32,13 @@ carry user-visible feature work and the occasional breaking config change.
   - **Limitations:** an app server that the service needs more than about 5 seconds to start is not stopped; run `tuiui kill` again then. While the daemon waits, `tuiui start` can still say "already running".
   - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
 
+- **One program that runs out of memory no longer closes every window, and tuiui recovers by itself when its app server ends.**
+  - **What was wrong:** with `tuiui service install` on Linux, the system stopped the whole app server, with every window in it, as soon as one program in it ran out of memory. The app server came back empty, but the desktop stayed tied to the one that was gone: saved seats stayed closed, and `tuiui start` and `tuiui launch` said "no new app appeared within 5s" until you ran `tuiui kill`. The same happened on every system when the app server crashed.
+  - **Now:** only the program that ran out of memory ends (the units set `OOMPolicy=continue`). If the app server itself ends, the desktop closes the windows that went with it, says so in the message list of the menu bar, connects to the next app server and opens the saved seats that were running, once each. `tuiui launch` and `tuiui start` work again at once. On Linux with the service, the service brings the app server back; otherwise the desktop does, after 5 seconds (on macOS through the installed LaunchAgent, if there is one).
+  - **What stays as it was:** a seat you had stopped stays stopped, and nothing comes back after `tuiui kill` or `systemctl --user stop tuiui-apphost`. Opening an app or `tuiui start` brings tuiui back after such a stop.
+  - **Limitations:** apps that are not saved seats are not opened again, and a program starts anew: what it had not saved is lost. A seat that takes the app server down with it counts as crashed, and is given up after 5 times in 30 minutes. Some systems have a separate guard (`systemd-oomd`) that can still end the whole app server.
+  - **Upgrade:** `tuiui reload` after the update; your apps keep running. That also brings the installed units up to date, and the new memory rule holds for the app server that is already running. Units you edited are left alone: `tuiui service status` names them, and `tuiui service install` replaces them. **Rollback:** reinstall the previous version and run `tuiui reload`. It takes the new units for edited ones and leaves them alone; they work with it.
+
 ## [0.3.3] - 2026-12-22
 
 A security fix for the debug log. Please update.
