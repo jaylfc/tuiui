@@ -572,22 +572,23 @@ pub fn ensure_started() -> bool {
     }
 }
 
-/// Whether the installed service runs the app server at the other end of `s`. It
-/// serves the default instance only.
+/// Whether systemd runs the app server at the other end of `s`. It serves the
+/// default instance only. Never so with launchd: it leaves an agent that ended
+/// cleanly alone, so waiting for it could last for ever. Asking it to start the
+/// agent ([`ensure_started`]) always works.
 pub fn runs_app_server(s: &std::os::unix::net::UnixStream) -> bool {
-    crate::protocol::is_default_instance() && service_runs_peer(s)
+    crate::protocol::is_default_instance() && systemd_runs_peer(s)
 }
 
 #[cfg(target_os = "linux")]
-fn service_runs_peer(s: &std::os::unix::net::UnixStream) -> bool {
+fn systemd_runs_peer(s: &std::os::unix::net::UnixStream) -> bool {
     let Some(pid) = crate::peercred::peer_pid(s) else { return false };
     std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| in_app_unit(&text))
 }
 
-/// launchd does not say it by process, so an installed agent counts.
 #[cfg(not(target_os = "linux"))]
-fn service_runs_peer(_: &std::os::unix::net::UnixStream) -> bool {
-    backend() == Backend::Launchd && launchd_plist_path(LAUNCHD_LABEL).is_some_and(|p| p.exists())
+fn systemd_runs_peer(_: &std::os::unix::net::UnixStream) -> bool {
+    false
 }
 
 /// Whether the text of a `/proc/<pid>/cgroup` names our app server's unit.

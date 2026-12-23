@@ -72,8 +72,8 @@ pub trait AppHost: Send {
     /// at least out of reach: nothing this host answers is news any more.
     fn connection_lost(&self) -> bool { false }
 
-    /// The installed service runs this app server. The service brings a crashed
-    /// one back; one that stays away was stopped on purpose.
+    /// systemd runs this app server. It brings a crashed one back by itself; one
+    /// that stays away was stopped on purpose.
     fn kept_by_service(&self) -> bool { false }
 
     /// Ask the app server to exit IF it owns no running app (tsk-b7wpsh). The
