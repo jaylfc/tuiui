@@ -151,6 +151,19 @@ A seat that exits by itself on a crash comes back: the daemon relaunches it afte
 
 Seats are kept in `~/.config/tuiui/seats.toml`, readable only by you. Each belongs to the instance it was added in (see `--instance` below), also when that is the default one: in a script where `XDG_RUNTIME_DIR` differs, name the directory with `--instance`. It is a plain file, so a command with an argument that looks like a credential (`--api-key`, `--token`, `API_KEY=...`) is refused: let the program use its own login or read a file.
 
+#### Installing coding agents from a script
+
+`tuiui store` lists and installs coding agents without the desktop, for scripts and for programs that start agents on several machines:
+
+```bash
+tuiui store list               # ids, what is installed, what is missing for an install
+tuiui store install codex      # runs the vendor's installer, asks nothing, needs no root
+```
+
+With `--json`, `list` prints one object: `{"schema":1,"os":"linux","apps":[...]}`, each app with `id` (never changes), `name`, `program`, `category`, `installed`, `path`, `version`, `installable` and `why_not`. `installed` is `null` if a program of that name is there but is not proven to be this app: do not start it. `path` is what to start; it need not be on `$PATH`.
+
+`install <id> --json` prints one object per line: `start` with the command, `output` with a `text`, `alive` when the installer is silent, and `end` with `result` (`installed`, `already` or `failed`), `path`, `version` and `error` (`code` is `unknown_id`, `not_installable`, `busy`, `timeout`, `command_failed` or `not_found_after`; `text` says it in words). Ignore events and fields you do not know. Exit code: 0 installed or already there, 1 failed, 2 wrong call. An install ends after 15 minutes, or when its reader goes away.
+
 ### Scripting
 
 Every tuiui instance lives in its own socket directory (`$XDG_RUNTIME_DIR/tuiui-<user>`), and the daemon and apphost it spawns carry that dir on their argv:

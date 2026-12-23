@@ -6,10 +6,24 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+- **`tuiui store list` and `tuiui store install <id>`: the store for scripts and other programs.** Why: a program that starts coding agents on your machines, such as taOS, had no way to see which ones are there or to install a missing one. For 14 coding agents: Claude Code, Codex, opencode, Hermes, Kilo Code, Antigravity, Amp, Grok Build, Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot.
+  - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.
+  - **What an install may do:** it runs the vendor's own installer, with your rights only. It cannot ask questions, gets no `sudo`, does not see the caller's other environment variables, ends after 15 minutes at the latest, and ends when the caller goes away. Only the ids of the built-in list are accepted, never a command.
+  - **npm packages** go to npm's own folder if you may write to it, else to `~/.local`, so a Node.js that came with the system needs no root.
+  - **Limitations:** Linux and macOS. An installer may add a line to your shell's startup file, as it does when you run it by hand. `install` does not update an app that is already there. On macOS `sudo` is kept away by a stand-in that comes first on the search path, not by the system as on Linux.
+  - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version; installed apps stay.
+- **Seven more coding agents in the store:** Grok Build (xAI), Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot. Antigravity can now be installed from the store too.
+
 ### Changed
 - **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`. Limitations: the app server still looks at every app 60 times a second; that is a separate change.
 
 ### Fixed
+- **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
+  - **What was wrong:** the launcher and the store looked only in the folders of `$PATH` and in `~/.local/bin`. opencode, Grok and Amp install into folders of their own and could be missing after the install. Kilo Code and the editor `kilo`, or the two different programs called `grok`, were listed for one another.
+  - **Now:** for the 14 agents above tuiui also looks in the installer's own folder, and tells them apart by where the program really lies. If it cannot tell, it lists them as before.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
+- **Amp installs without Homebrew**, and opencode without Node.js: the store uses the vendor's own installer for both.
 - **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
   - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
   - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.

@@ -1,0 +1,83 @@
+name: Store check
+
+# Installs every app of assets/installs.json with `tuiui store install` on fresh
+# Linux and macOS machines: weekly, and for a pull request that touches this.
+# A weekly failure opens (or updates) an issue; nothing is ever committed.
+
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - assets/installs.json
+      - src/installs.rs
+      - src/installrun.rs
+      - src/cli_store.rs
+      - scripts/store_check.py
+      - .github/workflows/store-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs the vendors' installers, so it holds nothing worth taking: a token that
+  # can only read, and not even that one left in the checkout.
+  install:
+    name: install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked
+      - name: Install every app
+        run: python3 scripts/store_check.py target/debug/tuiui report.md
+      - name: Show the report
+        if: always()
+        run: cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.os }}
+          path: report.md
+
+  tell:
+    needs: install
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          { echo "An app of the store could not be installed on a fresh machine: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; echo; cat reports/*/report.md; } > body.md
+          gh label create store-check -c D93F0B -d "An app of the store cannot be installed" 2>/dev/null || true
+          EXISTING="$(gh issue list --label store-check --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file body.md
+          else
+            gh issue create --title "Store: an app cannot be installed" --label store-check --body-file body.md
+          fi
