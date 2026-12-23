@@ -161,7 +161,8 @@ fn calendar_lists_upcoming_events() {
     assert!(found, "event line rendered in the calendar popover");
 }
 
-/// A notice is read to its end. In one row, "Nothing was stopped" was cut off.
+/// A notice is read to its end. In one row, "Nothing was stopped" was cut off,
+/// and "clear all" stood on top of the last notice.
 #[test]
 fn a_long_notice_is_shown_whole_and_every_row_of_it_is_the_notice() {
     let mut tray = Tray::new();
@@ -171,10 +172,10 @@ fn a_long_notice_is_shown_whole_and_every_row_of_it_is_the_notice() {
     let said = "pid 4194304 (systemd-executor) asked tuiui to stop without a confirmation. Nothing was stopped.";
     tray.notify(77, said.into(), "09:41".into());
     tray.force_open(SegmentKind::Bell);
-    for h in [6, 9, 12, 30] {
+    for h in [6, 10, 13, 30] {
         let r = tray.render(100, h, &sample());
         let (buf, bounds) = (&r.layers[0].buf, r.bounds.unwrap());
-        assert!(bounds.y + bounds.h <= h.max(9), "{h} rows: {bounds:?}");
+        assert!(bounds.y + bounds.h <= h, "{h} rows: {bounds:?}");
         let rows: Vec<String> = (0..bounds.h).map(|y| (2..bounds.w - 2).map(|x| buf.get(x, y).unwrap().ch).collect()).collect();
         assert!(rows.iter().any(|r| r.starts_with("clear all")), "{rows:?}");
         if h == 6 {

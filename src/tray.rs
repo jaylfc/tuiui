@@ -226,7 +226,7 @@ impl Tray {
             SegmentKind::Wifi => self.render_wifi(w, h, anchor_x, state),
             SegmentKind::Bluetooth => self.render_bluetooth(w, h, anchor_x, state),
             SegmentKind::Clock => self.render_calendar(w, h, anchor_x, state),
-            SegmentKind::Bell => self.render_bell(w, anchor_x),
+            SegmentKind::Bell => self.render_bell(w, h, anchor_x),
             SegmentKind::Cpu => self.render_lines(w, h, anchor_x, "CPU", &[
                 format!("{:.0}% load", state.cpu_pct),
             ]),
@@ -333,11 +333,29 @@ impl Tray {
 
     /// The bell popover: pending notifications (click → focus that window) plus
     /// a clear-all row.
-    fn render_bell(&self, w: i32, anchor_x: i32) -> Rendered {
+    fn render_bell(&self, w: i32, h: i32, anchor_x: i32) -> Rendered {
         let t = crate::theme::current();
         let box_w = 36;
-        let n = self.notifs.len().min(8);
-        let box_h = n.max(1) as i32 + 3; // title + rows + clear + borders
+        // Each notice whole, in as many rows as it needs, and as many of them
+        // as the screen has room for below the menubar.
+        let mut room = (h - 5).max(1) as usize;
+        let mut rows: Vec<(u64, Vec<String>)> = Vec::new();
+        for nf in self.notifs.iter().take(8) {
+            let indent = nf.time.chars().count() + 1;
+            let mut lines = crate::launchwarn::wrap_lines(&nf.text, (box_w as usize - 4).saturating_sub(indent));
+            for (i, line) in lines.iter_mut().enumerate() {
+                let time = if i == 0 { nf.time.as_str() } else { "" };
+                *line = format!("{time:<indent$}{line}").chars().take(box_w as usize - 4).collect();
+            }
+            if lines.len() > room && !rows.is_empty() {
+                break;
+            }
+            lines.truncate(room);
+            room -= lines.len();
+            rows.push((nf.win, lines));
+        }
+        let n: usize = rows.iter().map(|(_, lines)| lines.len()).sum();
+        let box_h = n.max(1) as i32 + 4; // title + rows + clear + borders
         let origin = self.box_origin(w, anchor_x, box_w);
         let mut buf = CellBuffer::new(box_w, box_h);
         fill_box(&mut buf, box_w, box_h);
@@ -346,17 +364,16 @@ impl Tray {
         if self.notifs.is_empty() {
             buf.write_str(2, 2, "(none)", t.dim, t.window_bg);
         }
-        for (i, nf) in self.notifs.iter().take(8).enumerate() {
-            let y = 2 + i as i32;
-            let line: String = format!("{} {}", nf.time, nf.text)
-                .chars()
-                .take((box_w - 4) as usize)
-                .collect();
-            buf.write_str(2, y, &line, t.text, t.window_bg);
+        let mut y = 2;
+        for (win, lines) in &rows {
             hits.push(PopoverHit {
-                rect: Rect::new(origin.x + 1, origin.y + y, box_w - 2, 1),
-                intent: ControlIntent::NotifFocus(nf.win),
+                rect: Rect::new(origin.x + 1, origin.y + y, box_w - 2, lines.len() as i32),
+                intent: ControlIntent::NotifFocus(*win),
             });
+            for line in lines {
+                buf.write_str(2, y, line, t.text, t.window_bg);
+                y += 1;
+            }
         }
         let clear_y = box_h - 2;
         buf.write_str(2, clear_y, "clear all", t.accent, t.window_bg);

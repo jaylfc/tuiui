@@ -84,9 +84,11 @@ fn allows(dir: &Path, me: Run, now: u64) -> bool {
 /// other side still waits: a process that has ended has no name.
 pub fn refused(s: &UnixStream) -> String {
     let who = crate::peercred::peer_pid(s).map_or("a program".into(), |pid| {
-        let argv = procs::argv(pid as u32);
-        let name = argv.first().map_or("?", |a| a.rsplit('/').next().unwrap_or(a));
-        format!("pid {pid} ({})", crate::stopask::plain(name))
+        // Without a name when it has ended meanwhile.
+        match procs::argv(pid as u32).first() {
+            Some(a) => format!("pid {pid} ({})", crate::stopask::plain(a.rsplit('/').next().unwrap_or(a))),
+            None => format!("pid {pid}"),
+        }
     });
     format!("{who} asked tuiui to stop without a confirmation. Nothing was stopped.")
 }

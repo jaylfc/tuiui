@@ -52,6 +52,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **Only what you confirmed is stopped.** If a seat or an app became another process between the question and your yes, `seat stop`, `kill-app` and `restart` ended the new one unasked. Now they ask again and show it.
 - **`tuiui service uninstall` asks about the app server that the service really runs,** also when it was installed from a shell with another `XDG_RUNTIME_DIR`. If that one cannot be reached, it asks and says so.
 - **`tuiui seat stop` switches the seat off even if the app server does not answer.** Since 0.4.1 it only reported the error, and the seat opened again at the next start. It still reports the error, with exit code 1, and says what it did.
+- **Notices under the bell are shown whole.** Each was cut off after 26 characters, and "clear all" covered the last one, so a single notice could not be read at all. Now a long one takes several rows, and a click on any of them goes to its window.
 - **The question "Restart the app server?" closes by itself when the app server has been replaced meanwhile.** Its apps were no longer the ones in the question.
 - **In a very narrow window, under 30 columns, Cancel and the button beside it no longer overlap** in the Shut Down, Remove and Add Remote dialogs, where a click on Cancel could confirm.
 - **`tuiui send APP -h` shows the help since 0.4.1,** as every other command does. To type `-h` into an app: `tuiui send APP -- -h`. (This was missing from the notes of 0.4.1.)
