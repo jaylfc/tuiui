@@ -162,14 +162,15 @@ ln -s "$d/codex.js" "$HOME/.local/bin/codex""#,
 }
 
 /// Hermes' command is a small script of its own at a place that proves
-/// nothing; it names the package it starts.
+/// nothing; it names the program it starts.
 #[test]
 fn a_command_that_is_a_script_is_known_by_what_it_starts() {
     let h = Home::new("script");
     h.program(".local/bin/hermes", "touch \"$HOME/was-run\"; echo 9.9.9");
     assert!(app(&h.list(&[]), "hermes")["installed"].is_null());
     assert!(!h.0.join("was-run").exists());
-    h.program(".local/bin/hermes", ": 'from hermes_cli.main import main'; printf 'Hermes 1.0.8.\\nRun it\\n'");
+    let real = h.program(".hermes/hermes-agent/.hermes/bin/hermes", "printf 'Hermes 1.0.8.\\nRun it\\n'");
+    h.program(".local/bin/hermes", &format!("exec {} \"$@\"", real.display()));
     let l = h.list(&[]);
     assert_eq!(app(&l, "hermes")["installed"], true);
     assert_eq!(app(&l, "hermes")["version"], "1.0.8");

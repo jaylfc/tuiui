@@ -2,7 +2,7 @@
  {"id": "claude-code", "name": "Claude Code", "programs": ["claude"], "proof": ["/claude/versions/", "/@anthropic-ai/claude-code/", "/Caskroom/claude-code"], "source": {"script": "https://claude.ai/install.sh", "args": []}},
  {"id": "codex", "name": "Codex", "programs": ["codex"], "proof": ["/@openai/codex/", "/Cellar/codex/", "/Caskroom/codex/"], "source": {"npm": "@openai/codex", "args": []}, "node": [16, 0]},
  {"id": "opencode", "name": "opencode", "programs": ["opencode"], "dirs": [".opencode/bin"], "proof": ["/.opencode/bin/", "/opencode-ai/", "/Cellar/opencode/"], "source": {"script": "https://opencode.ai/install", "args": []}},
- {"id": "hermes", "name": "Hermes", "programs": ["hermes"], "proof": ["/hermes-agent/"], "starts": "hermes_cli", "source": {"script": "https://hermes-agent.nousresearch.com/install.sh", "args": ["--non-interactive", "--skip-browser", "--skip-computer-use"]}},
+ {"id": "hermes", "name": "Hermes", "programs": ["hermes"], "proof": ["/hermes-agent/"], "starts": "/hermes-agent/.hermes/bin/hermes", "source": {"script": "https://hermes-agent.nousresearch.com/install.sh", "args": ["--non-interactive", "--skip-browser", "--skip-computer-use"]}},
  {"id": "kilo-code", "name": "Kilo Code", "programs": ["kilo", "kilocode"], "proof": ["/@kilocode/cli/"], "source": {"npm": "@kilocode/cli", "args": []}},
  {"id": "antigravity", "name": "Antigravity CLI", "programs": ["agy"], "proof": ["/.local/bin/agy"], "source": {"script": "https://antigravity.google/cli/install.sh", "args": []}},
  {"id": "amp-code", "name": "Amp", "programs": ["amp"], "dirs": [".amp/bin"], "proof": ["/.amp/", "/@ampcode/", "/@sourcegraph/amp/", "/Cellar/ampcode/"], "source": {"script": "https://ampcode.com/install.sh", "args": []}},
