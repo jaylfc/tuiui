@@ -121,6 +121,10 @@ fn seats_that_ran_come_back_once_after_the_app_server_died() {
 
     r.kill_app_server();
     r.wait("the seats did not come back", 40, || r.names() == ["one", "two"]);
+    // In the order they were saved in.
+    let log = r.log();
+    let back = |name: &str| log.rfind(&format!("seat {name} ended with the app server")).unwrap();
+    assert!(back("one") < back("two"), "{log}");
     // Longer than the first restart delay: nothing is opened a second time.
     std::thread::sleep(Duration::from_secs(7));
     assert_eq!(r.names(), ["one", "two"], "{}", r.log());
@@ -135,8 +139,12 @@ fn a_launch_and_a_start_work_right_after_the_app_server_died() {
     r.seat("one");
     r.ok(&["start"]);
     r.kill_app_server();
-    let _ = r.run(&["launch", "--name", "after", "sleep", "300"]);
-    r.wait("the launch was lost", 20, || r.names().contains(&"after".to_string()));
+    let o = r.run(&["launch", "--json", "--name", "after", "sleep", "300"]);
+    assert!(o.status.success(), "{o:?}\n{}", r.log());
+    // The seat comes back at the same time: the answer names the right app.
+    let told: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let live = r.live();
+    assert!(live.contains(&("after".to_string(), told["pid"].as_u64().unwrap())), "{told} {live:?}");
     r.ok(&["start"]);
     std::thread::sleep(Duration::from_secs(7));
     assert_eq!(r.names(), ["after", "one"], "{}", r.log());

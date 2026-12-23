@@ -19,6 +19,9 @@ const USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] [--answer 
 /// take a while.
 const HOST_WAIT: Duration = Duration::from_secs(30);
 
+/// How long the installed service has to bring the app server back by itself.
+const SERVICE_WAIT: Duration = Duration::from_secs(5);
+
 /// How long `seat stop` waits for the apps to be gone.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
@@ -92,10 +95,18 @@ fn unknown(name: &str) -> Failure {
 /// The running apps; none when no app server runs. Any other failure is an
 /// error, because it would make a running seat look stopped.
 fn running() -> Result<Vec<AppListEntry>, String> {
-    match query_app_list() {
-        Ok(l) => Ok(l.apps),
-        Err(e) if e.no_host() => Ok(Vec::new()),
-        Err(e) => Err(bare(e.to_string())),
+    let mut tries = 10;
+    loop {
+        match query_app_list() {
+            Ok(l) => return Ok(l.apps),
+            Err(e) if e.no_host() => return Ok(Vec::new()),
+            // It was just ending: ask what is there now.
+            Err(e) if e.ended() && tries > 0 => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(bare(e.to_string())),
+        }
     }
 }
 
@@ -374,7 +385,12 @@ fn need_host() -> Result<(), String> {
     if crate::attach_status().is_none() {
         return Err("no daemon running; `tuiui start` starts one and every enabled seat".into());
     }
-    if !wait_apphost(Instant::now() + HOST_WAIT) {
+    // The daemon waits for the installed service to bring a lost app server back.
+    // One that was stopped on purpose comes back here, because somebody asks.
+    let up = wait_apphost(Instant::now() + SERVICE_WAIT)
+        || (tuiui::protocol::is_default_instance() && tuiui::service::ensure_started() && wait_apphost(Instant::now() + HOST_WAIT))
+        || wait_apphost(Instant::now() + HOST_WAIT.saturating_sub(SERVICE_WAIT));
+    if !up {
         return Err(format!("the app server did not answer within {}s", HOST_WAIT.as_secs()));
     }
     Ok(())

@@ -147,6 +147,8 @@ tuiui seat remove work   # forget the seat; its app keeps running
 
 A seat that exits by itself on a crash comes back: the daemon relaunches it after 5 s, doubling the wait per consecutive restart up to 5 min, and gives up (`failed`) after 5 exits within 30 min until you start it again. A clean exit (code 0) is deliberate and is not restarted, and a deliberate stop (`tuiui seat stop`, `tuiui kill-app`, the Kill button) disables the seat first, so it stays stopped. `tuiui seat list` shows the watch as a WATCH column (`restarting in Ns`, `failed (N exits)`); `--json` adds `restarting`, `restart_in`, `failed` and `exits`. The watch needs the app server to report exit codes: when the running app server is older than protocol v9, restart it once after updating (`tuiui kill` then `tuiui`, which closes every running app), or no seat is restarted.
 
+If the app server itself ends (a crash, or the system stopped it), its windows close, and every saved seat that was running opens again once the next app server is up. That counts as a crash of the seat, with the same limit of 5 within 30 min. Other apps are not opened again.
+
 `--answer` and `--answer-timeout` work as for `tuiui launch` and apply at every start of the seat, so save a rule only for a prompt you want answered with nobody watching. To change a rule, remove the seat and add it again.
 
 Seats are kept in `~/.config/tuiui/seats.toml`, readable only by you. Each belongs to the instance it was added in (see `--instance` below), also when that is the default one: in a script where `XDG_RUNTIME_DIR` differs, name the directory with `--instance`. It is a plain file, so a command with an argument that looks like a credential (`--api-key`, `--token`, `API_KEY=...`) is refused: let the program use its own login or read a file.
@@ -314,6 +316,13 @@ Per platform (chosen automatically):
 If a seat cannot be started, `tuiui-seats.service` shows as failed
 (`systemctl --user status tuiui-seats.service` names the seat); the daemon and the other
 seats keep running.
+
+If the apphost crashes, the service starts it again after 2 s, and the desktop connects to
+it and opens the saved seats that were running. On systemd, a program that runs out of
+memory ends alone: the units set `OOMPolicy=continue`, so the apphost and the other
+windows stay (`systemd-oomd`, where it is on, can still end all of it). After
+`systemctl --user stop tuiui-apphost` it stays stopped until you open an app or run
+`tuiui start`.
 
 The installer bakes your current `PATH`/`HOME`/`SHELL`/`LANG` into the service so it
 can find and launch your apps, and `USER`/`TMPDIR`/`XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`
