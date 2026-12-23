@@ -5857,11 +5857,23 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 }
 
-/// A character that no shell gives a meaning inside an absolute path. `[` and
-/// `]` can at most name another file, and scp 8.7 to 8.9 does not find such a
-/// name over SFTP.
+/// A character that no shell gives a meaning inside an absolute path.
 fn plain_in_shell(c: char) -> bool {
-    c.is_alphanumeric() || "/._-+,@%=:~#[]".contains(c)
+    c.is_alphanumeric() || "/._-+,@%=:~#".contains(c)
+}
+
+/// `p` for the place that scp reads on another machine. scp takes that one for
+/// a pattern: `a*` would bring `abc` too. With a backslash before its special
+/// characters it is that one file, over SFTP as well as in a shell there.
+fn scp_literal(p: &std::path::Path) -> String {
+    let mut out = String::new();
+    for c in p.to_string_lossy().chars() {
+        if "*?[]\\".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The arguments of the `scp` that copies `p` into the folder `cwd`. Each side
@@ -5876,7 +5888,7 @@ fn scp_args(
     let (from, to) = match (source, dest) {
         (Some((st, sp)), None) => {
             if let Some(port) = sp { args.extend(["-P".into(), port.to_string()]); }
-            (format!("{}:{}", st, p.display()), format!("{}/", cwd.display()))
+            (format!("{}:{}", st, scp_literal(p)), format!("{}/", cwd.display()))
         }
         (None, Some((dt, dp))) => {
             if let Some(port) = dp { args.extend(["-P".into(), port.to_string()]); }
@@ -5884,14 +5896,19 @@ fn scp_args(
         }
         (Some((st, _)), Some((dt, _))) => {
             args.insert(0, "-3".into());
-            (format!("{}:{}", st, p.display()), format!("{}:{}/", dt, cwd.display()))
+            (format!("{}:{}", st, scp_literal(p)), format!("{}:{}/", dt, cwd.display()))
         }
         (None, None) => return None,
     };
     // Over SFTP no shell on the remote side reads the path. scp has the option
     // since OpenSSH 8.7 and does it by itself since 9.0; an older one stops there.
-    let special = |p: &std::path::Path| !p.to_string_lossy().chars().all(plain_in_shell);
-    if (source.is_some() && special(p)) || (dest.is_some() && special(cwd)) {
+    // `[` and `]` cannot start a command. Where scp reads, the backslash keeps
+    // them right with an old scp too; where it writes, a shell there could take
+    // the folder for a pattern and pick another one.
+    let special = |p: &std::path::Path, also: &str| {
+        !p.to_string_lossy().chars().all(|c| plain_in_shell(c) || also.contains(c))
+    };
+    if (source.is_some() && special(p, "[]")) || (dest.is_some() && special(cwd, "")) {
         args.insert(0, "-s".into());
     }
     // Neither place is an option.
@@ -6316,11 +6333,29 @@ mod tests {
             assert!(sftp(&nas, &box_, bad, "/b") && sftp(&nas, &box_, "/b", bad), "{bad:?} between two machines");
             assert!(!sftp(&here, &box_, bad, "/b") && !sftp(&box_, &here, "/b", bad), "{bad:?} is on this side only");
         }
-        for plain in ["/home/pi/My-file_1.2+3.tar.gz", "/a/Übung/日本", "/a/f~", "/a/C#/x=1,2@3%:", "/a/x[1].png"] {
+        for plain in ["/home/pi/My-file_1.2+3.tar.gz", "/a/Übung/日本", "/a/f~", "/a/C#/x=1,2@3%:"] {
             assert!(!sftp(&box_, &here, plain, plain) && !sftp(&here, &box_, plain, plain), "{plain}");
         }
+        assert!(!sftp(&box_, &here, "/a/x[1].png", "/b") && !sftp(&nas, &box_, "/a/x[1].png", "/b"), "read there, with a backslash");
+        assert!(sftp(&here, &box_, "/b", "/a/x[1]") && sftp(&nas, &box_, "/b", "/a/x[1]"), "the folder must be that one");
         let args = scp_args(box_.as_ref(), None, "/a/a b".as_ref(), "/c".as_ref()).unwrap();
         assert_eq!(args, ["-s", "-r", "-P", "2222", "--", "pi@box:/a/a b", "/c/"]);
+    }
+
+    /// Only the place read on another machine is a pattern to scp.
+    #[test]
+    fn scp_brings_the_one_file_and_not_what_its_name_matches() {
+        let box_: FmBackend = Some(("box".to_string(), None));
+        let places = |s: &FmBackend, d: &FmBackend, p: &str, cwd: &str| {
+            let args = scp_args(s.as_ref(), d.as_ref(), p.as_ref(), cwd.as_ref()).unwrap();
+            args[args.len() - 2..].join(" ")
+        };
+        for (name, read) in [("a*", "a\\*"), ("q?", "q\\?"), ("x[1].png", "x\\[1\\].png"), ("a\\b", "a\\\\b"), ("plain", "plain")] {
+            let p = format!("/a/{name}");
+            assert_eq!(places(&box_, &None, &p, "/c[1]"), format!("box:/a/{read} /c[1]/"));
+            assert_eq!(places(&box_, &box_, &p, "/c[1]"), format!("box:/a/{read} box:/c[1]/"));
+            assert_eq!(places(&None, &box_, &p, "/c"), format!("{p} box:/c/"));
+        }
     }
 
     #[test]

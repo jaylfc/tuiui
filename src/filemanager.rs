@@ -204,6 +204,14 @@ impl<F: FsOps> FileManager<F> {
         t.thumbs.clear();
     }
 
+    /// [`Self::reload`] clears the status line; `failed`, if any, is said after it.
+    fn reload_saying(&mut self, failed: Option<String>) {
+        self.reload();
+        if let Some(s) = failed {
+            self.status = s;
+        }
+    }
+
     pub fn toggle_hidden(&mut self) {
         self.tab_mut().show_hidden = !self.tab().show_hidden;
         self.reload();
@@ -553,19 +561,13 @@ impl<F: FsOps> FileManager<F> {
         match self.overlay.take() {
             Some(Overlay::NewFolder { name }) if !name.trim().is_empty() => {
                 let cwd = self.tab().cwd.clone();
-                if let Err(e) = self.fs.mkdir(&cwd, name.trim()) {
-                    self.status = format!("New folder failed: {e}");
-                }
-                self.reload();
+                let r = self.fs.mkdir(&cwd, name.trim());
+                self.reload_saying(r.err().map(|e| format!("New folder failed: {e}")));
             }
             Some(Overlay::Rename { idx, name }) if !name.trim().is_empty() => {
                 let path = self.tab().entries.get(idx).map(|e| e.path.clone());
-                if let Some(path) = path {
-                    if let Err(e) = self.fs.rename(&path, name.trim()) {
-                        self.status = format!("Rename failed: {e}");
-                    }
-                }
-                self.reload();
+                let r = path.map(|path| self.fs.rename(&path, name.trim()));
+                self.reload_saying(r.and_then(|r| r.err()).map(|e| format!("Rename failed: {e}")));
             }
             _ => {}
         }
@@ -595,12 +597,13 @@ impl<F: FsOps> FileManager<F> {
     pub fn paste(&mut self) {
         let Some(cb) = self.clipboard.clone() else { return; };
         let cwd = self.tab().cwd.clone();
+        let mut failed = None;
         for src in &cb.paths {
             let r = if cb.cut { self.fs.move_to(src, &cwd) } else { self.fs.copy(src, &cwd) };
-            if let Err(e) = r { self.status = format!("Paste failed: {e}"); }
+            if let Err(e) = r { failed = Some(format!("Paste failed: {e}")); }
         }
         if cb.cut { self.clipboard = None; }
-        self.reload();
+        self.reload_saying(failed);
     }
 
     // ---- delete ------------------------------------------------------------
@@ -608,10 +611,11 @@ impl<F: FsOps> FileManager<F> {
     pub fn confirm_delete(&mut self) {
         if !matches!(self.overlay, Some(Overlay::ConfirmDelete { .. })) { return; }
         self.overlay = None;
+        let mut failed = None;
         for src in self.selected_paths() {
-            if let Err(e) = self.fs.trash(&src) { self.status = format!("Trash failed: {e}"); }
+            if let Err(e) = self.fs.trash(&src) { failed = Some(format!("Trash failed: {e}")); }
         }
-        self.reload();
+        self.reload_saying(failed);
     }
 }
 
@@ -1182,6 +1186,40 @@ mod tests {
         assert_eq!(buf.width(), 80);
         assert_eq!(buf.height(), 24);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The listing works, the action does not: the reason must still be there
+    /// after the folder was read again.
+    #[test]
+    fn a_failed_action_says_so_in_the_status_line() {
+        struct Refuses;
+        impl FsOps for Refuses {
+            fn list(&self, dir: &Path, _: bool) -> std::io::Result<Vec<Entry>> {
+                Ok(vec![Entry { name: "a".into(), path: dir.join("a"), is_dir: false, size: 0, modified: None, role: crate::openwith::Role::Text }])
+            }
+            fn mkdir(&self, _: &Path, _: &str) -> std::io::Result<PathBuf> { Err(std::io::Error::other("no")) }
+            fn rename(&self, _: &Path, _: &str) -> std::io::Result<PathBuf> { Err(std::io::Error::other("no")) }
+            fn copy(&self, _: &Path, _: &Path) -> std::io::Result<PathBuf> { Err(std::io::Error::other("no")) }
+            fn move_to(&self, _: &Path, _: &Path) -> std::io::Result<PathBuf> { Err(std::io::Error::other("no")) }
+            fn trash(&self, _: &Path) -> std::io::Result<()> { Err(std::io::Error::other("no")) }
+            fn set_mode(&self, _: &Path, _: u32) -> std::io::Result<()> { Err(std::io::Error::other("no")) }
+        }
+        let mut fm = FileManager::with_fs(Refuses, "/x".into(), BTreeMap::new());
+        fm.reload();
+        fm.overlay = Some(Overlay::NewFolder { name: "b".into() });
+        fm.overlay_commit();
+        assert_eq!(fm.status(), "New folder failed: no");
+        fm.overlay = Some(Overlay::Rename { idx: 0, name: "b".into() });
+        fm.overlay_commit();
+        assert_eq!(fm.status(), "Rename failed: no");
+        fm.copy_selection();
+        fm.paste();
+        assert_eq!(fm.status(), "Paste failed: no");
+        fm.overlay = Some(Overlay::ConfirmDelete { count: 1 });
+        fm.confirm_delete();
+        assert_eq!(fm.status(), "Trash failed: no");
+        fm.reload();
+        assert_eq!(fm.status(), "", "the next one starts clean");
     }
 
     #[test]
