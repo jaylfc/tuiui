@@ -61,9 +61,13 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
     }
 }
 
-/// The version a proven program names. Only a proven one is ever run. The first
-/// start after an install can take seconds.
-fn version(path: &std::path::Path) -> Option<String> {
+/// The version a proven program names. Only a proven one is ever run, and none
+/// as root where an install is refused too. The first start after an install can
+/// take seconds.
+fn version(path: &std::path::Path, allow_root: bool) -> Option<String> {
+    if installrun::is_root() && !allow_root {
+        return None;
+    }
     let out = tuiui::system::run_capped(path.to_str()?, &["--version"], 10)?;
     out.split_whitespace()
         .map(installrun::plain)
@@ -92,7 +96,7 @@ fn row(app: &Install, dirs: &[PathBuf], allow_root: bool) -> Value {
         Found::Unproven(p) => (Value::Null, Some(p)),
         Found::Proven(p) => (json!(true), Some(p)),
     };
-    let version = path.as_ref().filter(|_| installed == json!(true)).and_then(|p| version(p));
+    let version = path.as_ref().filter(|_| installed == json!(true)).and_then(|p| version(p, allow_root));
     let why_not = refused(app, dirs, allow_root).map(|(_, text)| text);
     json!({
         "id": app.id,
@@ -197,7 +201,7 @@ fn install(id: &str, as_json: bool, allow_root: bool) -> std::io::Result<()> {
         "id": id,
         "result": result,
         "path": path.map(|p| p.to_string_lossy()),
-        "version": path.and_then(|p| version(p)),
+        "version": path.and_then(|p| version(p, allow_root)),
         "error": error,
     }));
     if ended.is_err() {
@@ -250,7 +254,7 @@ fn try_install(id: &str, as_json: bool, allow_root: bool) -> Ended {
         // It was not there before, so this run has put it there.
         Err(Stopped::Failed(text)) => {
             return match app.find() {
-                Found::Proven(path) if app.signs_in && version(&path).is_some() => Ok(("installed", path)),
+                Found::Proven(path) if app.signs_in && version(&path, allow_root).is_some() => Ok(("installed", path)),
                 _ => Err(("command_failed", text)),
             };
         }

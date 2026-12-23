@@ -250,6 +250,16 @@ fn root_is_refused_unless_allowed() {
     assert!(!can && why.contains("--allow-root"), "{why}");
     assert_eq!(devin(&["--allow-root"]), (true, String::new()));
 
+    // Nor is a program from the home folder started to ask for its version.
+    h.program(".opencode/bin/opencode", "echo x > \"$HOME/was-run\"; echo 1.2.3");
+    let l = last(&h.as_root(&["store", "list", "--json"]).unwrap());
+    assert_eq!((&app(&l, "opencode")["installed"], &app(&l, "opencode")["version"]), (&true.into(), &serde_json::Value::Null));
+    let o = last(&h.as_root(&["store", "install", "opencode", "--json"]).unwrap());
+    assert_eq!((o["result"].as_str(), o["version"].is_null()), (Some("already"), true));
+    assert!(!h.0.join("was-run").exists());
+    let l = last(&h.as_root(&["store", "list", "--json", "--allow-root"]).unwrap());
+    assert_eq!(app(&l, "opencode")["version"], "1.2.3");
+
     let o = h.as_root(&["store", "install", "devin", "--json", "--allow-root"]).unwrap();
     assert_eq!(last(&o)["error"]["code"], "command_failed");
     assert!(h.0.join("asked").exists());

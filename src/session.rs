@@ -37,6 +37,17 @@ use std::collections::HashMap;
 /// promptly.
 const REPLACE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What to do about an app server that is gone.
+#[derive(Debug, PartialEq)]
+pub enum NextServer {
+    /// Nothing yet.
+    Wait,
+    /// Use the one that is listening. Do not start one.
+    Connect,
+    /// Start one if none is listening.
+    Start,
+}
+
 /// How a replacement of the app server ended.
 pub enum Replaced {
     /// The old server is busy or alive: keep it.
@@ -1089,25 +1100,26 @@ impl SessionCore {
         self.changed = true;
     }
 
-    /// Whether to connect to the next app server now, and start one if need be.
-    /// `answers` says whether one is listening already. In place of one that the
+    /// Whether to go on to the next app server now. `answers` says whether one is
+    /// listening already. In place of one that the
     /// service ran, none is started just like that: the service does it after a
     /// crash, and a stop on purpose must hold until somebody opens an app.
-    pub fn next_server_due(&mut self, answers: impl FnOnce() -> bool) -> bool {
+    pub fn next_server_due(&mut self, answers: impl FnOnce() -> bool) -> NextServer {
         let rested = self.replace_backoff_elapsed();
         let wanted = !self.launch_queue.is_empty();
-        let Some(lost) = &mut self.lost else { return rested };
+        let start_if = |due| if due { NextServer::Start } else { NextServer::Wait };
+        let Some(lost) = &mut self.lost else { return start_if(rested) };
         if lost.tried && !rested {
-            return false;
+            return NextServer::Wait;
         }
         if wanted || (rested && !lost.by_service) {
-            return true;
+            return NextServer::Start;
         }
         if lost.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
-            return false;
+            return NextServer::Wait;
         }
         lost.looked = Some(std::time::Instant::now());
-        answers()
+        if answers() { NextServer::Connect } else { NextServer::Wait }
     }
 
     /// The next app server is up: open the saved seats again that ran in the
@@ -6441,18 +6453,18 @@ mod tests {
             host.ctl().lock().unwrap().lost = true;
             core.notice_lost_app_server();
             assert!(core.apphost_replace_pending(), "the daemon keeps looking with nobody attached");
-            assert!(!core.next_server_due(|| false), "whoever ended it may still be at it");
+            assert_eq!(core.next_server_due(|| false), NextServer::Wait, "whoever ended it may still be at it");
             core.lost.as_mut().unwrap().looked = None;
-            assert!(core.next_server_due(|| true), "one that listens is used at once");
+            assert_eq!(core.next_server_due(|| true), NextServer::Connect, "one that listens is used at once, but none is started");
             core.replace_state = long_ago;
             core.lost.as_mut().unwrap().looked = None;
-            assert_eq!(core.next_server_due(|| false), !by_service);
+            assert_eq!(core.next_server_due(|| false), if by_service { NextServer::Wait } else { NextServer::Start });
             core.launch("asked".into(), "sleep".into(), vec!["300".into()]);
-            assert!(core.next_server_due(|| false), "somebody opens an app");
+            assert_eq!(core.next_server_due(|| false), NextServer::Start, "somebody opens an app");
             core.start_replacement(|| Replaced::Failed(std::io::Error::other("test")));
             let failed = core.wait_for_replacement(std::time::Duration::from_secs(5)).unwrap();
             core.finish_replacement(failed);
-            assert!(!core.next_server_due(|| true), "a failed try is not repeated at once");
+            assert_eq!(core.next_server_due(|| true), NextServer::Wait, "a failed try is not repeated at once");
         }
     }
 
