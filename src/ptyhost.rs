@@ -9,6 +9,8 @@ use alacritty_terminal::vte::ansi::{Color as AColor, NamedColor, Processor, StdS
 use alacritty_terminal::Term;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{Read, Write};
+use crate::apphost::wake::Wakers;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -153,6 +155,67 @@ impl EventListener for PtyResponder {
     }
 }
 
+/// Wake `wakers` when the child `pid` has exited. The end of its output does not
+/// tell: another program may hold the terminal open. This only waits, the exit
+/// code stays for [`AppInstance::is_alive`] to collect.
+fn wake_at_exit(pid: u32, wakers: Wakers) {
+    let wait = move || {
+        loop {
+            // SAFETY: `info` is a valid siginfo_t to write to, and unused.
+            let done = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            // Any other error: it was collected already, which is an exit too.
+            if done == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        wakers.wake_all();
+    };
+    // Without the thread the exit is still seen, up to a second later.
+    if let Err(e) = std::thread::Builder::new().name("exit".into()).stack_size(64 * 1024).spawn(wait) {
+        crate::dbg_log(&format!("ptyhost: no thread to wait for pid {pid}: {e}"));
+    }
+}
+
+/// Says whether anything that a frame shows has changed since a look at it.
+///
+/// Each change stores a number never used before in this process, so a new
+/// program in the same slot cannot repeat one of the old program. Whoever
+/// changes something calls [`mark`](Self::mark) AFTER the change; whoever
+/// copies reads [`get`](Self::get) BEFORE the copy. A change in between is then
+/// at worst copied twice, never missed.
+#[derive(Clone)]
+struct ChangeStamp {
+    number: Arc<AtomicU64>,
+    /// The connection threads to wake after each change.
+    wakers: Wakers,
+}
+
+impl ChangeStamp {
+    fn new(wakers: Wakers) -> ChangeStamp {
+        let stamp = ChangeStamp { number: Arc::new(AtomicU64::new(0)), wakers };
+        stamp.mark();
+        stamp
+    }
+
+    fn mark(&self) {
+        self.mark_output(0);
+    }
+
+    /// [`mark`](Self::mark) after the app wrote `bytes`.
+    fn mark_output(&self, bytes: usize) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.number.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+        self.wakers.wake_for_output(bytes);
+    }
+
+    fn get(&self) -> u64 {
+        self.number.load(Ordering::Acquire)
+    }
+}
+
 /// The child's exit code, captured exactly once at the first reap (tsk-cednkh
 /// round-2 item 9). `exit_code` alone is not a safe "already captured" flag:
 /// after a consumer drains it with [`take`](Self::take) it is `None` again, so a
@@ -217,6 +280,7 @@ pub struct AppInstance {
     bells: Arc<std::sync::atomic::AtomicU32>,
     clip: Arc<Mutex<Option<String>>>,
     shared: Arc<SharedEvents>,
+    changes: ChangeStamp,
     cols: u16,
     rows: u16,
     /// Wall-clock instant the child was spawned. Used by the activity monitor to
@@ -226,6 +290,9 @@ pub struct AppInstance {
     /// [`ExitCodeOnce`] (a deliberate stop or a drained code is never captured
     /// again; see [`kill`](Self::kill) and [`take_exit_code`](Self::take_exit_code)).
     exit: ExitCodeOnce,
+    /// How often [`snapshot`](Self::snapshot) copied the screen.
+    #[cfg(test)]
+    copies: std::sync::atomic::AtomicU64,
 }
 
 impl AppInstance {
@@ -238,6 +305,18 @@ impl AppInstance {
         cols: i32,
         rows: i32,
         cwd: Option<&std::path::Path>,
+    ) -> std::io::Result<AppInstance> {
+        AppInstance::spawn_waking(cmd, args, cols, rows, cwd, Wakers::default())
+    }
+
+    /// Like [`spawn`](Self::spawn); every change to the app also wakes `wakers`.
+    pub fn spawn_waking(
+        cmd: &str,
+        args: &[String],
+        cols: i32,
+        rows: i32,
+        cwd: Option<&std::path::Path>,
+        wakers: Wakers,
     ) -> std::io::Result<AppInstance> {
         let (cols, rows) = (cols.max(1) as u16, rows.max(1) as u16);
         let pty_system = native_pty_system();
@@ -318,6 +397,11 @@ impl AppInstance {
         let tclone = term.clone();
         let gclone = graphics.clone();
         let wclone = writer.clone();
+        let changes = ChangeStamp::new(wakers);
+        let changed = changes.clone();
+        if let Some(pid) = child.process_id() {
+            wake_at_exit(pid, changes.wakers.clone());
+        }
         std::thread::spawn(move || {
             let mut parser = Processor::<StdSyncHandler>::new();
             let mut tap = crate::kittygfx::GraphicsTap::new();
@@ -346,10 +430,19 @@ impl AppInstance {
                         }
                     }
                 }
+                // Covers all that output can change: the screen, cursor, modes
+                // and images, and the title, bell and clipboard events.
+                changed.mark_output(n);
             }
         });
 
-        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default() })
+        Ok(AppInstance { term, master: pair.master, writer, child, graphics, bells, clip, shared, changes, cols, rows, spawned_at: Instant::now(), exit: ExitCodeOnce::default(), #[cfg(test)] copies: Default::default() })
+    }
+
+    /// A number that is another one after every change to what a frame shows.
+    /// Read it before [`snapshot`](Self::snapshot) and the other values.
+    pub fn change_stamp(&self) -> u64 {
+        self.changes.get()
     }
 
     /// Bell rings since the last call (drained).
@@ -391,6 +484,8 @@ impl AppInstance {
 
     /// Convert the current emulator grid into a Tuiui [`CellBuffer`].
     pub fn snapshot(&self) -> CellBuffer {
+        #[cfg(test)]
+        self.copies.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = self.term.lock().unwrap();
         let grid = t.grid();
         // `Line(0)` is the top of the LIVE screen; history is at negative
@@ -427,6 +522,11 @@ impl AppInstance {
             }
         }
         buf
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copies(&self) -> u64 {
+        self.copies.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Plain text of lines `from..from+count`, numbered from the oldest
@@ -473,6 +573,7 @@ impl AppInstance {
         if let Ok(mut t) = self.term.lock() {
             t.resize(TermSize::new(self.cols as usize, self.rows as usize));
         }
+        self.changes.mark();
     }
 
     /// Forward raw input bytes to the child. Any keystroke snaps the view back
@@ -482,7 +583,10 @@ impl AppInstance {
     pub fn write_input(&mut self, bytes: &[u8]) -> bool {
         if !bytes.is_empty() {
             if let Ok(mut t) = self.term.lock() {
-                t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+                if t.grid().display_offset() != 0 {
+                    t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+                    self.changes.mark();
+                }
             }
         }
         self.writer.push(bytes.to_vec())
@@ -502,6 +606,7 @@ impl AppInstance {
                 Some(keys) => keys,
                 None => {
                     t.scroll_display(alacritty_terminal::grid::Scroll::Delta(lines));
+                    self.changes.mark();
                     return t.grid().display_offset();
                 }
             },
@@ -607,8 +712,18 @@ impl AppInstance {
         self.spawned_at
     }
 
+    /// Put an image and its placement in, as the app's output would.
+    pub fn inject_test_image(&self, id: u32, png: &[u8], at: crate::kittygfx::Placement) {
+        let mut g = self.graphics();
+        g.insert_image_for_test(id, png.to_vec());
+        g.push_placement_for_test(at);
+        drop(g);
+        self.changes.mark();
+    }
+
     /// Lock and return this app's captured Kitty-graphics state (placements +
-    /// decoded images), for the session to turn into image placements.
+    /// decoded images), for the session to turn into image placements. To read
+    /// only: a change made here would not reach a frame by itself.
     pub fn graphics(&self) -> std::sync::MutexGuard<'_, crate::kittygfx::GraphicsState> {
         self.graphics.lock().unwrap()
     }

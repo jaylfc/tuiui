@@ -19,7 +19,36 @@ use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The least time from one look at the apps to the next. An app that floods its
+/// screen is shown about 60 times a second.
+pub(crate) const PACE: Duration = Duration::from_millis(16);
+
+/// How long the apps must have been silent before a look: an app often draws its
+/// screen in several writes, and a look between them would show a torn picture.
+#[derive(Clone, Copy)]
+pub(crate) struct Settle {
+    /// After little output, such as the echo of a key.
+    pub little: Duration,
+    /// After more than [`MUCH`] bytes: a screen being drawn. An editor takes
+    /// several milliseconds between two parts of a large one.
+    pub much: Duration,
+    /// The longest wait after the first change, for an app that never pauses.
+    pub most: Duration,
+}
+
+pub(crate) const SETTLE: Settle = Settle { little: Duration::from_millis(2), much: Duration::from_millis(8), most: PACE };
+const MUCH: usize = 1024;
+
+impl Settle {
+    /// When to look after changes from `first` to `last` with `output` bytes.
+    fn look_at(self, first: Instant, last: Instant, output: usize, last_look: Option<Instant>) -> Instant {
+        let silence = if output > MUCH { self.much } else { self.little };
+        let quiet = (last + silence).min(first + self.most);
+        last_look.map_or(quiet, |at| quiet.max(at + PACE))
+    }
+}
 
 /// The app table every frontend connection shares.
 pub type SharedHost = Arc<Mutex<LocalAppHost>>;
@@ -55,6 +84,7 @@ fn replace_if_idle(local: &Mutex<LocalAppHost>, shutdown: &AtomicBool, req_id: u
     }
     crate::dbg_log(&format!("apphost: ReplaceIfIdle {req_id}: idle, exiting for the replacement"));
     shutdown.store(true, Ordering::SeqCst);
+    host.wakers().wake_all();
     HostEvt::ReplaceResult { req_id, replaced: true, reason: None }
 }
 
@@ -133,6 +163,9 @@ pub fn serve(listener: &RebindListener, local: &SharedHost) {
 /// always gets full grids on (re)connect.
 #[derive(Default)]
 struct ConnState {
+    /// The app's change stamp at the last look; the same one again means that
+    /// nothing below can differ, so the screen is not even copied.
+    last_stamp: HashMap<AppId, u64>,
     last_grid: HashMap<AppId, crate::buffer::CellBuffer>,
     last_placements: HashMap<AppId, Vec<crate::kittygfx::Placement>>,
     last_mouse: HashMap<AppId, crate::mouse::AppMouse>,
@@ -164,6 +197,7 @@ struct ConnState {
 
 impl ConnState {
     fn forget(&mut self, id: AppId) {
+        self.last_stamp.remove(&id);
         self.last_grid.remove(&id);
         self.last_placements.remove(&id);
         self.last_mouse.remove(&id);
@@ -192,15 +226,26 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     let Ok(reader_stream) = stream.try_clone() else { return false };
     let mut writer = stream;
 
+    // Registered before the roster is made, so that no change falls between.
+    let (waiter, look_anyway, settle) = {
+        let host = lock(local);
+        (host.wakers().register(), host.look_anyway, host.settle)
+    };
+
     // Frontend → channel on a reader thread.
     let (tx, rx) = mpsc::channel::<HostReq>();
+    let me = std::thread::current();
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader_stream);
         while let Ok(Some(req)) = recv_capped::<HostReq, _>(&mut r, crate::protocol::MAX_HOST_LINE) {
             if tx.send(req).is_err() {
                 break;
             }
+            me.unpark();
         }
+        // Hang up first, so that the woken thread sees it.
+        drop(tx);
+        me.unpark();
     });
 
     let mut st = ConnState::default();
@@ -233,6 +278,10 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     // exited). Keep APPLYING what it already sent, such as an `Input` queued
     // behind frames we were streaming, and stop writing.
     let mut peer_gone = false;
+    // When to look at the apps: after a change, and without one at `fallback`.
+    let mut first_change: Option<Instant> = None;
+    let mut fallback = Instant::now() + look_anyway;
+    let mut last_look: Option<Instant> = None;
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -251,6 +300,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             let reply = match req {
                 HostReq::Shutdown => {
                     shutdown.store(true, Ordering::SeqCst);
+                    lock(local).wakers().wake_all();
                     return false;
                 }
                 // tsk-b7wpsh: the daemon asks this app server to exit when it
@@ -275,6 +325,8 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     for id in drop {
                         st.forget(id);
                     }
+                    // The apps it asks for now are owed a picture.
+                    waiter.set(0);
                     None
                 }
                 HostReq::Input { app, bytes, req_id } => input(&mut lock(local), &mut st, AppId(app), &bytes, req_id),
@@ -311,17 +363,42 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             }
         }
 
-        if !peer_gone {
-            let out = collect_frames(&mut lock(local), &mut st);
+        if peer_gone {
+            // Only what it sent before is left to do; its reader thread wakes us.
+            std::thread::park_timeout(look_anyway);
+            continue;
+        }
+
+        let now = Instant::now();
+        if first_change.is_none() && waiter.is_set() {
+            first_change = Some(now);
+        }
+        // Later with every further change, so asked again after each sleep.
+        let due = first_change.map(|first| settle.look_at(first, waiter.last_change(), waiter.output(), last_look));
+        if due.is_some_and(|at| at <= now) || fallback <= now {
+            first_change = None;
+            waiter.clear();
+            let out = {
+                let mut host = lock(local);
+                #[cfg(test)]
+                {
+                    host.looks += 1;
+                }
+                collect_frames(&mut host, &mut st)
+            };
             for evt in &out {
                 if send(&mut writer, evt).is_err() {
                     peer_gone = true;
                     break;
                 }
             }
+            let done = Instant::now();
+            last_look = Some(done);
+            fallback = done + look_anyway;
+            continue;
         }
-
-        std::thread::sleep(Duration::from_millis(16));
+        let until = due.map_or(fallback, |at| at.min(fallback));
+        std::thread::park_timeout(until - now);
     }
 }
 
@@ -468,7 +545,13 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
             out.push(HostEvt::Respawned { req_id: 0, app: id.0, pid: host.pid(id) });
             *seen_respawn = respawn_total;
         }
+        // Read before the copy: a change meanwhile is then seen next time.
+        let stamp = host.change_stamp(id);
+        if stamp.is_some() && st.last_stamp.get(&id).copied() == stamp {
+            continue;
+        }
         let Some(grid) = host.snapshot(id) else { continue };
+        st.last_stamp.extend(stamp.map(|s| (id, s)));
         let placements = host.placements(id);
         let mouse = host.mouse_mode(id);
         let bracketed_paste = host.bracketed_paste(id);
@@ -539,4 +622,436 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
 #[doc(hidden)]
 pub fn server_serve_for_test(local: &SharedHost, stream: UnixStream, shutdown: &AtomicBool) {
     serve_frontend(local, stream, shutdown);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One app of 20x5 cells and one connection that has its picture already.
+    struct One {
+        host: LocalAppHost,
+        st: ConnState,
+        id: AppId,
+    }
+
+    impl One {
+        /// Runs `script`, which prints `ready` when it is done with its start.
+        fn new(script: &str) -> One {
+            let mut host = LocalAppHost::new();
+            let id = host.spawn("sh", &["-c".into(), script.into()], None, 20, 5).unwrap();
+            let mut one = One { host, st: ConnState::default(), id };
+            one.frame_with("the start", |f| text(f).contains("ready"));
+            one.settle();
+            one
+        }
+
+        /// Ticks until a frame fits, or fails after 5 s.
+        fn frame_with(&mut self, what: &str, fits: impl Fn(&HostEvt) -> bool) -> HostEvt {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(f) = collect_frames(&mut self.host, &mut self.st).into_iter().find(|e| fits(e)) {
+                    return f;
+                }
+                assert!(Instant::now() < deadline, "{what}: no frame shows it");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Ticks until nothing came for a while.
+        fn settle(&mut self) {
+            let mut quiet = Instant::now();
+            while quiet.elapsed() < Duration::from_millis(150) {
+                if !collect_frames(&mut self.host, &mut self.st).is_empty() {
+                    quiet = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn input(&mut self, line: &str) {
+            assert_eq!(self.host.try_input(self.id, line.as_bytes()), InputOutcome::Queued);
+        }
+    }
+
+    impl Drop for One {
+        fn drop(&mut self) {
+            self.host.kill(self.id);
+        }
+    }
+
+    fn text(e: &HostEvt) -> String {
+        let HostEvt::Frame { grid, .. } = e else { return String::new() };
+        (0..grid.height()).flat_map(|y| (0..grid.width()).map(move |x| (x, y))).filter_map(|(x, y)| grid.get(x, y).map(|c| c.ch)).collect()
+    }
+
+    /// The app server looked at every screen 60 times a second by copying it,
+    /// for every connection.
+    #[test]
+    fn a_screen_that_did_not_change_is_not_copied() {
+        let mut one = One::new("echo ready; exec cat");
+        let mut viewer = ConnState { watch: Some(HashSet::from([one.id.0])), ..Default::default() };
+        assert!(!collect_frames(&mut one.host, &mut viewer).is_empty(), "a new connection gets the picture");
+        let before = one.host.copies(one.id);
+        for _ in 0..50 {
+            assert!(collect_frames(&mut one.host, &mut one.st).is_empty());
+            assert!(collect_frames(&mut one.host, &mut viewer).is_empty());
+        }
+        assert_eq!(one.host.copies(one.id) - before, 0, "copies of a screen that did not change");
+        list_apps(&mut one.host);
+        assert_eq!(one.host.copies(one.id) - before, 0, "copies for the size in `tuiui ps`");
+    }
+
+    /// Every connection notices a change for itself.
+    #[test]
+    fn a_change_reaches_every_connection() {
+        let mut one = One::new("echo ready; exec cat");
+        let mut other = ConnState::default();
+        collect_frames(&mut one.host, &mut other);
+        one.input("word\r");
+        one.frame_with("typed text", |f| text(f).contains("word"));
+        let late = collect_frames(&mut one.host, &mut other);
+        assert!(late.iter().any(|f| text(f).contains("word")), "the other connection missed it");
+    }
+
+    // One test for each thing that changes a frame. A source that is forgotten
+    // means a picture that stays old until something else changes.
+
+    #[test]
+    fn output_modes_title_and_cursor_reach_the_frame() {
+        // Each line typed makes the app send one sequence.
+        let mut one = One::new("stty -echo; echo ready; while read -r l; do printf \"$l\"; done");
+        one.input("out\r");
+        one.frame_with("output", |f| text(f).contains("out"));
+        one.settle();
+        one.input("\\033]2;a title\\007\r");
+        one.frame_with("title", |f| matches!(f, HostEvt::Frame { title: Some(t), .. } if t == "a title"));
+        one.settle();
+        one.input("\\033[4;7H\r");
+        one.frame_with("cursor", |f| matches!(f, HostEvt::Frame { cursor: Some((6, 3)), .. }));
+        one.settle();
+        one.input("\\033[?25l\r");
+        one.frame_with("hidden cursor", |f| matches!(f, HostEvt::Frame { cursor: None, .. }));
+        one.settle();
+        one.input("\\033[?1000h\r");
+        one.frame_with("mouse mode", |f| matches!(f, HostEvt::Frame { mouse, .. } if mouse.report_click));
+        one.settle();
+        one.input("\\033[?2004h\r");
+        one.frame_with("bracketed paste", |f| matches!(f, HostEvt::Frame { bracketed_paste: true, .. }));
+        one.settle();
+        one.input("\\007\r");
+        one.frame_with("bell", |f| matches!(f, HostEvt::Frame { bells: 1, .. }));
+        one.settle();
+        one.input("\\033]52;c;aGk=\\007\r");
+        one.frame_with("clipboard", |f| matches!(f, HostEvt::Frame { clip: Some(c), .. } if c == "hi"));
+    }
+
+    #[test]
+    fn a_resize_reaches_the_frame() {
+        let mut one = One::new("trap '' WINCH; echo ready; exec sleep 60");
+        one.host.resize(one.id, 30, 7);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { grid, .. }] if (grid.width(), grid.height()) == (30, 7)), "{f:?}");
+    }
+
+    #[test]
+    fn scrolling_and_the_jump_back_on_input_reach_the_frame() {
+        let mut one = One::new("stty -echo; seq 1 40; echo ready; exec sleep 60");
+        one.host.scroll(one.id, 3);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { scroll_offset: 3, .. }]), "{f:?}");
+        one.input("x");
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { scroll_offset: 0, .. }]), "{f:?}");
+    }
+
+    #[test]
+    fn an_image_reaches_the_frame() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        one.host.inject_test_image(one.id, b"png");
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { images, placements, .. }] if images.len() == 1 && placements.len() == 1), "{f:?}");
+    }
+
+    /// The new program has a new emulator: nothing may take it for the old one.
+    #[test]
+    fn the_first_picture_after_a_respawn_reaches_the_frame() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        for n in 0..3 {
+            one.host.respawn(one.id, None, Some(&["-c".into(), format!("echo run{n}; exec sleep 60")]), None).unwrap();
+            one.frame_with("the new program", |f| text(f).contains(&format!("run{n}")));
+            one.settle();
+        }
+    }
+
+    /// Also when it stops watching an app and takes it up again.
+    #[test]
+    fn a_connection_that_watches_again_gets_the_picture() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        one.st.forget(one.id);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(f.iter().any(|f| text(f).contains("ready")), "{f:?}");
+    }
+
+    // One test for each thing that wakes a connection. Without a wake it would
+    // look after a minute only, so a source that is forgotten fails here.
+
+    struct Served {
+        host: SharedHost,
+        shutdown: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<bool>>,
+    }
+
+    struct Peer {
+        stream: UnixStream,
+        events: mpsc::Receiver<HostEvt>,
+    }
+
+    impl Served {
+        fn new() -> Served {
+            let mut host = LocalAppHost::new();
+            host.look_anyway = Duration::from_secs(60);
+            Served { host: Arc::new(Mutex::new(host)), shutdown: Default::default(), threads: Vec::new() }
+        }
+
+        fn connect(&mut self) -> Peer {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (host, shutdown) = (self.host.clone(), self.shutdown.clone());
+            self.threads.push(std::thread::spawn(move || serve_frontend(&host, theirs, &shutdown)));
+            let mut lines = BufReader::new(ours.try_clone().unwrap());
+            let (tx, events) = mpsc::channel();
+            std::thread::spawn(move || {
+                while let Ok(Some(e)) = recv_capped::<HostEvt, _>(&mut lines, crate::protocol::MAX_HOST_LINE) {
+                    if tx.send(e).is_err() {
+                        break;
+                    }
+                }
+            });
+            let peer = Peer { stream: ours, events };
+            peer.sees("the roster", |e| matches!(e, HostEvt::Roster { .. }));
+            peer
+        }
+
+        fn sh(&self, script: &str) -> AppId {
+            lock(&self.host).spawn("sh", &["-c".into(), script.into()], None, 20, 5).unwrap()
+        }
+
+        /// One connection and one app that it has seen to be `ready`.
+        fn ready(script: &str) -> (Served, Peer, AppId) {
+            let mut served = Served::new();
+            let peer = served.connect();
+            let id = served.sh(script);
+            peer.sees("the start", |e| text(e).contains("ready"));
+            peer.quiet();
+            (served, peer, id)
+        }
+
+        /// All connection threads end soon.
+        fn threads_end(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.threads.iter().any(|t| !t.is_finished()) {
+                assert!(Instant::now() < deadline, "a connection thread did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let mut host = lock(&self.host);
+            for id in host.list() {
+                host.kill(id);
+            }
+        }
+    }
+
+    impl Peer {
+        fn sees(&self, what: &str, fits: impl Fn(&HostEvt) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(e) if fits(&e) => return,
+                    Ok(_) => {}
+                    Err(e) => panic!("{what}: not told ({e})"),
+                }
+            }
+        }
+
+        fn quiet(&self) {
+            while self.events.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        }
+
+        fn ask(&mut self, req: HostReq) {
+            send(&mut self.stream, &req).unwrap();
+        }
+    }
+
+    #[test]
+    fn typed_text_and_its_echo_wake_the_connection() {
+        let (_served, mut peer, id) = Served::ready("echo ready; exec cat");
+        peer.ask(HostReq::Input { app: id.0, bytes: b"word".to_vec(), req_id: 0 });
+        peer.sees("the echo", |e| text(e).contains("word"));
+    }
+
+    #[test]
+    fn a_resize_a_scroll_and_an_image_wake_the_connection() {
+        let (served, peer, id) = Served::ready("trap '' WINCH; seq 1 40; echo ready; exec sleep 60");
+        lock(&served.host).scroll(id, 3);
+        peer.sees("the scrolling", |e| matches!(e, HostEvt::Frame { scroll_offset: 3, .. }));
+        peer.quiet();
+        lock(&served.host).try_input(id, b"x");
+        peer.sees("the jump back", |e| matches!(e, HostEvt::Frame { scroll_offset: 0, .. }));
+        peer.quiet();
+        lock(&served.host).resize(id, 30, 7);
+        peer.sees("the new size", |e| matches!(e, HostEvt::Frame { grid, .. } if grid.width() == 30));
+        peer.quiet();
+        lock(&served.host).inject_test_image(id, b"png");
+        peer.sees("the image", |e| matches!(e, HostEvt::Frame { images, .. } if images.len() == 1));
+    }
+
+    #[test]
+    fn a_new_app_and_a_respawn_wake_the_connection() {
+        let mut served = Served::new();
+        let peer = served.connect();
+        peer.quiet();
+        let id = served.sh("exec sleep 60");
+        peer.sees("an app that prints nothing", |e| matches!(e, HostEvt::Frame { app, .. } if *app == id.0));
+        peer.quiet();
+        lock(&served.host).respawn(id, None, None, None).unwrap();
+        peer.sees("the respawn", |e| matches!(e, HostEvt::Respawned { app, .. } if *app == id.0));
+    }
+
+    #[test]
+    fn watching_another_app_wakes_the_connection() {
+        let (_served, mut peer, id) = Served::ready("echo ready; exec sleep 60");
+        peer.ask(HostReq::Watch { apps: vec![] });
+        peer.quiet();
+        peer.ask(HostReq::Watch { apps: vec![id.0] });
+        peer.sees("its picture", |e| text(e).contains("ready"));
+    }
+
+    #[test]
+    fn an_exit_without_output_wakes_every_connection() {
+        let mut served = Served::new();
+        let (one, two) = (served.connect(), served.connect());
+        let id = served.sh("sleep 0.5; exit 3");
+        for peer in [one, two] {
+            peer.sees("the exit", |e| matches!(e, HostEvt::Gone { app, exit: Some(3) } if *app == id.0));
+        }
+    }
+
+    #[test]
+    fn an_exit_is_seen_while_another_program_holds_the_terminal() {
+        let mut served = Served::new();
+        let peer = served.connect();
+        let id = served.sh("(trap '' HUP; exec sleep 8) & sleep 0.5; exit 3");
+        peer.sees("the exit", |e| matches!(e, HostEvt::Gone { app, exit: Some(3) } if *app == id.0));
+    }
+
+    #[test]
+    fn an_exit_is_seen_after_the_terminal_was_closed() {
+        let mut served = Served::new();
+        let peer = served.connect();
+        let id = served.sh("exec sleep 1 <&- >&- 2>&-");
+        peer.sees("the exit", |e| matches!(e, HostEvt::Gone { app, .. } if *app == id.0));
+    }
+
+    #[test]
+    fn an_app_removed_by_someone_else_wakes_the_connection() {
+        let (served, peer, id) = Served::ready("trap '' HUP; echo ready; exec sleep 8");
+        // Without a kill, so that only the removal can have woken it.
+        lock(&served.host).remove(id);
+        peer.sees("that it is gone", |e| matches!(e, HostEvt::Gone { app, .. } if *app == id.0));
+    }
+
+    #[test]
+    fn a_shutdown_ends_every_connection() {
+        let mut served = Served::new();
+        let (mut one, two) = (served.connect(), served.connect());
+        two.quiet();
+        one.ask(HostReq::Shutdown);
+        served.threads_end();
+    }
+
+    #[test]
+    fn a_replacement_ends_every_connection() {
+        let mut served = Served::new();
+        let (mut one, two) = (served.connect(), served.connect());
+        two.quiet();
+        one.ask(HostReq::ReplaceIfIdle { req_id: 1 });
+        served.threads_end();
+    }
+
+    #[test]
+    fn a_closed_connection_ends_its_thread() {
+        let (mut served, peer, _id) = Served::ready("echo ready; exec sleep 60");
+        peer.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        served.threads_end();
+    }
+
+    #[test]
+    fn a_change_is_looked_at_soon_but_not_at_once() {
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        assert_eq!(SETTLE.look_at(now, now, 1, None), ms(2));
+        assert_eq!(SETTLE.look_at(now, now, 1, now.checked_sub(PACE * 9)), ms(2), "a key after a pause must not wait for a step");
+        assert_eq!(SETTLE.look_at(now, ms(5), 100, None), ms(7), "still writing");
+        assert_eq!(SETTLE.look_at(now, ms(5), 5000, None), ms(13), "drawing a screen");
+        assert_eq!(SETTLE.look_at(now, ms(60), 5000, None), now + PACE, "writing without a pause");
+        assert_eq!(SETTLE.look_at(now, now, 1, Some(now)), now + PACE, "a flood");
+    }
+
+    /// An app that draws its screen in several writes is shown when it is done.
+    #[test]
+    fn a_screen_drawn_in_parts_is_shown_whole() {
+        let mut served = Served::new();
+        lock(&served.host).settle = Settle { little: Duration::from_millis(400), much: Duration::from_millis(400), most: Duration::from_secs(20) };
+        let peer = served.connect();
+        served.sh("printf one; sleep 0.3; printf two; sleep 0.3; printf three; exec sleep 8");
+        peer.sees("the whole screen", |e| {
+            let now = text(e);
+            assert!(!now.contains("one") || now.contains("onetwothree"), "a part was shown: {now:?}");
+            now.contains("onetwothree")
+        });
+    }
+
+    /// An editor pauses while it draws a large screen, longer than after an echo.
+    #[test]
+    fn much_output_is_given_more_time() {
+        let mut served = Served::new();
+        lock(&served.host).settle = Settle { little: Duration::from_millis(50), much: Duration::from_millis(800), most: Duration::from_secs(20) };
+        let peer = served.connect();
+        served.sh("printf '%2000s\\033[Hone' ''; sleep 0.3; printf two; exec sleep 8");
+        peer.sees("the whole screen", |e| {
+            let now = text(e);
+            assert!(!now.contains("one") || now.contains("onetwo"), "a part was shown: {now:?}");
+            now.contains("onetwo")
+        });
+    }
+
+    /// An app that never stops writing is shown all the same.
+    #[test]
+    fn an_app_that_never_pauses_is_shown() {
+        let mut served = Served::new();
+        lock(&served.host).settle = Settle { little: Duration::from_secs(60), much: Duration::from_secs(60), most: Duration::from_millis(300) };
+        let peer = served.connect();
+        served.sh("while :; do printf x; sleep 0.05; done");
+        peer.sees("a part of it", |e| text(e).contains('x'));
+    }
+
+    /// Nothing happens: no look. A flood: no more looks than frames can be shown.
+    #[test]
+    fn looks_are_rare_when_idle_and_limited_in_a_flood() {
+        let (served, _peer, _id) = Served::ready("echo ready; sleep 3; exec yes");
+        let looks = || lock(&served.host).looks;
+        let before = looks();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(looks() - before, 0, "looks while nothing happened");
+        std::thread::sleep(Duration::from_millis(3000));
+        let (before, start) = (looks(), Instant::now());
+        std::thread::sleep(Duration::from_millis(1000));
+        let flood = looks() - before;
+        let most = start.elapsed().as_millis() / PACE.as_millis() + 2;
+        assert!(flood >= 5 && u128::from(flood) <= most, "{flood} looks in a second of flood, at most {most} expected");
+    }
 }
