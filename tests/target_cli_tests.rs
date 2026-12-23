@@ -1,6 +1,8 @@
 //! App targets by name on the scripting CLI. Each test runs the real binary
 //! against a private HOME / XDG_RUNTIME_DIR / USER.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -66,7 +68,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.cmd(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.cmd(a).output().expect("run tuiui"));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -140,7 +142,7 @@ fn restart_by_name() {
     env.start();
     let id = env.named("foo-bar", CAT);
     env.wait_capture("foo-bar", |c| c.contains("ready"));
-    let out = env.run(&["restart", "foo-bar", "--", "sh", "-c", "echo two; sleep 30"]);
+    let out = common::stop(&["restart", "foo-bar", "--", "sh", "-c", "echo two; sleep 30"], |a| env.run(a));
     assert!(out.status.success(), "restart failed: {out:?}");
     assert!(stdout(&out).starts_with(&format!("restarted app {id} ")), "{}", stdout(&out));
     let c = env.wait_capture("foo-bar", |c| c.contains("two"));
@@ -152,7 +154,7 @@ fn kill_app_by_name() {
     let env = Env::new("f");
     env.start();
     let id = env.named("foo-bar", CAT);
-    let out = env.run(&["kill-app", "foo-bar"]);
+    let out = common::stop(&["kill-app", "foo-bar"], |a| env.run(a));
     assert!(out.status.success(), "kill-app failed: {out:?}");
     assert!(stdout(&out).contains(&format!("app {id}")), "{}", stdout(&out));
 }
@@ -256,7 +258,7 @@ impl Inst {
 
 impl Drop for Inst {
     fn drop(&mut self) {
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -291,7 +293,7 @@ fn a_title_never_captures_another_apps_launch_name() {
     let b = i.launch(&["--name", "seat-b", "sh", "-c", &titled("seat-a")]);
     i.wait_name(a, "Elsewhere");
     i.wait_name(b, "seat-a");
-    let out = i.run(&["kill-app", "seat-a"]);
+    let out = common::stop(&["kill-app", "seat-a"], |a| i.run(a));
     assert!(out.status.success(), "{out:?}");
     assert!(stdout(&out).contains(&format!("app {a}")), "the title captured the address: {}", stdout(&out));
     i.round_trip("seat-b", "still here");
