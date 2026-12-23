@@ -1309,11 +1309,24 @@ fn kill(rest: &[String]) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let left: Vec<u32> = servers.iter().filter(|s| s.still_there()).map(|s| s.pid).collect();
-    if !left.is_empty() {
+    // One that the system does not let us name is in no note and in no list: it
+    // refuses the stop, and only its socket shows that it runs.
+    let answering = || -> Vec<&str> {
+        let at = [("the desktop process", "daemon-ctl.sock"), ("the app server", "apphost.sock")];
+        at.into_iter().filter(|(_, sock)| UnixStream::connect(socket_dir().join(sock)).is_ok()).map(|(who, _)| who).collect()
+    };
+    let mut answers = answering();
+    while !answers.is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(200));
+        answers = answering();
+    }
+    if !left.is_empty() || !answers.is_empty() {
         if taken.json {
-            print_lines(&[serde_json::json!({ "stopped": false, "reason": "still running", "pids": left }).to_string()])?;
+            print_lines(&[serde_json::json!({ "stopped": false, "reason": "still running", "pids": left, "answering": answers }).to_string()])?;
         } else {
-            eprintln!("tuiui kill: told to stop, but still running after {}s: pid {}", STOP_WAIT.as_secs(), left.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+            let pids = left.iter().map(|p| format!("pid {p}"));
+            let still: Vec<String> = pids.chain(answers.iter().map(|who| format!("{who} still answers"))).collect();
+            eprintln!("tuiui kill: told to stop, but still running after {}s: {}", STOP_WAIT.as_secs(), still.join(", "));
         }
         std::process::exit(1);
     }
@@ -2230,6 +2243,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         // That can take a while, and by now the app may be another process,
         // which nobody has confirmed.
         while look()?.map(|p| p.code()) != plan.as_ref().map(Plan::code) {
+            eprintln!("tuiui kill-app: another process runs there now. A saved seat of that name is switched off already; `tuiui seat start NAME` switches it on again.");
             plan = ask_stop(&taken, look)?;
         }
         confirmed.extend(plan.and_then(|p| p.sessions.ok()).unwrap_or_default());
