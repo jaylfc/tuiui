@@ -16,7 +16,7 @@ const TOOLS: &[(&str, &[&str], &[&str])] = &[
     ("kilo", &["kilo", "kilocode"], &["node_modules/@kilocode/cli"]),
     ("grok", &["grok"], &["node_modules/@xai-official/grok"]),
     ("antigravity", &["agy"], &[]),
-    ("hermes", &["hermes", "hermes-agent"], &[]),
+    ("hermes", &["hermes", "hermes-agent"], &["hermes-agent/ui-tui/dist"]),
     ("codex", &["codex"], &["node_modules/@openai/codex"]),
     // Cursor also installs itself as `agent`, too general a name on its own.
     ("cursor", &["cursor-agent"], &["cursor-agent/versions"]),
@@ -179,6 +179,8 @@ mod tests {
             ("python3 /home/u/.local/bin/hermes", Some("hermes")),
             ("python3.12 -m hermes_cli.main", Some("hermes")),
             ("/opt/x/Python.app/Contents/MacOS/Python /Users/u/bin/hermes", Some("hermes")),
+            // Hermes starts itself as a Python command text, and that starts this.
+            ("node --expose-gc /home/u/.hermes/hermes-agent/ui-tui/dist/entry.js", Some("hermes")),
             // Not a tool: shells, other programs, a tool's name as an argument.
             ("-bash", None),
             ("vim claude", None),
@@ -195,6 +197,9 @@ mod tests {
             ("bash /home/u/bin/devin.sh", None),
             ("python3 /home/u/src/command-code/x/build.py", None),
             ("node /home/u/src/cursor-agent/index.js", None),
+            ("node /home/u/src/hermes-agent/scripts/build.js", None),
+            ("node --expose-gc /home/u/src/hermes-agent/ui-tui/build.js", None),
+            ("node --expose-gc /home/u/src/other/ui-tui/dist/entry.js", None),
             ("agent", None),
             ("cmd", None),
             ("claudette", None),
@@ -246,6 +251,9 @@ mod tests {
         // A wrapper with another name, then the tool under node.
         let procs = [p(10, 1, 10, 20), p(20, 10, 20, 20), p(21, 20, 20, 20)];
         assert_eq!(found(&procs, &[(20, "sh /x/work"), (21, "node /x/grok")]), Some(("grok", 21, false)));
+        // Hermes: Python with a command text, which says nothing, then its screen.
+        let names = [(20, "python3 -I -c import"), (21, "node --expose-gc /home/u/.hermes/hermes-agent/ui-tui/dist/entry.js")];
+        assert_eq!(found(&procs, &names), Some(("hermes", 21, false)));
         // One tool runs another. The order in the list does not matter.
         let mut procs = [p(10, 1, 10, 30), p(30, 10, 30, 30), p(21, 30, 30, 30)];
         let names = [(30, "claude"), (21, "codex")];

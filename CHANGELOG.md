@@ -31,6 +31,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **Linux only now:** dvtm and vv, which do not build on macOS at present.
   - **macOS only now:** lazytrivy and valveFM, whose packages do not install or start on a plain Linux.
   - **Upgrade:** `tuiui reload` after the update. An app you already installed stays as it is. **Rollback:** reinstall the previous version, installed apps stay.
+- **Hermes is recognised as the version of today starts itself.** Why: `tuiui ps --watch --json` said that no coding tool runs in such an app, because Hermes now begins as a Python command text and shows its screen with Node.js. What: that Node.js program, `hermes-agent/ui-tui/dist/entry.js` in any folder, now counts as `hermes`; other files in a folder called `hermes-agent` do not. Nothing to set, for scripts and other programs that read this list. Upgrade: update tuiui; the command itself does the recognising, so running apps and the desktop need no restart. Rollback: reinstall the previous version, nothing is stored.
 
 ## [0.4.1] - 2026-12-23
 
