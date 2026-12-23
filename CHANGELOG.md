@@ -6,6 +6,19 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+The store can be used from scripts and other programs, tuiui does far less while nothing happens and shows what you type sooner, and it recovers by itself when its app server ends.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **The app server you are running keeps its older code** as long as apps run in it, and nobody has to end a session for this update. Until it is replaced, typing is not faster yet and the app server uses as much CPU as before; the rest of this release works with it.
+  - **Started by 0.3.1 or newer:** it is replaced on its own once no app is running.
+  - **Started by 0.3.0 or older:** it is never replaced on its own. When it suits you, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.** Settings → Updates shows whether yours is still on an older version.
+- Roll back by reinstalling 0.3.3 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.3.3 cannot read, and apps installed from the store stay.
+- **Measured on one Linux machine,** the time from a key to its picture with `cat`: 44 ms before and 26 ms now in the middle, and 66 ms before and 35 ms now for the slowest in a hundred. On a busy machine it is slower: 48 before and 28 now, 80 before and 54 now.
+- **Tested for this release:** the automatic tests on Linux and macOS, and an update from 0.3.3 with running apps and back again on both. `tuiui store install` really installed all 14 agents on Linux (x86_64 and arm64) and on an Apple-silicon Mac, without administrator rights. **Not tested:** an agent after signing in to it, a whole install as root, an Intel Mac beyond building it, CPU use on macOS and on small boards such as a Raspberry Pi, a run of several days, and the update button in Settings.
+
 ### Added
 - **`tuiui store list` and `tuiui store install <id>`: the store for scripts and other programs.** Why: a program that starts coding agents on your machines, such as taOS, had no way to see which ones are there or to install a missing one. For 14 coding agents: Claude Code, Codex, opencode, Hermes, Kilo Code, Antigravity, Amp, Grok Build, Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot.
   - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.
