@@ -754,7 +754,8 @@ mod tests {
     #[test]
     fn a_folder_that_others_can_change_is_not_used() {
         use std::os::unix::fs::PermissionsExt;
-        let own = private_dir().unwrap();
+        // Not the usual folder: the one of macOS is so long that one inside it is not used.
+        let own = private_dir_in([PathBuf::from("/tmp")]).unwrap();
         let (open, closed) = (own.join("o"), own.join("c"));
         for (d, mode) in [(&open, 0o777), (&closed, 0o700)] {
             std::fs::create_dir(d).unwrap();
