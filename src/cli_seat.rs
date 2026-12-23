@@ -393,7 +393,7 @@ fn start_one(store: &Store, name: &str) -> Outcome {
 }
 
 /// Refuse when no daemon runs; wait for an app server that is still coming up.
-fn need_host() -> Result<(), String> {
+pub fn need_host() -> Result<(), String> {
     if crate::attach_status().is_none() {
         return Err("no daemon running; `tuiui start` starts one and every enabled seat".into());
     }

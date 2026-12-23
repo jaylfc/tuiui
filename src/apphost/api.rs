@@ -72,9 +72,12 @@ pub trait AppHost: Send {
     /// at least out of reach: nothing this host answers is news any more.
     fn connection_lost(&self) -> bool { false }
 
-    /// systemd runs this app server. It brings a crashed one back by itself; one
-    /// that stays away was stopped on purpose.
-    fn kept_by_service(&self) -> bool { false }
+    /// The process of this app server if systemd runs it. It brings a crashed one
+    /// back by itself; one that stays away was stopped.
+    fn kept_by_service(&self) -> Option<u32> { None }
+
+    /// Somebody confirmed that this app server ends ([`crate::stopnote`]).
+    fn stop_confirmed(&self) -> bool { false }
 
     /// Ask the app server to exit IF it owns no running app (tsk-b7wpsh). The
     /// decision is made inside the app server in one atomic step under its host

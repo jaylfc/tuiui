@@ -52,17 +52,21 @@ fn now() -> u64 {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
 }
 
-/// Note in `dir` that these processes may stop. In place at once and whole, so
-/// nobody reads half of it.
+/// Note in `dir` that these processes may stop.
 pub fn write(dir: &Path, processes: &[Run]) -> std::io::Result<()> {
+    put(dir, NAME, &serde_json::to_vec(&Note { time: now(), processes: processes.to_vec() }).map_err(std::io::Error::other)?)
+}
+
+/// Write the file `name` in `dir` for the owner alone. In place at once and
+/// whole, so nobody reads half of it.
+pub(crate) fn put(dir: &Path, name: &str, text: &[u8]) -> std::io::Result<()> {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let new = dir.join(format!("{NAME}.{}-{n}", std::process::id()));
+    let new = dir.join(format!("{name}.{}-{n}", std::process::id()));
     // Left over from a process that had this pid and was ended while writing.
     let _ = std::fs::remove_file(&new);
-    let text = serde_json::to_vec(&Note { time: now(), processes: processes.to_vec() }).map_err(std::io::Error::other)?;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
-    let done = f.write_all(&text).and_then(|()| std::fs::rename(&new, dir.join(NAME)));
+    let done = f.write_all(text).and_then(|()| std::fs::rename(&new, dir.join(name)));
     if done.is_err() {
         let _ = std::fs::remove_file(&new);
     }
@@ -76,8 +80,17 @@ pub fn allows_me(dir: &Path) -> bool {
 }
 
 fn allows(dir: &Path, me: Run, now: u64) -> bool {
-    let note = std::fs::read(dir.join(NAME)).ok().and_then(|text| serde_json::from_slice::<Note>(&text).ok());
-    note.is_some_and(|n| n.time <= now && now - n.time <= GOOD_FOR && n.processes.contains(&me))
+    read(dir).is_some_and(|n| n.time <= now && now - n.time <= GOOD_FOR && n.processes.contains(&me))
+}
+
+fn read(dir: &Path) -> Option<Note> {
+    std::fs::read(dir.join(NAME)).ok().and_then(|text| serde_json::from_slice(&text).ok())
+}
+
+/// Whether the note in `dir` names `gone`, a process that has ended. Its age
+/// does not matter: it names this one run.
+pub fn named(dir: &Path, gone: Run) -> bool {
+    read(dir).is_some_and(|n| n.processes.contains(&gone))
 }
 
 /// What to say about a stop that came over `s` without a note. Ask while the
@@ -108,6 +121,7 @@ mod tests {
         assert!(allows(&dir, a, t) && allows(&dir, b, t));
         assert!(!allows(&dir, Run { started: 71, ..a }, t), "the pid came back");
         assert!(!allows(&dir, a, t + GOOD_FOR + 1), "too old");
+        assert!(named(&dir, a) && !named(&dir, Run { started: 71, ..a }));
         assert!(!allows(&dir, a, t - 5), "from the future");
         write(&dir, &[b]).unwrap();
         assert!(!allows(&dir, a, t), "the newest note counts");

@@ -625,22 +625,22 @@ pub fn ensure_started() -> bool {
     }
 }
 
-/// Whether systemd runs the app server at the other end of `s`. It serves the
+/// The app server at the other end of `s` if systemd runs it. It serves the
 /// default instance only. Never so with launchd: it leaves an agent that ended
 /// cleanly alone, so waiting for it could last for ever. Asking it to start the
 /// agent ([`ensure_started`]) always works.
-pub fn runs_app_server(s: &std::os::unix::net::UnixStream) -> bool {
-    crate::protocol::is_default_instance() && systemd_runs_peer(s)
+pub fn runs_app_server(s: &std::os::unix::net::UnixStream) -> Option<u32> {
+    let pid = crate::peercred::peer_pid(s)? as u32;
+    (crate::protocol::is_default_instance() && systemd_runs(pid)).then_some(pid)
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_runs_peer(s: &std::os::unix::net::UnixStream) -> bool {
-    let Some(pid) = crate::peercred::peer_pid(s) else { return false };
+fn systemd_runs(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| in_app_unit(&text))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn systemd_runs_peer(_: &std::os::unix::net::UnixStream) -> bool {
+fn systemd_runs(_: u32) -> bool {
     false
 }
 
@@ -648,6 +648,45 @@ fn systemd_runs_peer(_: &std::os::unix::net::UnixStream) -> bool {
 #[cfg(target_os = "linux")]
 fn in_app_unit(cgroup: &str) -> bool {
     cgroup.lines().any(|l| l.split('/').any(|part| part == SYSTEMD_UNIT))
+}
+
+/// How the main process of a unit ended.
+#[derive(Debug, PartialEq)]
+enum Ending {
+    /// systemd has not noticed the end yet.
+    NotYet,
+    /// By itself with exit code 0, as after a stop message.
+    Clean,
+    /// Any other way: a signal, `systemctl stop`, a crash, or it is another process.
+    Other,
+}
+
+/// Read `systemctl show -p ExecMainPID,ExecMainCode,ExecMainStatus`. The code
+/// is that of `waitid`: 1 means that the process ended by itself.
+fn ending(show: &str, pid: u32) -> Ending {
+    let of = |key: &str| show.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).and_then(|v| v.trim().parse::<u32>().ok());
+    match (of("ExecMainPID"), of("ExecMainCode"), of("ExecMainStatus")) {
+        (Some(p), Some(0), _) if p == pid => Ending::NotYet,
+        (Some(p), Some(1), Some(0)) if p == pid => Ending::Clean,
+        _ => Ending::Other,
+    }
+}
+
+/// Whether the app server `pid`, which systemd ran and which is gone, ended as
+/// after a stop message. Waits for systemd, some seconds at most.
+pub fn stopped_by_message(pid: u32) -> bool {
+    for _ in 0..20 {
+        let args = ["--user", "show", "-p", "ExecMainPID,ExecMainCode,ExecMainStatus", SYSTEMD_UNIT];
+        let Some(show) = crate::system::run_capped("systemctl", &args, 5) else { return false };
+        match ending(&show, pid) {
+            Ending::NotYet => std::thread::sleep(std::time::Duration::from_millis(100)),
+            e => {
+                crate::dbg_log(&format!("daemon: how the app server ended: {}", show.split_whitespace().collect::<Vec<_>>().join(" ")));
+                return e == Ending::Clean;
+            }
+        }
+    }
+    false
 }
 
 /// Look at what is installed and running.
@@ -1652,6 +1691,24 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_message_is_told_from_every_other_end() {
+        let show = |pid: u32, code: u32, status: u32| format!("ExecMainPID={pid}\nExecMainCode={code}\nExecMainStatus={status}\n");
+        assert_eq!(ending(&show(7, 1, 0), 7), Ending::Clean);
+        assert_eq!(ending(&show(7, 0, 0), 7), Ending::NotYet);
+        for (why, other) in [
+            ("systemctl stop", show(7, 2, 15)),
+            ("out of memory", show(7, 2, 9)),
+            ("a crash", show(7, 1, 101)),
+            ("another process", show(8, 1, 0)),
+            ("started again", show(8, 0, 0)),
+            ("reset", show(0, 0, 0)),
+            ("no answer", String::new()),
+        ] {
+            assert_eq!(ending(&other, 7), Ending::Other, "{why}");
+        }
+    }
+
     #[test]
     fn the_service_is_told_from_an_app_server_started_by_hand() {
         let base = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";

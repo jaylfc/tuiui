@@ -11,6 +11,7 @@ pub mod sendargs;
 pub mod sendkeys;
 pub mod ptyhost;
 pub mod apphost;
+pub mod comeback;
 pub mod window;
 pub mod wm;
 pub mod chrome;
