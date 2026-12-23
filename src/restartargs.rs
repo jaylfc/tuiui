@@ -69,6 +69,6 @@ pub fn json_line(app: u64, pid: Option<u32>) -> String {
 pub fn too_old_message(proto: u32) -> String {
     format!(
         "tuiui: the running app server is too old for restart (proto {proto}, needs {MIN_PROTO}). \
-         It updates the next time the app server starts, for example after tuiui kill (this closes all apps)."
+         It updates the next time the app server starts, for example after `tuiui kill`, which closes ALL apps and asks first."
     )
 }

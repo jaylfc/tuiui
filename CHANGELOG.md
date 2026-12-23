@@ -6,6 +6,35 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+`tuiui kill --help` ended every running app instead of printing its help. Now help never runs a command, a mistyped command does nothing, and every command that would end a running app asks first, in words an agent can read too.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running, and the app server does not have to be restarted.
+- **Until you have updated,** do not run `tuiui kill --help` or `tuiui reload --help`: 0.4.0 and older carry the command out. `tuiui --help` is safe.
+- **If a script or an agent of yours ends apps,** read "Breaking" below.
+- Roll back by reinstalling 0.4.0 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.4.0 cannot read. The commands act without a question again then.
+- **Tested for this release:** the automatic tests on Linux and macOS, among them every command with `--help`, with an unknown flag and with a word too many, next to a running app that had to stay. **Not tested:** `tuiui service uninstall` with a really installed service, and the question on screen in every terminal program.
+
+### Breaking
+- **Scripts have to confirm a stop.** `tuiui kill`, `kill-app`, `restart` and `seat stop` no longer end a running app at once when nobody can be asked: without a terminal, or inside a tuiui window. Nothing is stopped then and the exit code is 6. The same goes for `tuiui service uninstall`, and on macOS `tuiui service install`, when that would end the app server.
+  - **What to do:** ask first with `--json`, look at `sessions`, then pass on the code: `code=$(tuiui kill-app work --json | jq -r .confirm)`, then `tuiui kill-app --confirm "$code" work`. `--confirm` goes right after the command. The code fits only the sessions that were listed, so it cannot be written into a script once and for all.
+  - **No question** where nothing would end: no app runs, `kill-app all` (it only clears away apps that have ended), `tuiui reload`.
+- **Unknown flags and extra words are refused** with exit code 2, by every command. Many ignored them before, so `tuiui reload now` reloaded.
+- **`tuiui msg` no longer passes on** `Shutdown`, `ConfirmCloseYes`, `ActivityKill` and `ActivityConfirmKill`, which end apps or answer a question on somebody's screen. Use `tuiui kill` or `tuiui kill-app`.
+
+### Added
+- **A question before apps end, for people and for agents.** Why: an agent that only wanted to read the help ended its own session and everybody else's.
+  - **In a terminal** you see the sessions that would end and answer `y`. `Enter` alone keeps everything running.
+  - **An agent or a script** gets the same as text (or JSON with `--json`): that nothing was stopped, the name and state of each session that would end, whether it runs inside one of them itself, and the exact command that confirms it. If a session starts or ends in between, that command is refused and the new list shown.
+  - **`Ctrl+Space` then `Q`** opens the Shut Down dialog instead of ending everything at one key. **Cancel** is selected; `←`/`→` or `Tab` and `Enter` choose. The dialogs of the host-name menu (Exit, Restart, Shut Down) can be answered from the keyboard the same way.
+- **Help for every command:** `tuiui <command> --help` (or `-h`) prints how to use it, `tuiui --help` lists them all. What follows `--` or the program of `tuiui launch` still belongs to that program: `tuiui launch htop --help` opens htop's help.
+- **One line in `~/tuiui-debug.log` for every stop:** which command, from which process or app, which apps, and how it was confirmed. Stops on screen (the close dialog, the Activity Monitor, Shut Down) are logged too.
+
+### Fixed
+- **`--help` after a command no longer runs it.** `tuiui kill --help` ended the desktop with all its apps and `tuiui reload --help` reloaded it. In all earlier versions.
+
 ## [0.4.0] - 2026-12-23
 
 The store can be used from scripts and other programs, tuiui does far less while nothing happens and shows what you type sooner, and it recovers by itself when its app server ends. It also refuses a saved machine whose address `ssh` would read as an option, and brings store recipes up to date.

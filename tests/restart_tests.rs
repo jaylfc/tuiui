@@ -190,6 +190,6 @@ fn restart_refuses_an_old_apphost_with_the_exact_message() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         text(&out.stderr),
-        "tuiui: the running app server is too old for restart (proto 6, needs 7). It updates the next time the app server starts, for example after tuiui kill (this closes all apps)."
+        "tuiui: the running app server is too old for restart (proto 6, needs 7). It updates the next time the app server starts, for example after `tuiui kill`, which closes ALL apps and asks first."
     );
 }

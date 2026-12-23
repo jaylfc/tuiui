@@ -56,7 +56,7 @@ tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with m
 | `Ctrl+Space` then `r` | **Rename** the focused window (type a new name, Enter) | `tuiui msg '"RenameFocused"'` |
 | `Ctrl+Space` then `?` (or `h`) | **Help**: show this shortcut cheatsheet in-app (any key dismisses) | `tuiui msg '"ToggleHelp"'` |
 | `Ctrl+Space` then `q` | Detach (apps keep running in the background) | `tuiui msg '"DetachClient"'` (what `tuiui attach --takeover` sends) |
-| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app) | `tuiui kill` |
+| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app). Asks first, with **Cancel** selected: `←`/`→` or `Tab` to select **Shut Down**, then `Enter` | `tuiui kill` (asks too) |
 
 Without the leader: `Ctrl+Alt+↑` / `↓` maximize / minimize, `Ctrl+Alt+←` / `→` snap left / right, `Ctrl+Alt+q` detaches.
 
@@ -68,7 +68,7 @@ Forget a shortcut? Press **`Ctrl+Space` then `?`** for the in-app cheatsheet.
 
 Set the grid (rows × columns), gap, and auto-tile from **Settings → Windows**.
 
-In the **Activity Monitor** (`Ctrl+Space` then `A`): `↑`/`↓` select an app, `Enter` or `k` kills it (confirm with `Enter`/`y`, cancel with `Esc`/`n`), `K` kills every exited app, `r` refreshes, `Esc` closes. From scripts: `tuiui ps --json` and `tuiui kill-app <app|all>`.
+In the **Activity Monitor** (`Ctrl+Space` then `A`): `↑`/`↓` select an app, `Enter` or `k` kills it (confirm with `Enter`/`y`, cancel with `Esc`/`n`), `K` kills every exited app, `r` refreshes, `Esc` closes. From scripts: `tuiui ps --json` and `tuiui kill-app <app|all>` (it asks first, see [Commands that end apps ask first](#commands-that-end-apps-ask-first)).
 
 In the **working-directory picker** (opens when launching a coding agent): `↑`/`↓` to move, `→`/`←` to expand/collapse, `n` to make a new folder, `.` to toggle hidden dirs, `Enter` to open there, `Esc` to cancel.
 
@@ -125,7 +125,7 @@ tuiui wait <app> --for idle|blocked|working|paused|exited|change [--after MS] [-
                           # exit 3 on the default 600 s timeout
 tuiui attach             # attach (or `tuiui open` to take over from another client)
                          # Ctrl+Space then q detaches; everything keeps running
-tuiui kill               # stop the daemon and its apps
+tuiui kill               # stop the daemon and its apps (asks first)
 ```
 
 #### Saved seats
@@ -207,7 +207,7 @@ Update later from inside the app (**Settings → Updates → Check / Update**), 
 
 ```bash
 cargo install --git https://github.com/jaylfc/tuiui --force
-tuiui kill && tuiui     # restart the daemon onto the new build
+tuiui reload            # restart the desktop onto the new build; apps keep running
 ```
 
 For an instance you named, put `--instance DIR` in both commands; without it they act on the default one.
@@ -255,10 +255,11 @@ tuiui view <app>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --read-only watches without sending input or resizing (numeric id only)
 tuiui capture <app>  # print the last N lines of an app's screen (--lines N, --json)
 tuiui send <app> [--enter] [--keys] <text>  # type into an app (--keys reads names like C-c Up Enter)
-tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, same window
-tuiui kill-app <app|all>  # kill one hosted app (`all` reaps exited apps)
+tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, same window (asks first)
+tuiui kill-app <app|all>  # kill one hosted app, asks first (`all` reaps exited apps)
 tuiui version   # print the version (--json adds the protocol numbers)
-tuiui kill       # shut the daemon down (closes all windows)
+tuiui kill       # shut the daemon down (closes all windows), asks first
+tuiui <command> --help   # how to use a command; help never runs it
 
 # Control a running desktop from any shell (also how the AI assistant drives it):
 tuiui launch btop          # open a new window running btop
@@ -274,6 +275,41 @@ down** from the top-right host-name menu (`▾`), `tuiui kill`, or `Ctrl+Space` 
 `Q`. That same menu also has **Restart** (reload the UI, apps stay alive — see
 *live updates* above). The socket lives in a per-user `0700` directory
 (`$XDG_RUNTIME_DIR` or the temp dir).
+
+#### Commands that end apps ask first
+
+`tuiui kill`, `kill-app`, `restart` and `seat stop` ask before they end a running
+app, and `service uninstall` (on macOS `service install` too) before it ends the
+app server. In a terminal you see what would stop and answer `y`; `Enter` alone
+keeps everything running. A script, or an agent inside a tuiui window, is not
+asked but refused: nothing is stopped, the exit code is 6, and the text says what
+would end, whether the caller's own session is among it, and the exact command
+that confirms it:
+
+```console
+$ tuiui kill </dev/null
+tuiui kill: nothing was stopped, this needs a confirmation.
+This would end the app server of /run/user/1000/tuiui-me and 2 running sessions:
+  app 1  work  (claude, working)
+  app 2  logs  (tail, unknown)
+You do not run inside one of them, as far as the process list shows.
+If all of this is meant to end, run exactly:
+  tuiui --instance /run/user/1000/tuiui-me kill --confirm 7e4b0c1d
+The code is only for this list. If it changes, tuiui asks again.
+```
+
+The code fits these sessions only: when one starts or ends in between, tuiui
+refuses again and shows the new list. For scripts, `--json` gives the same as one
+line of JSON:
+
+```bash
+code=$(tuiui kill-app work --json | jq -r '.confirm // empty')    # .sessions lists what would end
+[ -z "$code" ] || tuiui kill-app --confirm "$code" work
+```
+
+`tuiui reload` ends no app and does not ask. Every stop leaves one line in
+`~/tuiui-debug.log`: which command, from which process or app, and how it was
+confirmed.
 
 Configuration lives at `~/.config/tuiui/config.toml` (see [example below](#configuration)). On first run with no config, tuiui opens your `$SHELL` and auto-detects installed TUIs.
 
@@ -304,7 +340,7 @@ and to have `tuiui start` open your [saved seats](#saved-seats) once each time:
 ```bash
 tuiui service install      # set up and start the service for this platform
 tuiui service status       # what is installed, what runs, and whether it starts at boot
-tuiui service uninstall    # remove it; on macOS and systemd this closes the desktop and its apps
+tuiui service uninstall    # remove it; on macOS and systemd this closes the desktop and its apps (asks first)
 ```
 
 Per platform (chosen automatically):

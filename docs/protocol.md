@@ -202,7 +202,12 @@ Lifecycle:
   `{"attached":bool}`; never reaches the session.
 - `DetachClient`: detach the attached client (apps keep running); sent on the
   control socket by `tuiui attach --takeover`.
-- `Shutdown`: shut the daemon down (kills all apps); sent by `tuiui kill`.
+- `Shutdown`: shut the daemon down (kills all apps); sent by `tuiui kill` once
+  it is confirmed. The socket itself does not ask: a client that sends this has
+  to ask first. `tuiui msg` refuses it.
+- `AskShutdown`: open the Shut Down dialog on screen (`Ctrl+Space` then `Q`),
+  with Cancel selected. While it is open, `ConfirmCloseYes` carries out the
+  selected button and `ConfirmCloseNo` cancels.
 - `Reload`: restart the frontend only, keeping the apphost and apps alive.
 
 ## 6. Takeover
@@ -448,7 +453,7 @@ except `tuiui view`, which renders full-screen in the current one.
   exit 1 before anything is started.
 - `tuiui seat add <name> [--cwd DIR] [--max] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] -- <cmd> [args...]`,
   `seat list [--json]`, `seat remove <name>`, `seat start <name>|--all`,
-  `seat stop <name>|--all`: saved seats, kept in `seats.toml` beside
+  `seat stop [--confirm CODE] [--json] <name>|--all`: saved seats, kept in `seats.toml` beside
   `config.toml`. The daemon knows nothing about them: the CLI launches a seat
   with the same `ClientMsg::Launch` as `tuiui launch` and ends it with
   `HostReq::Kill`. `list --json` prints an array of `{"name","cwd","max",
@@ -501,7 +506,7 @@ except `tuiui view`, which renders full-screen in the current one.
   `{"app":ID,"lines":[...]}`. An app with no text yet prints nothing.
   Exit 0; 1 for no apphost, an unknown app id, an
   apphost older than protocol v4 or a timeout; 2 for bad arguments.
-- `tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace
+- `tuiui restart [--confirm CODE] <app> [--cwd DIR] [--json] [-- <cmd> [args...]]`: replace
   the program in an app's pane, keeping its window, app id, label and dock
   entry. `--json` and `--cwd` are recognised only BEFORE `--`; everything
   after it is the new command, passed through untouched (`tuiui restart 5 --
@@ -540,7 +545,8 @@ except `tuiui view`, which renders full-screen in the current one.
   if none arrives, or the app has not enabled DECSET 2004, the text is sent
   raw. `--keys` text is never wrapped. The `\r` from `--enter` goes after the
   closing marker.
-- `tuiui kill-app <app|all>`: close one hosted app (`all` reaps exited apps).
+- `tuiui kill-app [--confirm CODE] [--json] <app|all>`: close one hosted app
+  (`all` reaps exited apps, which needs no confirmation).
 - `tuiui wait <app> --for STATE[,STATE...]|change [--after MS] [--timeout SECS] [--json]`:
   poll the app's agent state until a requested state is reached, print it,
   and exit 0. `STATE` is one of `idle`, `blocked`, `working`, `paused`,
@@ -554,7 +560,31 @@ except `tuiui view`, which renders full-screen in the current one.
   apphost connection; none is held open past 9 s (3 s without a byte). With
   `--json`, prints `{"app":N,"state":..,"state_since":N}`.
 - `tuiui version [--json]`: print the version and protocol numbers.
-- `tuiui kill`: stop the daemon and the apphost.
+- `tuiui kill [--confirm CODE] [--json]`: stop the daemon and the apphost.
+
+**Confirming a stop.** `kill`, `kill-app`, `restart`, `seat stop`, `service
+uninstall` and, on macOS, `service install` end running apps, so they ask. With
+stdin and stderr on a terminal, outside every tuiui app and without `--json`,
+the question is `[y/N]`. Everybody else is refused: exit 6, nothing stopped, the
+question on stderr. With `--json` the refusal is one line on stdout instead
+(not for `service`):
+`{"stopped":false,"reason":"confirm"|"changed","command","instance",
+"app_server":bool,"sessions":[{"id","name","cmd","pid","started","state",
+"caller"}]|null,"caller_inside":bool,"confirm":CODE,"confirm_command"}`.
+`app_server` says that the app server ends too, `sessions` is `null` when it
+does not say what it runs, and `caller` marks the app the command runs in.
+`--confirm CODE` carries the stop out if the code still fits. It is made from
+the command, its arguments, the instance, and the pid and start time of the
+server and of every app that would end; titles and states do not change it. If
+it does not fit, the answer is a new refusal with `"reason":"changed"`. Nothing
+to end means no question. After a confirmed stop, `kill`, `kill-app` and `seat
+stop` print a line with `"stopped":true` for `--json`; `restart` prints what is
+described above.
+
+**Help and mistakes.** `--help` or `-h` after any command prints how to use it
+and never runs it. In `launch`, `seat add` and `restart`, what follows the
+program or `--` belongs to that program. An unknown flag or a word too many is
+exit 2, and nothing was done.
 
 **App targets.** Every command above that takes `<app>` (`text`, `capture`,
 `restart`, `send`, `kill-app`, `view`, `wait`) accepts an app id or an app name, like a
@@ -582,7 +612,8 @@ hang.
 
 Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
 busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
-error or a missing terminal.
+error or a missing terminal; 6 nothing was stopped, because nobody confirmed it
+(see "Confirming a stop").
 `tuiui ps --json` prints `{"proto":N,"instance":DIR,"apps":[...]}`, where
 `instance` is this instance's socket directory (the same path its daemon and
 apphost carry on argv as `--instance <dir>`, and the value `tuiui --instance
