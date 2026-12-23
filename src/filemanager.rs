@@ -243,6 +243,11 @@ impl<F: FsOps> FileManager<F> {
         let Some(e) = t.entries.get(t.cursor) else { return vec![]; };
         use crate::openwith::Role::*;
         match e.role {
+            Text | Code | Pdf if self.fs.is_remote() => {
+                let mut v = vec!["No preview of files".to_string(), "on another machine yet.".into(), "Copy it here first.".into()];
+                v.truncate(max);
+                v
+            }
             Text | Code => read_head(&e.path, max),
             Pdf => pdf_preview(&e.path, max),
             Directory => vec![format!("{} \u{2014} folder", e.name)],
@@ -259,7 +264,11 @@ impl<F: FsOps> FileManager<F> {
     }
 
     /// Image entries (index, path) in the current view that should have a thumbnail.
+    /// None on another machine: the loader reads files of this one.
     pub fn thumbnail_requests(&self) -> Vec<(usize, std::path::PathBuf)> {
+        if self.fs.is_remote() {
+            return Vec::new();
+        }
         self.tab()
             .entries
             .iter()
@@ -277,13 +286,13 @@ impl<F: FsOps> FileManager<F> {
     /// Non-image entries (index, role) that should show a role-icon tile —
     /// the same `icons::role_icon_png` tiles the desktop uses, one PNG shared
     /// by every entry of that role. Image entries use `thumbnail_requests`
-    /// (their own file's contents) instead.
+    /// (their own file's contents) instead, except on another machine.
     pub fn role_icon_requests(&self) -> Vec<(usize, crate::openwith::Role)> {
         self.tab()
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.role != crate::openwith::Role::Image)
+            .filter(|(_, e)| e.role != crate::openwith::Role::Image || self.fs.is_remote())
             .map(|(i, e)| (i, e.role))
             .collect()
     }
@@ -381,6 +390,9 @@ impl<F: FsOps> FileManager<F> {
         let is_dir = entry.is_dir;
         match resolve(&path, is_dir, &self.handlers) {
             OpenAction::Navigate => self.navigate_to(path),
+            _ if self.fs.is_remote() => {
+                self.status = "Opening files on another machine is not supported yet. Copy it here first.".into();
+            }
             OpenAction::Builtin("@image") => {
                 self.action = Some(FileManagerAction::OpenImage(path));
             }
@@ -537,6 +549,10 @@ impl<F: FsOps> FileManager<F> {
     }
 
     pub fn begin_get_info(&mut self) {
+        if self.fs.is_remote() {
+            self.status = "Get Info for files on another machine is not supported yet. Copy it here first.".into();
+            return;
+        }
         self.overlay = Some(Overlay::GetInfo { idx: self.tab().cursor });
     }
 
@@ -1185,6 +1201,41 @@ mod tests {
         let buf = fm.render(80, 24);
         assert_eq!(buf.width(), 80);
         assert_eq!(buf.height(), 24);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A file at the same path on this machine must never stand in for the one
+    /// the window shows.
+    #[test]
+    fn a_remote_window_never_uses_a_file_of_this_machine() {
+        let d = tmp("remotewin");
+        fs::write(d.join("a.txt"), "FROM HERE").unwrap();
+        fs::write(d.join("b.png"), "FROM HERE").unwrap();
+        fs::write(d.join("c.pdf"), "FROM HERE").unwrap();
+        fs::create_dir(d.join("sub")).unwrap();
+        let here = FileManager::new_local(d.clone(), BTreeMap::new());
+        let mut fm = FileManager::new_remote("tuiui-test.invalid".into(), None, d.clone(), BTreeMap::new());
+        fm.tab_mut().entries = here.entries().to_vec();
+        let find = |fm: &DynFileManager, n: &str| fm.entries().iter().position(|e| e.name == n).unwrap();
+        for name in ["a.txt", "b.png", "c.pdf"] {
+            fm.set_status(String::new());
+            fm.tab_mut().cursor = find(&fm, name);
+            fm.activate();
+            assert!(fm.take_action().is_none() && fm.overlay().is_none(), "{name}: opened");
+            assert!(fm.status().contains("another machine"), "{name}: {}", fm.status());
+            assert!(!fm.preview_lines(20).join(" ").contains("FROM HERE"), "{name}: preview");
+            fm.set_status(String::new());
+            fm.begin_get_info();
+            assert!(fm.overlay().is_none() && fm.status().contains("another machine"), "{name}: info");
+        }
+        assert!(fm.preview_lines(20).join(" ").contains("another machine"), "the preview says why");
+        assert!(fm.thumbnail_requests().is_empty(), "no picture of this machine");
+        assert_eq!(fm.role_icon_requests().len(), 4, "a picture has the icon of its kind");
+        assert_eq!(here.thumbnail_requests().len(), 1, "here as before");
+        // Folders open as before.
+        fm.tab_mut().cursor = find(&fm, "sub");
+        fm.activate();
+        assert_eq!(fm.cwd(), d.join("sub"));
         let _ = fs::remove_dir_all(&d);
     }
 
