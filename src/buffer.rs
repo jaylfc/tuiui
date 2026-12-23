@@ -1,6 +1,6 @@
 use crate::cell::{Cell, Rgba};
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CellBuffer {
     w: i32,
     h: i32,
@@ -34,6 +34,28 @@ impl CellBuffer {
     }
     pub fn get(&self, x: i32, y: i32) -> Option<&Cell> { self.idx(x, y).map(|i| &self.cells[i]) }
     pub fn set(&mut self, x: i32, y: i32, c: Cell) { if let Some(i) = self.idx(x, y) { self.cells[i] = c; } }
+    /// The cells of row `y`, which must be inside.
+    pub fn row(&self, y: i32) -> &[Cell] {
+        let from = (y * self.w) as usize;
+        &self.cells[from..from + self.w as usize]
+    }
+    /// Replace row `y`, which must be inside, and its wide-char spacer columns.
+    pub fn set_row(&mut self, y: i32, cells: impl Iterator<Item = Cell>, spacers: &[u32]) {
+        let from = (y * self.w) as usize;
+        for (old, new) in self.cells[from..from + self.w as usize].iter_mut().zip(cells) {
+            *old = new;
+        }
+        self.spacers.retain(|i| *i as usize / self.w.max(1) as usize != y as usize);
+        for x in spacers {
+            self.mark_spacer(*x as i32, y);
+        }
+    }
+    /// The wide-char spacer columns of row `y`.
+    pub fn spacers_in(&self, y: i32) -> impl Iterator<Item = u32> + '_ {
+        let (from, to) = ((y * self.w) as u32, ((y + 1) * self.w) as u32);
+        let first = self.spacers.partition_point(|i| *i < from);
+        self.spacers[first..].iter().take_while(move |i| **i < to).map(move |i| i - from)
+    }
     pub fn fill(&mut self, c: Cell) { self.cells.fill(c); }
     pub fn write_str(&mut self, x: i32, y: i32, s: &str, fg: Rgba, bg: Rgba) {
         for (i, ch) in s.chars().enumerate() {

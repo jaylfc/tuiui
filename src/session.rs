@@ -1763,6 +1763,7 @@ impl SessionCore {
     /// For the in-process `LocalAppHost` this just updates a local map (cheap);
     /// for `RemoteAppHost` it sends `SetMeta` so a restarted frontend can restore.
     pub fn sync_app_meta(&mut self) {
+        self.apphost.ask_for_lost_pictures();
         let mut updates: Vec<(AppId, WindowId, Vec<u8>)> = Vec::new();
         for w in self.wm.z_ordered() {
             if let Some(WinContent::App(aid)) = self.contents.get(&w.id) {

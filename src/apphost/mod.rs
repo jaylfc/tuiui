@@ -11,6 +11,7 @@ mod host;
 pub mod proto;
 pub mod server;
 mod remote;
+pub mod rows;
 pub mod wake;
 
 pub use api::AppHost;

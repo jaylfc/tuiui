@@ -41,6 +41,12 @@ carry user-visible feature work and the occasional breaking config change.
   - **How:** nothing to set.
   - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
   - **Limitations:** another time zone shows with the next minute, not the next second. For about a second after you attach, the processor number is the average of the time you were away. While a terminal is attached, the network, volume and Bluetooth tools still run every three seconds, and on macOS the battery is asked for every second.
+- **The app server sends only the rows of a screen that changed.**
+  - **Why:** for each typed letter it sent the whole screen to the desktop, about 150 bytes for every cell: 1.5 MB for a window of 200 x 50. On a small machine that took longer than everything else.
+  - **What:** only rows that differ are sent, and neighbouring cells that look the same share one description. If a message is lost, the desktop asks for the whole screen again.
+  - **How:** nothing to set.
+  - **Upgrade:** it needs the new app server. After an update tuiui starts the new one by itself as soon as no app is running; until then everything works as before, at the old speed. **Rollback:** reinstall the previous version and `tuiui reload`; old and new versions understand each other. Nothing is stored.
+  - **Limitations:** `tuiui view` still gets whole screens, and so does your terminal's side of the desktop its cells one by one.
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**
   - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A typed letter waited for the next of these steps.
   - **What:** it sleeps until an app or you do something, then sends only the apps that changed, once they have been silent for 2 ms, or for 8 ms while a larger part of a screen is being drawn, and after 16 ms at the latest; at most about 60 times a second. So a page that an app draws in several steps is shown whole in most cases. A key goes to the app at once. `tuiui ps` no longer copies screens to learn their size.

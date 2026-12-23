@@ -36,6 +36,14 @@ pub enum HostReq {
     /// and the connection just keeps getting every frame, which the CLI
     /// tolerates.
     Watch { apps: Vec<u64> },
+    /// (v13+) From now on send this connection's pictures as `Frame.rows`, and
+    /// the next one of each app in `again` in full, because one before it was
+    /// lost. The first request makes the next picture of every app a full one.
+    /// Check the roster for [`PICTURES_PROTO`] before.
+    Pictures {
+        #[serde(default)]
+        again: Vec<u64>,
+    },
     /// (v4+) Read `count` lines of the app's text starting at line `from`,
     /// numbered from the oldest retained scrollback line (0) through the end
     /// of the screen. The apphost replies with `HostEvt::Text` on this
@@ -160,7 +168,14 @@ pub struct ImgBlob {
 /// delivered. Without one only a loss is reported. Additive, MIN_COMPAT
 /// unchanged: an older apphost ignores the field and never answers, so a
 /// frontend checks the roster `proto >= 12` before it waits for the answer.
-pub const PROTO_VERSION: u32 = 12;
+///
+/// v13: `HostReq::Pictures` asks for pictures as `Frame.rows`, only the changed
+/// rows. Additive, MIN_COMPAT unchanged: without the request `Frame.grid` is as
+/// before, and an older apphost never sends rows.
+pub const PROTO_VERSION: u32 = 13;
+
+/// The first protocol version that understands `HostReq::Pictures`.
+pub const PICTURES_PROTO: u32 = 13;
 
 /// The first protocol version that answers `HostReq::Input`.
 pub const INPUT_REPLY_PROTO: u32 = 12;
@@ -271,6 +286,10 @@ pub enum HostEvt {
         /// Lines the view is scrolled back into history, 0 = live (v8+).
         #[serde(default)]
         scroll_offset: u32,
+        /// The picture for a connection that asked with `HostReq::Pictures`
+        /// (v13+). `grid` is then empty.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<crate::apphost::rows::Rows>,
     },
     /// The app's child exited. `exit` (v9+) carries the child's exit code when
     /// the apphost knows it: `Some(code)` for a child that exited by itself
@@ -526,7 +545,7 @@ mod tests {
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
     fn proto_version_is_pinned_with_compat_unchanged() {
-        assert_eq!(PROTO_VERSION, 12, "a protocol change must bump this on purpose");
+        assert_eq!(PROTO_VERSION, 13, "a protocol change must bump this on purpose");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }
 
@@ -563,6 +582,7 @@ mod tests {
             app: 1, grid, placements: vec![], images: vec![], alive: true,
             mouse: Default::default(), bells: 0, clip: None, title: None,
             cursor: None, bracketed_paste: false, scroll_offset: 0,
+            rows: None,
         }).unwrap();
         let s = String::from_utf8(buf).unwrap();
         assert!(!s.contains("spacers"), "a frame with no wide chars must not carry a spacers key");
@@ -613,6 +633,7 @@ mod tests {
             cursor: Some((3, 1)),
             bracketed_paste: true,
             scroll_offset: 0,
+            rows: None,
         };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
@@ -644,6 +665,7 @@ mod tests {
         send(&mut buf, &HostEvt::Frame {
             app: 1, grid, placements: vec![], images: vec![], alive: true,
             mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None, bracketed_paste: false, scroll_offset: 0,
+            rows: None,
         }).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
         let f = v.get_mut("Frame").unwrap().as_object_mut().unwrap();
@@ -696,6 +718,7 @@ mod tests {
             cursor: None,
             bracketed_paste: false,
             scroll_offset: 0,
+            rows: None,
         };
         let mut buf: Vec<u8> = Vec::new();
         send(&mut buf, &evt).unwrap();
@@ -719,6 +742,7 @@ mod tests {
             mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None,
             bracketed_paste: true,
             scroll_offset: 0,
+            rows: None,
         }).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
         v.get_mut("Frame").unwrap().as_object_mut().unwrap().remove("bracketed_paste");
@@ -740,6 +764,7 @@ mod tests {
             mouse: Default::default(), bells: 0, clip: None, title: None, cursor: None,
             bracketed_paste: false,
             scroll_offset: 12,
+            rows: None,
         }).unwrap();
         let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(v["Frame"]["scroll_offset"], 12);
