@@ -124,21 +124,11 @@
   "verified": true
  },
  "Captain's log": {
-  "install": "mkdir -p build && cd build && cmake .. && make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/NikolaDucak/caps-log . && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && cmake --install build --prefix ~/.local",
   "method": "source",
   "os": [
    "linux",
    "macos"
-  ],
-  "verified": true
- },
- "CatenaVetus": {
-  "install": "pip install -e .",
-  "method": "pip",
-  "os": [
-   "linux",
-   "macos",
-   "windows"
   ],
   "verified": true
  },
@@ -173,8 +163,8 @@
   "verified": true
  },
  "Claude Code Bridge": {
-  "install": "pip install claude-code-bridge",
-  "method": "pip",
+  "install": "npm install -g @seemseam/ccb",
+  "method": "npm",
   "os": [
    "macos",
    "linux",
@@ -261,12 +251,11 @@
   "verified": true
  },
  "DOOM-ASCII": {
-  "install": "make",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wojciech-graj/doom-ascii . && make && mkdir -p ~/.local/bin && cp _*/game/doom_ascii ~/.local/bin/",
   "method": "source",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -471,8 +460,8 @@
   "verified": true
  },
  "Greed": {
-  "install": "brew install greed",
-  "method": "brew",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://gitlab.com/esr/greed . && cargo build --release && mkdir -p ~/.local/bin && cp target/release/greed ~/.local/bin/",
+  "method": "cargo",
   "os": [
    "macos",
    "linux"
@@ -523,14 +512,6 @@
   "method": "source",
   "os": [
    "macos",
-   "linux"
-  ],
-  "verified": true
- },
- "ID-Spoofer": {
-  "install": "curl -sL https://github.com/NubleX/ID-Spoofer/releases/latest/download/idspoof_linux_amd64 -o idspoof && chmod +x idspoof && sudo mv idspoof /usr/local/bin/",
-  "method": "binary",
-  "os": [
    "linux"
   ],
   "verified": true
@@ -729,16 +710,6 @@
   ],
   "verified": true
  },
- "Plandex": {
-  "install": "curl -sL https://plandex.ai/install.sh | bash",
-  "method": "script",
-  "os": [
-   "macos",
-   "linux"
-  ],
-  "requires_cwd": true,
-  "verified": true
- },
  "Planor": {
   "install": "go install github.com/mrusme/planor@latest",
   "method": "go",
@@ -869,7 +840,7 @@
   "verified": true
  },
  "Slack-term": {
-  "install": "go install github.com/erroneousboat/slack-term@latest",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/jpbruinsslot/slack-term . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/slack-term .",
   "method": "go",
   "os": [
    "macos",
@@ -1103,14 +1074,6 @@
   ],
   "verified": true
  },
- "WireGuard Monitor": {
-  "install": "cargo install --git https://codeberg.org/anthonymills/Wireguard_Monitor",
-  "method": "cargo",
-  "os": [
-   "linux"
-  ],
-  "verified": true
- },
  "Wordle": {
   "install": "brew install wordle",
   "method": "brew",
@@ -1130,7 +1093,7 @@
   "verified": true
  },
  "Zigtris": {
-  "install": "zig build -Doptimize=ReleaseFast && ./zig-cache/bin/zigtris",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/ringtailsoftware/zigtris . && zig build -Doptimize=ReleaseSafe && mkdir -p ~/.local/bin && cp zig-out/bin/zigtris ~/.local/bin/",
   "method": "source",
   "os": [
    "macos",
@@ -1351,8 +1314,8 @@
   "verified": true
  },
  "bashtop": {
-  "install": "brew install bashtop",
-  "method": "brew",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/aristocratos/bashtop . && make install PREFIX=\"$HOME/.local\"",
+  "method": "source",
   "os": [
    "macos",
    "linux"
@@ -1386,7 +1349,7 @@
   "verified": true
  },
  "blinkenlights": {
-  "install": "./configure && make -j4 && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/jart/blink . && ./configure && make -j4 && make install PREFIX=\"$HOME/.local\"",
   "method": "source",
   "os": [
    "macos",
@@ -1743,15 +1706,6 @@
   ],
   "verified": true
  },
- "cointop": {
-  "install": "brew install cointop",
-  "method": "brew",
-  "os": [
-   "macos",
-   "linux"
-  ],
-  "verified": true
- },
  "concord": {
   "install": "brew install concord",
   "method": "brew",
@@ -1772,7 +1726,7 @@
   "verified": true
  },
  "csol": {
-  "install": "cmake . && make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/nielssp/csol . && cmake . && make && sudo make install",
   "method": "source",
   "os": [
    "linux",
@@ -1781,7 +1735,7 @@
   "verified": true
  },
  "csope": {
-  "install": "make",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/agvxov/csope . && make && make install PREFIX=\"$HOME/.local\"",
   "method": "source",
   "os": [
    "macos",
@@ -1835,7 +1789,7 @@
   "verified": true
  },
  "damon": {
-  "install": "go install github.com/hcjulz/damon/cmd/damon@latest",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/hashicorp/damon . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/damon ./cmd/damon",
   "method": "go",
   "os": [
    "macos",
@@ -1854,12 +1808,11 @@
   "verified": true
  },
  "dbee": {
-  "install": "go install github.com/murat-cileli/dbee/src@latest",
+  "install": "d=\"$(mktemp -d)\" && GOBIN=\"$d\" go install github.com/murat-cileli/dbee/src@latest && mkdir -p ~/.local/bin && mv \"$d/src\" ~/.local/bin/dbee",
   "method": "go",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -1911,8 +1864,8 @@
   "verified": true
  },
  "deputui": {
-  "install": "make all",
-  "method": "source",
+  "install": "cargo install --git https://github.com/twiddler/deputui deputui",
+  "method": "cargo",
   "os": [
    "linux",
    "macos"
@@ -2097,7 +2050,7 @@
   "verified": true
  },
  "dvtm": {
-  "install": "make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/martanne/dvtm . && make && make PREFIX=\"$HOME/.local\" install",
   "method": "source",
   "os": [
    "linux",
@@ -2172,8 +2125,8 @@
   "verified": true
  },
  "elinks": {
-  "install": "meson setup builddir && cd builddir && meson compile && meson install",
-  "method": "source",
+  "install": "brew install felinks",
+  "method": "brew",
   "os": [
    "linux",
    "macos"
@@ -2181,7 +2134,7 @@
   "verified": true
  },
  "emu2": {
-  "install": "make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/dmsc/emu2 . && make && make install PREFIX=\"$HOME/.local\"",
   "method": "source",
   "os": [
    "linux",
@@ -2586,15 +2539,6 @@
   ],
   "verified": true
  },
- "grv": {
-  "install": "brew install grv",
-  "method": "brew",
-  "os": [
-   "macos",
-   "linux"
-  ],
-  "verified": true
- },
  "gum": {
   "install": "brew install gum",
   "method": "brew",
@@ -2671,7 +2615,7 @@
   "verified": true
  },
  "helm": {
-  "install": "brew install helm",
+  "install": "brew install 0xjuanma/tap/helm",
   "method": "brew",
   "os": [
    "macos",
@@ -2865,7 +2809,7 @@
   "verified": true
  },
  "jellyfin-tui": {
-  "install": "cargo install jellyfin-tui",
+  "install": "cargo install --git https://github.com/dhonus/jellyfin-tui",
   "method": "cargo",
   "os": [
    "macos",
@@ -2901,7 +2845,7 @@
   "verified": true
  },
  "k8s-tui": {
-  "install": "go install github.com/otavioCosta2110/k8s-tui/cmd@latest",
+  "install": "d=\"$(mktemp -d)\" && GOBIN=\"$d\" go install github.com/otavioCosta2110/k8s-tui/cmd@latest && mkdir -p ~/.local/bin && mv \"$d/cmd\" ~/.local/bin/k8s-tui",
   "method": "go",
   "os": [
    "macos",
@@ -3345,7 +3289,7 @@
   "verified": true
  },
  "matcha": {
-  "install": "brew install matcha",
+  "install": "brew install floatpane/matcha/matcha",
   "method": "brew",
   "os": [
    "macos",
@@ -3602,7 +3546,7 @@
   "verified": true
  },
  "nchess": {
-  "install": "make clean && make",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/billyvinning/nchess . && make && mkdir -p ~/.local/bin && cp nchess ~/.local/bin/",
   "method": "source",
   "os": [
    "linux"
@@ -3628,7 +3572,7 @@
   "verified": true
  },
  "neo": {
-  "install": "./configure && make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && curl -fsSL https://github.com/st3w/neo/releases/download/v0.6.1/neo-0.6.1.tar.gz | tar xz --strip-components 1 && ./configure --prefix=\"$HOME/.local\" && make && make install",
   "method": "source",
   "os": [
    "macos",
@@ -4127,8 +4071,8 @@
   "verified": true
  },
  "prs": {
-  "install": "brew install prs",
-  "method": "brew",
+  "install": "go install github.com/dhth/prs@latest",
+  "method": "go",
   "os": [
    "macos",
    "linux"
@@ -4496,8 +4440,8 @@
   "verified": true
  },
  "siggo": {
-  "install": "make build",
-  "method": "source",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/derricw/siggo . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/siggo .",
+  "method": "go",
   "os": [
    "macos",
    "linux"
@@ -4651,8 +4595,8 @@
   "verified": true
  },
  "sq": {
-  "install": "brew install sq",
-  "method": "brew",
+  "install": "go install github.com/sheenazien8/sq@latest",
+  "method": "go",
   "os": [
    "macos",
    "linux"
@@ -4966,7 +4910,7 @@
   "verified": true
  },
  "terminalperiodictable": {
-  "install": "make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/velorek1/terminalperiodictable . && make && sudo make install",
   "method": "source",
   "os": [
    "linux"
@@ -4992,8 +4936,8 @@
   "verified": true
  },
  "termshark": {
-  "install": "brew install termshark",
-  "method": "brew",
+  "install": "go install github.com/gcla/termshark/v2/cmd/termshark@latest",
+  "method": "go",
   "os": [
    "macos",
    "linux"
@@ -5443,7 +5387,7 @@
   "verified": true
  },
  "turbo": {
-  "install": "cmake . -DCMAKE_BUILD_TYPE=Release && cmake --build .",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 --recursive https://github.com/magiblot/turbo . && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 && cmake --install build --prefix ~/.local",
   "method": "source",
   "os": [
    "linux",
@@ -5554,12 +5498,11 @@
   "verified": true
  },
  "valveFM": {
-  "install": "go install github.com/zorig/radio-tray@latest",
-  "method": "go",
+  "install": "brew tap zorig/tap && brew install valvefm",
+  "method": "brew",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -5610,8 +5553,8 @@
   "verified": true
  },
  "viu": {
-  "install": "brew install viu",
-  "method": "brew",
+  "install": "pipx install \"viu-media[standard]\"",
+  "method": "pipx",
   "os": [
    "macos",
    "linux"
@@ -5638,12 +5581,11 @@
   "verified": true
  },
  "vv": {
-  "install": "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wolfpld/vv . && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && mkdir -p ~/.local/bin && cp build/vv ~/.local/bin/",
   "method": "source",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -5666,8 +5608,8 @@
   "verified": true
  },
  "wavemon": {
-  "install": "./configure && make && sudo make install",
-  "method": "source",
+  "install": "brew install wavemon",
+  "method": "brew",
   "os": [
    "linux"
   ],
@@ -5875,6 +5817,421 @@
  "zulip-terminal": {
   "install": "pipx install zulip-term",
   "method": "pipx",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "flowrs": {
+  "install": "brew install flowrs",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "ttl": {
+  "install": "brew install ttl",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "proxelar": {
+  "install": "brew install proxelar",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "sshs": {
+  "install": "brew install sshs",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "sabiql": {
+  "install": "brew install sabiql",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "elio": {
+  "install": "brew install elio",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "dua-cli": {
+  "install": "brew install dua-cli",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "linecast": {
+  "install": "brew install linecast",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "Mole": {
+  "install": "brew install mole",
+  "method": "brew",
+  "os": [
+   "macos"
+  ],
+  "verified": true
+ },
+ "budget-tracker-tui": {
+  "install": "brew install budget-tracker",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "tele": {
+  "install": "brew install tele",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "xleak": {
+  "install": "brew install xleak",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "lfk": {
+  "install": "brew install lfk",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "bullmq-dash": {
+  "install": "npm install -g bullmq-dash",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "Keen Code": {
+  "install": "npm install -g keen-code",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "AgenC Core": {
+  "install": "npm install -g @tetsuo-ai/agenc",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Gloom": {
+  "install": "npm install -g @gloom-sh/terminal",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "cronstable": {
+  "install": "pipx install cronstable",
+  "method": "pipx",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "Gravitype": {
+  "install": "pipx install gravitype",
+  "method": "pipx",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "Clanki": {
+  "install": "pipx install clanki",
+  "method": "pipx",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "cli-chess": {
+  "install": "pipx install cli-chess",
+  "method": "pipx",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "pho": {
+  "install": "go install github.com/utkarsh261/pho/cmd/pho@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "y509": {
+  "install": "go install github.com/dyokto/y509/cmd/y509@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "layerx": {
+  "install": "go install github.com/deveshctl/layerx@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "dexchat": {
+  "install": "go install github.com/dexchat/dex/cmd/dex@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "sbb-tui": {
+  "install": "go install github.com/necrom4/sbb-tui@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "rote": {
+  "install": "go install github.com/zhh2001/rote/cmd/rote@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "linear-tui": {
+  "install": "go install github.com/roeyazroel/linear-tui/cmd/linear-tui@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "postbear": {
+  "install": "go install github.com/carban/postbear@latest",
+  "method": "go",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "prt": {
+  "install": "cargo install prt --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "metropolis": {
+  "install": "cargo install metropolis-tui --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "gitwig": {
+  "install": "cargo install gitwig --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "therapist": {
+  "install": "cargo install therapist --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "edamame": {
+  "install": "cargo install edamame --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "FileView": {
+  "install": "cargo install fileview --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "rtg": {
+  "install": "cargo install rtg-tui --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "wlctl": {
+  "install": "cargo install wlctl --locked",
+  "method": "cargo",
+  "os": [
+   "linux"
+  ],
+  "verified": true
+ },
+ "oeis-tui": {
+  "install": "cargo install oeis-tui --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "ytunnel": {
+  "install": "cargo install ytunnel --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "NoctaVox": {
+  "install": "cargo install noctavox --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "mpv-music": {
+  "install": "cargo install mpv-music --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "Suvadu": {
+  "install": "cargo install suvadu --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "unifly": {
+  "install": "cargo install unifly --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "SynapsCLI": {
+  "install": "cargo install synaps --locked",
+  "method": "cargo",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "cbirds": {
+  "install": "brew install clainstone/tap/cbirds",
+  "method": "brew",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "verified": true
+ },
+ "marchat": {
+  "install": "brew tap cod-e-codes/marchat && brew install marchat",
+  "method": "brew",
   "os": [
    "macos",
    "linux"

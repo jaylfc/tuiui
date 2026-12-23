@@ -25,6 +25,12 @@ EXCLUDE_APPS = {
     "learnbyexample", # collection of separate tutorial apps, no single binary
     "codex",          # already curated as "Codex" (AI category)
     "crush",          # already curated as "Crush" (AI category)
+    "cointop",           # archived, no longer in Homebrew
+    "grv",               # last change 2019, no longer in Homebrew
+    "id-spoofer",        # asks for root to change the network identity, no stable download
+    "wireguard monitor", # its repository is gone
+    "plandex",           # its cloud and install address are gone
+    "catenavetus",       # has no command to start
 }
 
 # Binary names that differ from the project name (improves detection).
@@ -39,6 +45,33 @@ BIN_OVERRIDES = {
     "tig": "tig",
     "flow-control": "flow",
     "ytreenova": "ytnova",
+    "AdGuardian-Term": "adguardian",
+    "hackernews-TUI": "hackernews_tui",
+    "MAL-Cli": "mal",
+    "minesweep-rs": "minesweep",
+    "minesweeper_4d_rs": "minesweeper_4d",
+    "productivity-timer": "pt",
+    "Raijin": "Raijin",
+    "Rebels in the sky": "rebels",
+    "sockttop": "socktop",
+    "TUI_ProjectManager": "project_manager",
+    "twitch-tui": "twt",
+    "surge": "Surge",
+    "DOOM-ASCII": "doom_ascii",
+    "terminalperiodictable": "tptable",
+    "dua-cli": "dua",
+    "Mole": "mo",
+    "budget-tracker-tui": "budget-tracker",
+    "Keen Code": "keen",
+    "AgenC Core": "agenc",
+    "dexchat": "dex",
+    "therapist": "thr",
+    "FileView": "fv",
+    "oeis-tui": "oeis",
+    "NoctaVox": "vox",
+    "Suvadu": "suv",
+    "SynapsCLI": "synaps",
+    "marchat": "marchat-client",
 }
 
 
@@ -73,7 +106,7 @@ def main() -> int:
         apps.append({
             "name": name,
             "bin": guess_bin(name),
-            "category": category,
+            "category": {"AI Agents": "AI"}.get(category, category),
             "description": m.group(3).strip(),
             "homepage": m.group(2).strip(),
         })
