@@ -21,6 +21,11 @@ pub struct Entry {
 /// All filesystem effects the file manager needs, behind a trait so the UI is
 /// testable with a fake and the real impl is the only thing touching disk.
 pub trait FsOps {
+    /// Whether the paths are those of another machine, so that nothing on this
+    /// one may be read or opened by them.
+    fn is_remote(&self) -> bool {
+        false
+    }
     /// List `dir`, directories first then files, each group sorted case-insensitively
     /// by name. Hidden (dot) entries are included only when `show_hidden`.
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>>;
@@ -272,6 +277,9 @@ pub fn mode_rwx(mode: u32) -> String {
 /// Forward `FsOps` through a boxed backend so one `FileManager` type can browse
 /// either the local disk (`StdFs`) or a saved remote system (`SshFs`).
 impl FsOps for Box<dyn FsOps + Send> {
+    fn is_remote(&self) -> bool {
+        (**self).is_remote()
+    }
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         (**self).list(dir, show_hidden)
     }
@@ -341,8 +349,16 @@ impl SshFs {
         (!home.is_empty()).then(|| PathBuf::from(home))
     }
 
-    fn q(p: &Path) -> String {
-        crate::systems::sh_quote(&p.to_string_lossy())
+    /// `p` as one word of the command that the login shell there runs. Not every
+    /// shell reads a backslash inside single quotes as itself, so a path with
+    /// one is refused.
+    fn q(p: &Path) -> io::Result<String> {
+        let s = p.to_string_lossy();
+        if s.contains('\\') {
+            crate::dbg_log(&format!("sshfs: refused, a backslash in the path: {s}"));
+            return Err(io::Error::other("a name with a backslash cannot be used on another machine"));
+        }
+        Ok(crate::systems::sh_quote(&s))
     }
 
     fn err(what: &str) -> io::Error {
@@ -351,8 +367,12 @@ impl SshFs {
 }
 
 impl FsOps for SshFs {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
-        let cmd = format!("cd {} && LC_ALL=C ls -lA", Self::q(dir));
+        let cmd = format!("cd {} && LC_ALL=C ls -lA", Self::q(dir)?);
         let out = self.ssh(&cmd, 5).ok_or_else(|| Self::err("list"))?;
         let mut entries = Vec::new();
         for line in out.lines() {
@@ -375,25 +395,25 @@ impl FsOps for SshFs {
 
     fn mkdir(&self, parent: &Path, name: &str) -> io::Result<PathBuf> {
         let p = parent.join(name);
-        self.ssh(&format!("mkdir {}", Self::q(&p)), 8).ok_or_else(|| Self::err("mkdir"))?;
+        self.ssh(&format!("mkdir {}", Self::q(&p)?), 8).ok_or_else(|| Self::err("mkdir"))?;
         Ok(p)
     }
 
     fn rename(&self, path: &Path, new_name: &str) -> io::Result<PathBuf> {
         let dst = path.parent().unwrap_or(Path::new("/")).join(new_name);
-        self.ssh(&format!("mv {} {}", Self::q(path), Self::q(&dst)), 8)
+        self.ssh(&format!("mv {} {}", Self::q(path)?, Self::q(&dst)?), 8)
             .ok_or_else(|| Self::err("rename"))?;
         Ok(dst)
     }
 
     fn copy(&self, src: &Path, dst_dir: &Path) -> io::Result<PathBuf> {
-        self.ssh(&format!("cp -r {} {}/", Self::q(src), Self::q(dst_dir)), 20)
+        self.ssh(&format!("cp -r {} {}/", Self::q(src)?, Self::q(dst_dir)?), 20)
             .ok_or_else(|| Self::err("copy"))?;
         Ok(dst_dir.join(src.file_name().unwrap_or_default()))
     }
 
     fn move_to(&self, src: &Path, dst_dir: &Path) -> io::Result<PathBuf> {
-        self.ssh(&format!("mv {} {}/", Self::q(src), Self::q(dst_dir)), 20)
+        self.ssh(&format!("mv {} {}/", Self::q(src)?, Self::q(dst_dir)?), 20)
             .ok_or_else(|| Self::err("move"))?;
         Ok(dst_dir.join(src.file_name().unwrap_or_default()))
     }
@@ -403,14 +423,14 @@ impl FsOps for SshFs {
         let cmd = format!(
             "if [ -d \"$HOME/.Trash\" ]; then mv {p} \"$HOME/.Trash/\"; \
 else mkdir -p \"$HOME/.local/share/Trash/files\" && mv {p} \"$HOME/.local/share/Trash/files/\"; fi",
-            p = Self::q(path),
+            p = Self::q(path)?,
         );
         self.ssh(&cmd, 10).ok_or_else(|| Self::err("trash"))?;
         Ok(())
     }
 
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        self.ssh(&format!("chmod {:o} {}", mode & 0o7777, Self::q(path)), 8)
+        self.ssh(&format!("chmod {:o} {}", mode & 0o7777, Self::q(path)?), 8)
             .ok_or_else(|| Self::err("chmod"))?;
         Ok(())
     }
@@ -446,6 +466,54 @@ fn parse_ls_line(line: &str) -> Option<(char, u64, String)> {
 #[cfg(test)]
 mod ssh_tests {
     use super::*;
+
+    /// The machine does not exist: a refusal must come before ssh is asked,
+    /// which the message tells apart.
+    #[test]
+    fn a_backslash_never_reaches_another_machine() {
+        let fs = SshFs::new("tuiui-test.invalid".into(), None);
+        let (bad, ok) = (Path::new("/a/x\\y"), Path::new("/a"));
+        let refused = |r: io::Result<()>, what: &str| {
+            let e = r.expect_err(what).to_string();
+            assert!(e.contains("backslash"), "{what}: {e}");
+        };
+        refused(fs.list(bad, true).map(drop), "list");
+        refused(fs.mkdir(ok, "a\\b").map(drop), "mkdir");
+        refused(fs.mkdir(bad, "b").map(drop), "mkdir in");
+        refused(fs.rename(bad, "b").map(drop), "rename from");
+        refused(fs.rename(Path::new("/a/b"), "a\\b").map(drop), "rename to");
+        refused(fs.copy(bad, ok).map(drop), "copy");
+        refused(fs.copy(ok, bad).map(drop), "copy into");
+        refused(fs.move_to(bad, ok).map(drop), "move");
+        refused(fs.move_to(ok, bad).map(drop), "move into");
+        refused(fs.trash(bad), "trash");
+        refused(fs.set_mode(bad, 0o644), "chmod");
+    }
+
+    /// Whatever `q` lets through is one word, as it is, to every shell that may
+    /// be the login shell there. CI has fish and sets `TUIUI_TEST_FISH`.
+    #[test]
+    fn a_quoted_path_is_one_word_to_sh_and_to_fish() {
+        let have = |sh: &str| std::process::Command::new(sh).args(["-c", "true"]).output().is_ok();
+        let mut shells = vec!["sh"];
+        if have("fish") {
+            shells.push("fish");
+        } else {
+            assert!(std::env::var_os("TUIUI_TEST_FISH").is_none(), "fish is missing");
+        }
+        let echo = |sh: &str, word: &str| {
+            let out = std::process::Command::new(sh).args(["-c", &format!("printf %s {word}")]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        for sh in shells {
+            for name in ["/a b", "/it's", "/'';echo x;'", "/$(echo x)", "/`echo x`", "/$HOME", "/(echo x)", "/a\nb", "/~", "/*", "/{a,b}", "/\"x\"", "/a;echo x #", "/[ab]", "/!x"] {
+                assert_eq!(echo(sh, &SshFs::q(Path::new(name)).unwrap()), name, "{sh}");
+            }
+            // Why `q` refuses a backslash: fish reads two as one.
+            let two = "/a\\\\b";
+            assert_eq!(echo(sh, &crate::systems::sh_quote(two)) == two, sh != "fish", "{sh}");
+        }
+    }
 
     #[test]
     fn ls_lines_parse_kinds_sizes_and_spaced_names() {
