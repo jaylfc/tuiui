@@ -15,6 +15,7 @@ Prints "<broken> <doubtful>". A question that got no answer is listed as such:
 it says nothing about the app.
 """
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -262,6 +263,23 @@ def links(command):
                 yield (BROKEN, f"{url} is gone")
 
 
+def clone(args):
+    """A repository outside GitHub that a recipe clones; `ask_repos` has the others."""
+    for url in args:
+        if "://" not in url or "://github.com/" in url or "$" in url:
+            continue
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+        try:
+            p = subprocess.run(["git", "ls-remote", url, "HEAD"], capture_output=True, text=True, timeout=60, env=env)
+        except subprocess.TimeoutExpired:
+            raise NoAnswer(f"{url}: no answer in a minute") from None
+        # A host that asks who is there says so for what does not exist too.
+        if p.returncode and re.search("not found|could not read Username", p.stderr):
+            yield (BROKEN, f"the repository {url} is gone")
+        elif p.returncode:
+            raise NoAnswer(f"{url}: {p.stderr.strip()[-80:]}")
+
+
 def repos_named(text):
     """Every repository on GitHub that a text names, the taps of Homebrew too."""
     found = re.findall(r"(?:github\.com[/:]|raw\.githubusercontent\.com/)(?!features/)([\w.-]+/[\w.-]+)", text)
@@ -337,7 +355,11 @@ def ask(app, recipe, brew, names, said):
     for at, p in enumerate(parts):
         while p and p[0] in ("sudo", "env") or p and re.match(r"\w+=", p[0]):
             p = p[1:]
+        if p[1:3] == ["-m", "pip"] and re.fullmatch(r"python3?", p[0]):
+            p = p[2:]
         match p:
+            case ["git", "clone", *args]:
+                take(clone(args))
             case ["brew", "install", *args]:
                 # With more to come it installs what the app needs, not the app.
                 take(brew.ask(app, args, taps, said, at + 1 < len(parts)))

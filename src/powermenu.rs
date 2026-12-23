@@ -198,7 +198,7 @@ fn link_rect(w: i32, n_systems: usize, i: usize) -> Rect {
 /// The centered "how to connect" dialog.
 fn link_dialog_rect(w: i32, h: i32) -> Rect {
     let box_w = 56.min((w - 2).max(24));
-    let box_h = 10.min((h - 1).max(8));
+    let box_h = 10.min(h.max(8));
     Rect::new((w - box_w) / 2, ((h - box_h) / 2).max(0), box_w, box_h)
 }
 
@@ -208,10 +208,11 @@ fn link_checkbox_rect(w: i32, h: i32) -> Rect {
     Rect::new(d.x + 2, d.y + 3, d.w - 4, 1)
 }
 
-/// The clickable "Install mosh and connect" row.
-fn link_install_rect(w: i32, h: i32) -> Rect {
+/// The clickable "Install mosh and connect" row, if there is one free above the
+/// buttons.
+fn link_install_rect(w: i32, h: i32) -> Option<Rect> {
     let d = link_dialog_rect(w, h);
-    Rect::new(d.x + 2, d.y + 6, INSTALL_MOSH.chars().count() as i32, 1)
+    (d.h > 8).then(|| Rect::new(d.x + 2, d.y + 6, INSTALL_MOSH.chars().count() as i32, 1))
 }
 
 const INSTALL_MOSH: &str = "Install mosh and connect…";
@@ -466,7 +467,7 @@ impl PowerMenu {
                 l.ssh_only = !l.ssh_only;
                 return PowerClick::Consumed;
             }
-            if !l.ssh_only && link_install_rect(w, h).contains(p) {
+            if !l.ssh_only && link_install_rect(w, h).is_some_and(|r| r.contains(p)) {
                 let spec = SwitchSpec { ssh_only: false, offer_mosh: true, ..SwitchSpec::connect(&l.sys) };
                 self.close();
                 return PowerClick::Act(PowerOutcome::Switch(spec));
@@ -728,8 +729,7 @@ impl PowerMenu {
             buf.write_str(cb.x - d.x, cb.y - d.y, &fit(&format!("{mark} Always use ssh (mosh shows no pictures)")), fg, t.window_bg);
             let what = if l.ssh_only { "Pictures work, but a network drop disconnects." } else { "mosh is used when both machines have it." };
             buf.write_str(2, 4, &fit(&format!("  {what}")), t.dim, t.window_bg);
-            if !l.ssh_only {
-                let i = link_install_rect(w, h);
+            if let Some(i) = link_install_rect(w, h).filter(|_| !l.ssh_only) {
                 buf.write_str(i.x - d.x, i.y - d.y, &fit(INSTALL_MOSH), t.accent, t.window_bg);
             }
             let (cancel, save) = link_buttons(w, h);
@@ -985,7 +985,7 @@ mod tests {
         let mut s = one_system();
         s[0].ssh_only = true;
         let mut m = link_dialog(w, h, &s);
-        let install = center(link_install_rect(w, h));
+        let install = center(link_install_rect(w, h).unwrap());
         assert_eq!(m.on_click(install, w, h, &s), PowerClick::Consumed, "not shown while ssh is chosen");
         m.on_click(center(link_checkbox_rect(w, h)), w, h, &s);
         match m.on_click(install, w, h, &s) {
@@ -993,6 +993,19 @@ mod tests {
             other => panic!("expected a switch, got {other:?}"),
         }
         assert!(!m.is_open());
+    }
+
+    #[test]
+    fn cancel_in_the_connection_dialog_never_connects_on_a_low_screen() {
+        let s = one_system();
+        for h in [8, 9, 10] {
+            let mut m = link_dialog(80, h, &s);
+            let layers = m.render(80, h, &s, &[]);
+            let (d, buf) = (link_dialog_rect(80, h), &layers.last().unwrap().buf);
+            let (x, y) = (0..buf.height()).find_map(|y| row_of(buf, y).find("Cancel").map(|b| (row_of(buf, y)[..b].chars().count() as i32, y))).unwrap();
+            assert_eq!(m.on_click(Point::new(d.x + x, d.y + y), 80, h, &s), PowerClick::Consumed, "{h} rows");
+            assert!(m.systems_open && m.link.is_none(), "{h} rows: back in the list");
+        }
     }
 
     fn row_of(buf: &CellBuffer, y: i32) -> String {
@@ -1008,10 +1021,10 @@ mod tests {
         for y in 1..buf.height() - 1 {
             assert!(row_of(buf, y).ends_with('│'), "{}", row_of(buf, y));
         }
-        for (w, h) in [(120, 40), (80, 24)] {
+        for (w, h) in [(120, 40), (80, 24), (80, 9)] {
             let d = link_dialog_rect(w, h);
             let (cancel, save) = link_buttons(w, h);
-            let rows = [link_checkbox_rect(w, h), link_install_rect(w, h), cancel, save];
+            let rows = [link_checkbox_rect(w, h), link_install_rect(w, h).unwrap(), cancel, save];
             for (i, r) in rows.iter().enumerate() {
                 assert!(r.x > d.x && r.x + r.w < d.x + d.w && r.y > d.y && r.y < d.y + d.h - 1, "{r:?} in {d:?}");
                 assert!(rows[..i].iter().all(|o| o.y != r.y || o.x + o.w <= r.x), "{r:?} is free");

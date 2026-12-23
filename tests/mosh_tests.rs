@@ -88,6 +88,13 @@ struct Somebody {
     answers: Vec<(&'static str, bool)>,
     asked: Vec<String>,
     used: Vec<String>,
+    /// Where the ssh that keeps the connection in use notes its number.
+    held: Option<PathBuf>,
+}
+
+fn runs(note: &Path) -> bool {
+    let pid = fs::read_to_string(note).unwrap_or_default();
+    !pid.trim().is_empty() && Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success()
 }
 
 impl Person for Somebody {
@@ -96,6 +103,9 @@ impl Person for Somebody {
     }
     fn agrees(&mut self, question: &str) -> Option<bool> {
         self.asked.push(question.into());
+        if let Some(held) = &self.held {
+            assert!(wait(10, || runs(held)), "the connection is in use while the person thinks");
+        }
         let (to, answer) = *self.answers.first()?;
         (to == question).then(|| {
             self.answers.remove(0);
@@ -128,6 +138,7 @@ fn run(d: &Dir, spec: &SwitchSpec, open: &str, there: &str, version: Option<&str
             "case \"$*\" in\n\
 *ControlMaster=yes*) echo open >> {log}; ls -ld \"$(dirname \"$2\")\" > {log}.dir; echo \"$2\" > {log}.socket; {open};;\n\
 *'-O exit'*) echo close >> {log}; rm -f \"$2\";;\n\
+*'cat > /dev/null'*) exec cat > /dev/null;;\n\
 *@@tuiui*) echo look >> {log}; printf '%s\\n' 'Welcome!' @@tuiui '{there}' @@end;;\n\
 *) echo \"ssh $*\" | tr '\\n' ' ' >> {log}; echo >> {log}; exit 7;;\n\
 esac\n"
@@ -273,7 +284,7 @@ fn a_session_left_behind_is_ended_and_another_program_is_not() {
     std::io::Read::read_exact(living.stdout.as_mut().unwrap(), &mut [0]).unwrap();
     fs::write(&note, format!("{} {}\n", living.id(), started(living.id()))).unwrap();
     let out = attach(&d);
-    assert!(out.contains("still open") && out.ends_with("desktop\n"), "{out}");
+    assert!(out.contains("still open") && out.contains("switch here again a minute later") && out.ends_with("desktop\n"), "{out}");
     assert!(living.try_wait().unwrap().is_none());
     living.kill().unwrap();
     living.wait().unwrap();
@@ -305,6 +316,7 @@ fn offered(name: &str, specs: &[SwitchSpec], answers: &[(&'static str, bool)], o
             "case \"$*\" in\n\
 *ControlMaster=yes*) touch \"$2\";;\n\
 *'-O exit'*) rm -f \"$2\";;\n\
+*'cat > /dev/null'*) echo $$ > {log}.held; exec cat > /dev/null;;\n\
 *@@tuiui*) echo @@tuiui; [ -e {there} ] && printf '%s\\n' 'mosh=/usr/bin/mosh-server' 'mosh-server (mosh 1.4.0)'; \
 printf '%s\\n' user=1000 sudo=yes apt-get=/usr/bin/apt-get 'offers={offers}' @@end;;\n\
 *'install -y mosh'*) echo \"install $*\" >> {log}; {installs};;\n\
@@ -314,9 +326,11 @@ esac\n"
     );
     let mosh = d.script("mosh", &format!("[ \"$1\" = --version ] && {{ echo 'mosh 1.4.0'; exit 0; }}\nfor last; do :; done\n[ \"$last\" = true ] || echo mosh >> {log}\n"));
     let programs = Programs { ssh, mosh, sh: this_machine(&d, "", "true"), not_wanted: Some(d.0.join("conf/not-wanted")) };
-    let mut person = Somebody { answers: answers.to_vec(), ..Default::default() };
+    let held = d.0.join("log.held");
+    let mut person = Somebody { answers: answers.to_vec(), held: Some(held.clone()), ..Default::default() };
     for s in specs {
         connect(s, &programs, true, &mut person).unwrap();
+        assert!(!runs(&held), "it is let go after the question");
     }
     let ran = d.read("log").replace(&there, "THERE").lines().map(str::to_string).collect();
     (person, ran)
