@@ -21,6 +21,11 @@ pub struct Entry {
 /// All filesystem effects the file manager needs, behind a trait so the UI is
 /// testable with a fake and the real impl is the only thing touching disk.
 pub trait FsOps {
+    /// Whether the paths are those of another machine, so that nothing on this
+    /// one may be read or opened by them.
+    fn is_remote(&self) -> bool {
+        false
+    }
     /// List `dir`, directories first then files, each group sorted case-insensitively
     /// by name. Hidden (dot) entries are included only when `show_hidden`.
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>>;
@@ -272,6 +277,9 @@ pub fn mode_rwx(mode: u32) -> String {
 /// Forward `FsOps` through a boxed backend so one `FileManager` type can browse
 /// either the local disk (`StdFs`) or a saved remote system (`SshFs`).
 impl FsOps for Box<dyn FsOps + Send> {
+    fn is_remote(&self) -> bool {
+        (**self).is_remote()
+    }
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         (**self).list(dir, show_hidden)
     }
@@ -359,6 +367,10 @@ impl SshFs {
 }
 
 impl FsOps for SshFs {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         let cmd = format!("cd {} && LC_ALL=C ls -lA", Self::q(dir)?);
         let out = self.ssh(&cmd, 5).ok_or_else(|| Self::err("list"))?;

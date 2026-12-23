@@ -39,6 +39,11 @@ carry user-visible feature work and the occasional breaking config change.
 - **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`.
 
 ### Fixed
+- **A file manager window on another machine no longer opens or shows files of this one.**
+  - **What was wrong:** opening a file there, its preview, Get Info and the small pictures used the file with the same path on this machine, if there was one. Someone could edit their own `/etc/hosts` and take it for the one of the other machine.
+  - **Now:** opening a file and Get Info say that this is not supported yet, the preview says so too, and pictures show the icon of their kind. Folders open as before; listing, copying, renaming, moving and deleting always worked on the other machine.
+  - **What to do:** copy the file to this machine to open it. If you edited a file in such a window before, check the file with the same path on this machine.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **The file manager copies files with special characters in their name between machines, also with an older `scp`.**
   - **What was wrong:** `scp` before OpenSSH 9.0 (Ubuntu 22.04 and older, for example) passes the path on the other machine through the shell there. Names with spaces, quotes, parentheses and the like did not arrive.
   - **Now:** such paths are copied over SFTP, and only the file you chose is copied, also if its name has `*`, `?`, `[`, `]` or a backslash in it and other files there have similar names. Paths with plain names are copied as before. Nothing to set.
