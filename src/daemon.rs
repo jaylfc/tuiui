@@ -600,9 +600,16 @@ fn socket_accepts(path: &std::path::Path) -> bool {
 /// Shortest time between two frames that were sent.
 const TICK: Duration = Duration::from_millis(16);
 
-/// Shortest time after a look that found nothing to send. Short, because the
-/// answer of an app often follows a key by a few milliseconds.
+/// The rest after a look that found nothing to send, if the person did something
+/// just before: the answer of an app often follows a key by a few milliseconds.
 const TICK_NO_NEWS: Duration = Duration::from_millis(4);
+
+/// How long to rest after a look. The short rest comes at most once per [`TICK`]
+/// and never by itself, or apps that change where nobody sees it would make the
+/// loop look more often than it draws.
+fn rest_after(sent: bool, input: bool, since_short: Option<Duration>) -> Duration {
+    if !sent && input && since_short.is_none_or(|t| t >= TICK) { TICK_NO_NEWS } else { TICK }
+}
 
 /// Without any event the loop looks this often, for what only time brings: a
 /// seat's restart, a new file on the desktop, the next app server.
@@ -675,6 +682,9 @@ fn serve_client(
     let mut drawn: Option<Instant> = None;
     // No look at the apps and no frame before this moment.
     let mut rest_until = Instant::now();
+    // Whether the client sent something since the last look, and the last short rest.
+    let mut input = false;
+    let mut short_rest: Option<Instant> = None;
     let mut sent: Option<(Option<crate::geometry::Point>, crate::protocol::Flags, Vec<crate::protocol::ImagePlacement>)> = None;
 
     loop {
@@ -690,7 +700,10 @@ fn serve_client(
                     // The client's wipe frees transmitted image data; re-send it.
                     sent_image_ids.clear();
                 }
-                Ok(msg) => core.apply(msg),
+                Ok(msg) => {
+                    input = true;
+                    core.apply(msg);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return, // client gone
             }
@@ -792,9 +805,13 @@ fn serve_client(
         if core.reload_requested() {
             return; // reload flag delivered; daemon will restart, apphost untouched
         }
-        // A host that does not count its changes looks changed every time.
-        let rest = if news || core.apphost_mut().change_count().is_none() { TICK } else { TICK_NO_NEWS };
-        rest_until = Instant::now() + rest;
+        let now = Instant::now();
+        let rest = rest_after(news, input, short_rest.map(|t| now - t));
+        if rest < TICK {
+            short_rest = Some(now);
+        }
+        input = false;
+        rest_until = now + rest;
     }
 }
 
@@ -868,6 +885,16 @@ fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hidden apps that write without end must not cost more than shown ones.
+    #[test]
+    fn the_short_rest_needs_input_and_comes_once_per_frame() {
+        assert_eq!(rest_after(false, true, None), TICK_NO_NEWS);
+        assert_eq!(rest_after(false, true, Some(TICK)), TICK_NO_NEWS);
+        assert_eq!(rest_after(false, true, Some(TICK_NO_NEWS)), TICK, "once per frame");
+        assert_eq!(rest_after(false, false, None), TICK, "nobody did anything");
+        assert_eq!(rest_after(true, true, None), TICK, "a frame was sent");
+    }
 
     /// Wait for the wake itself, not for a moment, so a slow machine cannot fail it.
     fn woken(waiter: &crate::apphost::wake::Waiter) -> bool {
