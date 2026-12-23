@@ -10,7 +10,7 @@
  {"id": "cursor-cli", "name": "Cursor CLI", "programs": ["cursor-agent"], "proof": ["/cursor-agent/versions/"], "source": {"script": "https://cursor.com/install", "args": []}},
  {"id": "pi", "name": "Pi", "programs": ["pi"], "proof": ["/pi-coding-agent/"], "source": {"npm": "@earendil-works/pi-coding-agent", "args": ["--ignore-scripts"]}, "node": [22, 19]},
  {"id": "command-code", "name": "Command Code", "programs": ["command-code", "commandcode"], "proof": ["/node_modules/command-code/"], "source": {"npm": "command-code", "args": []}, "node": [22, 0]},
- {"id": "devin", "name": "Devin", "programs": ["devin"], "proof": ["/_versions/"], "signs_in": true, "source": {"script": "https://cli.devin.ai/install.sh", "args": []}},
+ {"id": "devin", "name": "Devin", "programs": ["devin"], "proof": ["/devin/cli/_versions/"], "signs_in": true, "source": {"script": "https://cli.devin.ai/install.sh", "args": []}},
  {"id": "muse-code", "name": "Muse Code", "programs": ["muse"], "proof": ["/.local/bin/muse"], "source": {"script": "https://dev.meta.ai/install.sh", "args": []}},
  {"id": "github-copilot", "name": "GitHub Copilot", "programs": ["copilot"], "proof": ["/@github/copilot/"], "source": {"npm": "@github/copilot", "args": []}}
 ]

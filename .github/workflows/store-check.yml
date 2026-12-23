@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +47,20 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           cargo build --locked
+      # A runner is in effect an administrator. Most people are not: Node.js and
+      # /usr/local belong to root, and sudo asks for a password nobody types.
+      - name: Take the rights of an administrator away
+        run: |
+          node="$(npm prefix -g)"
+          sudo chown -R 0:0 "$node"
+          sudo chmod -R go-w "$node"
+          sudo chown 0:0 /usr/local/bin
+          sudo chmod 755 /usr/local/bin
+          echo "$USER ALL=(ALL) PASSWD: ALL" > ask
+          sudo install -m 440 -o 0 -g 0 ask /etc/sudoers.d/zz-ask
+          sudo -k
+          if /usr/bin/sudo -n true 2>/dev/null; then echo "sudo still works without a password"; exit 1; fi
+          if [ -w /usr/local/bin ] || [ -w "$node/bin" ] || [ -w "$node/lib/node_modules" ]; then echo "still writable"; exit 1; fi
       - name: Install every app
         run: python3 scripts/store_check.py target/debug/tuiui report.md
       - name: Show the report
