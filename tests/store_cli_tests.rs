@@ -238,7 +238,8 @@ fn root_is_refused_unless_allowed() {
         return eprintln!("skipped: no user namespaces here");
     };
     assert_eq!((last(&o)["error"]["code"].as_str(), o.status.code()), (Some("root"), Some(1)));
-    assert!(!h.0.join("asked").exists());
+    let left: Vec<_> = std::fs::read_dir(&h.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["bin"], "nothing of root's stays in the home folder");
 
     let devin = |args: &[&str]| {
         let l = last(&h.as_root(&[&["store", "list", "--json"], args].concat()).unwrap());

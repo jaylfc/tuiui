@@ -58,7 +58,7 @@ jobs:
           as_root() { sudo env HOME="$home" PATH="$home/bin:/usr/bin:/bin" target/debug/tuiui store install devin --json "$@" || true; }
           as_root | tee out
           grep -q '"code":"root"' out
-          if [ -e "$home/asked" ]; then echo "it downloaded as root"; exit 1; fi
+          if [ "$(ls -A "$home")" != bin ]; then echo "it left something of root's:"; ls -lA "$home"; exit 1; fi
           as_root --allow-root | tee out
           grep -q '"code":"command_failed"' out
           [ -e "$home/asked" ]

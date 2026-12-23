@@ -81,7 +81,7 @@ fn refused(app: &Install, dirs: &[PathBuf], allow_root: bool) -> Option<(&'stati
         return Some(("not_installable", "HOME is not set to a whole path".into()));
     };
     if let Some(other) = app.in_the_way(&home) {
-        return Some(("other_program", format!("{} is another program, and the installer would replace it", other.display())));
+        return Some(("other_program", format!("{} is another program, and the installer may replace it", other.display())));
     }
     installrun::why_not(app, dirs).map(|why| ("not_installable", why))
 }
@@ -188,7 +188,10 @@ fn install(id: &str, as_json: bool, allow_root: bool) -> std::io::Result<()> {
         Ok((result, path)) => (*result, Some(path), None),
         Err((code, text)) => ("failed", None, Some(json!({"code": code, "text": text}))),
     };
-    tuiui::dbg_log(&format!("store install {id}: {result} {}", error.as_ref().unwrap_or(&Value::Null)));
+    // Refused as root: leave nothing of root's in a home folder, also no log.
+    if !matches!(ended, Err(("root", _))) {
+        tuiui::dbg_log(&format!("store install {id}: {result} {}", error.as_ref().unwrap_or(&Value::Null)));
+    }
     say(as_json, &json!({
         "event": "end",
         "id": id,
