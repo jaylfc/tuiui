@@ -2713,6 +2713,12 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // If the confirm-close dialog is open, handle navigation keys here
                 // BEFORE any app routing. Right/Tab -> select_next, Left/BackTab -> select_prev.
                 // Any other key is swallowed (never typed into the app while modal is open).
+                if self.power_menu.confirm_open() {
+                    if matches!(bytes.as_slice(), b"\x1b[C" | b"\x1b[D" | b"\x1b[Z" | b"\t") {
+                        self.power_menu.confirm_switch();
+                    }
+                    return;
+                }
                 if self.confirm_close.is_open() {
                     match bytes.as_slice() {
                         b"\x1b[C" | b"\t" => { // Right arrow or Tab
@@ -4730,7 +4736,7 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// The log line of an app a person ends on screen. One that has ended
     /// already is only cleared away, which is no stop.
-    fn log_stop(&self, aid: AppId, by: &str) {
+    fn log_stop(&mut self, aid: AppId, by: &str) {
         if self.apphost.is_alive(aid) {
             let cmd = self.apphost.launch_cmd(aid).map(|(c, _)| c).unwrap_or_default();
             let cmd = crate::stopask::plain(cmd.rsplit('/').next().unwrap_or(&cmd));
