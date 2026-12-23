@@ -25,13 +25,15 @@ use std::time::{Duration, Instant};
 /// screen is shown about 60 times a second.
 pub(crate) const PACE: Duration = Duration::from_millis(16);
 
-/// How long after a change to look: an app often draws its screen in several
-/// writes, and the first alone would be a torn or empty picture.
+/// How long the apps must have been silent before a look: an app often draws its
+/// screen in several writes, and a look between them would show a torn picture.
 pub(crate) const SETTLE: Duration = Duration::from_millis(2);
 
-/// When to look after a change that is noticed `now`.
-fn look_at(now: Instant, last_look: Option<Instant>) -> Instant {
-    last_look.map_or(now, |at| at + PACE).max(now + SETTLE)
+/// When to look after changes from `first` to `last`: once the apps were silent
+/// for `settle.0`, but `settle.1` after the first at the latest.
+fn look_at(first: Instant, last: Instant, last_look: Option<Instant>, settle: (Duration, Duration)) -> Instant {
+    let quiet = (last + settle.0).min(first + settle.1);
+    last_look.map_or(quiet, |at| quiet.max(at + PACE))
 }
 
 /// The app table every frontend connection shares.
@@ -263,7 +265,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     // behind frames we were streaming, and stop writing.
     let mut peer_gone = false;
     // When to look at the apps: after a change, and without one at `fallback`.
-    let mut due: Option<Instant> = None;
+    let mut first_change: Option<Instant> = None;
     let mut fallback = Instant::now() + look_anyway;
     let mut last_look: Option<Instant> = None;
 
@@ -354,11 +356,13 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
         }
 
         let now = Instant::now();
-        if due.is_none() && waiter.is_set() {
-            due = Some(last_look.map_or(now, |at| at + PACE).max(now + settle.0));
+        if first_change.is_none() && waiter.is_set() {
+            first_change = Some(now);
         }
+        // Later with every further change, so asked again after each sleep.
+        let due = first_change.map(|first| look_at(first, waiter.last_change(), last_look, settle));
         if due.is_some_and(|at| at <= now) || fallback <= now {
-            due = None;
+            first_change = None;
             waiter.clear();
             let out = {
                 let mut host = lock(local);
@@ -974,9 +978,12 @@ mod tests {
     #[test]
     fn a_change_is_looked_at_soon_but_not_at_once() {
         let now = Instant::now();
-        assert_eq!(look_at(now, None), now + SETTLE);
-        assert_eq!(look_at(now, now.checked_sub(PACE * 9)), now + SETTLE, "a key after a pause must not wait for a step");
-        assert_eq!(look_at(now, Some(now)), now + PACE, "a flood");
+        let (wait, ms) = ((SETTLE, PACE), Duration::from_millis);
+        assert_eq!(look_at(now, now, None, wait), now + SETTLE);
+        assert_eq!(look_at(now, now, now.checked_sub(PACE * 9), wait), now + SETTLE, "a key after a pause must not wait for a step");
+        assert_eq!(look_at(now, now + ms(5), None, wait), now + ms(5) + SETTLE, "still writing");
+        assert_eq!(look_at(now, now + ms(60), None, wait), now + PACE, "writing without a pause");
+        assert_eq!(look_at(now, now, Some(now), wait), now + PACE, "a flood");
     }
 
     /// An app that draws its screen in several writes is shown when it is done.

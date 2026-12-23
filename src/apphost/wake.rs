@@ -1,20 +1,25 @@
 //! Wakes the app server's connection threads when there is something to send,
 //! so that they sleep while nothing happens.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 /// One connection thread that waits for changes.
 pub struct Waiter {
     thread: Thread,
     news: AtomicBool,
+    since: Instant,
+    /// When the last change came, in nanoseconds after `since`.
+    last: AtomicU64,
 }
 
 impl Waiter {
     /// Something changed. The flag stays set until the thread looks, so a flood
     /// of changes wakes it only once.
     pub fn set(&self) {
+        self.last.store(self.since.elapsed().as_nanos() as u64, Ordering::SeqCst);
         if !self.news.swap(true, Ordering::SeqCst) {
             self.thread.unpark();
         }
@@ -22,6 +27,11 @@ impl Waiter {
 
     pub fn is_set(&self) -> bool {
         self.news.load(Ordering::SeqCst)
+    }
+
+    /// When the last change came.
+    pub fn last_change(&self) -> Instant {
+        self.since + Duration::from_nanos(self.last.load(Ordering::SeqCst))
     }
 
     /// Call BEFORE looking at the apps: a change during the look sets it again.
@@ -37,7 +47,7 @@ pub struct Wakers(Arc<Mutex<Vec<Weak<Waiter>>>>);
 impl Wakers {
     /// Register the calling thread. It is forgotten when the result is dropped.
     pub fn register(&self) -> Arc<Waiter> {
-        let waiter = Arc::new(Waiter { thread: std::thread::current(), news: AtomicBool::new(true) });
+        let waiter = Arc::new(Waiter { thread: std::thread::current(), news: AtomicBool::new(true), since: Instant::now(), last: AtomicU64::new(0) });
         self.list().push(Arc::downgrade(&waiter));
         waiter
     }
