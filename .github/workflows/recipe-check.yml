@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         shard: ["0/1"]
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +53,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Install every changed app
         env:
-          BASE: 4b09b765484b296ac6217327e4d3d6aef34a541d
+          BASE: 588cf03b468d4a9f9911d25baeff620cf998e305
           SHARD: ${{ matrix.shard }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -61,3 +61,22 @@ jobs:
       - name: Show the report
         if: always()
         run: cat report.md >> "$GITHUB_STEP_SUMMARY"
+  refuse:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: apt-get update -q && apt-get install -qy git build-essential curl python3 ca-certificates
+      - name: No headers, a wrong checksum
+        shell: bash
+        run: |
+          recipe() { python3 -c "import json,sys;print(json.load(open('assets/recipes.json'))[sys.argv[1]]['install'])" "$1"; }
+          recipe BrogueCE > b.sh; if sh b.sh > out 2>&1; then exit 1; fi; cat out; [ "$(wc -l < out)" = 1 ]; grep -q libncurses-dev out
+          for a in bluetuith SuperChat; do
+            recipe $a | sed -E 's/s=[0-9a-f]{4}/s=0000/g' > r.sh; if sh r.sh > out 2>&1; then exit 1; fi; cat out; grep -q "was not installed" out
+          done
+          [ -z "$(ls ~/.local/bin 2>/dev/null)" ]
+          apt-get install -qy libncurses-dev >/dev/null; sh b.sh > out 2>&1 || { tail out; exit 1; }; ls -l ~/.local/bin/brogue
