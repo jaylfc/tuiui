@@ -37,6 +37,8 @@ EXCLUDE_APPS = {
 # The list names a fork, the store installs the original.
 HOMEPAGES = {
     "ekphos": "https://github.com/nostacks/ekphos",
+    # The old repository is archived and names this one.
+    "vv": "https://github.com/wolfpld/moderncore",
 }
 
 # Binary names that differ from the project name (improves detection).

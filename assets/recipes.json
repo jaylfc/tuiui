@@ -3718,8 +3718,8 @@
   "verified": true
  },
  "numr": {
-  "install": "brew install nasedkinpv/tap/numr",
-  "method": "brew",
+  "install": "cargo install --git https://github.com/nasedkinpv/numr --locked numr-tui",
+  "method": "cargo",
   "os": [
    "macos",
    "linux"
@@ -5581,7 +5581,7 @@
   "verified": true
  },
  "vv": {
-  "install": "brew install cmake pkgconf cairo libexif openexr libheif jpeg-turbo jpeg-xl little-cms2 lz4 libpng pugixml libraw librsvg libsixel libtiff webp && b=\"$(brew --prefix)\" && cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wolfpld/vv . && PKG_CONFIG_PATH=\"$b/lib/pkgconfig:$b/opt/jpeg-turbo/lib/pkgconfig\" cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=\"$b\" && cmake --build build && mkdir -p ~/.local/bin && cp build/vv ~/.local/bin/",
+  "install": "brew install cmake pkgconf cairo libexif openexr libheif jpeg-turbo jpeg-xl little-cms2 lz4 libpng pugixml libraw librsvg libsixel libtiff webp && b=\"$(brew --prefix)\" && cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wolfpld/moderncore . && PKG_CONFIG_PATH=\"$b/lib/pkgconfig:$b/opt/jpeg-turbo/lib/pkgconfig\" cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_IV=OFF -DBUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_PREFIX_PATH=\"$b\" && cmake --build build --target vv -j4 && mkdir -p ~/.local/bin && cp build/vv ~/.local/bin/",
   "method": "brew",
   "os": [
    "macos",

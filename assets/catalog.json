@@ -3851,7 +3851,7 @@
   "cli": true,
   "category": "Multimedia",
   "description": "A terminal image viewer, supporting an extensive range of modern image formats",
-  "homepage": "https://github.com/wolfpld/vv"
+  "homepage": "https://github.com/wolfpld/moderncore"
  },
  {
   "name": "waves",
