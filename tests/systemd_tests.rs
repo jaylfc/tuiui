@@ -14,6 +14,9 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const UNIT: &str = "tuiui-apphost.service";
+const SEATS: &str = "tuiui-seats.service";
+const ASKS: &str = "/etc/taos/asks-before-seats";
+const ANSWER: &str = "/run/taos/tuiui-seats";
 
 /// Seen also when the test passes, or ends the process.
 fn say(text: &str) {
@@ -83,6 +86,47 @@ impl Account {
         }
     }
 
+    fn unit(&self, name: &str) -> PathBuf {
+        self.home.join(".config/systemd/user").join(name)
+    }
+
+    fn config(&self) -> PathBuf {
+        self.home.join(".config/tuiui/config.toml")
+    }
+
+    /// As after a start of the machine: nothing of tuiui runs, taOS has said
+    /// `answer`, and systemd starts the unit. Until it is done.
+    fn boots(&self, answer: Option<&str>) {
+        self.ok(&["kill"]);
+        self.until("a confirmed kill", || self.server().is_none());
+        match answer {
+            Some(seats) => root(&said(seats)),
+            None => root(&format!("rm -f {ANSWER}")),
+        }
+        self.start_unit(&[]);
+        let state = self.systemctl(&["show", "-p", "ActiveState,Result", SEATS]);
+        assert!(state.contains("ActiveState=active") && state.contains("Result=success"), "{state}\n{}", self.log());
+    }
+
+    fn start_unit(&self, how: &[&str]) {
+        self.systemctl(&[&["restart"], how, &[SEATS]].concat());
+    }
+
+    /// Why the seats are closed, as `ps --json` says it.
+    fn closed(&self) -> Option<String> {
+        let o = self.tuiui(&["ps", "--json"]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("the desktop is up in any case: {o:?}\n{}", self.log()));
+        v["seats_closed"].as_str().map(str::to_string)
+    }
+
+    fn stays_closed(&self, why: &str) {
+        let end = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < end {
+            assert_eq!(self.live(), Vec::<String>::new(), "{why}\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
     /// How often the desktop found the next app server. One that ends before that
     /// is not missed by it.
     fn found(&self) -> usize {
@@ -116,12 +160,29 @@ impl Account {
     }
 }
 
+/// What a start program of taOS does. Not for a machine in use.
+fn root(script: &str) {
+    let o = Command::new("sudo").args(["-n", "sh", "-c", script]).stdin(Stdio::null()).output().unwrap();
+    assert!(o.status.success(), "{script}: {o:?}");
+}
+
+/// Root's answer for this start.
+fn said(seats: &str) -> String {
+    let start = tuiui::atstart::this_start().unwrap();
+    format!("install -d -m 755 /run/taos && printf 'boot=%s\\nseats=%s\\n' '{start}' '{seats}' > {ANSWER}.new && chmod 644 {ANSWER}.new && mv {ANSWER}.new {ANSWER}")
+}
+
 impl Drop for Account {
     fn drop(&mut self) {
         let _ = self.tuiui(&["kill"]);
-        self.systemctl(&["disable", "--now", UNIT]);
-        let _ = std::fs::remove_file(self.home.join(".config/systemd/user").join(UNIT));
+        let _ = std::fs::remove_file(self.config());
+        for unit in [SEATS, UNIT] {
+            self.systemctl(&["disable", "--now", unit]);
+            let _ = std::fs::remove_file(self.unit(unit));
+        }
         self.systemctl(&["daemon-reload"]);
+        // Nothing of taOS was there before, see the test.
+        root(&format!("rm -f {ASKS} {ANSWER}; rmdir /etc/taos /run/taos 2>/dev/null; true"));
     }
 }
 
@@ -133,15 +194,17 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     };
     let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap();
     let a = Account { old, home: std::env::var("HOME").unwrap().into(), run: format!("/run/user/{uid}").into() };
-    let unit = a.home.join(".config/systemd/user").join(UNIT);
-    if a.server().is_some() || unit.exists() {
+    let unit = a.unit(UNIT);
+    let in_use = [&unit, &a.unit(SEATS), &a.config(), &PathBuf::from("/etc/taos"), &PathBuf::from("/run/taos")].iter().any(|p| p.exists());
+    if a.server().is_some() || in_use {
         // Not `panic!`: that would run `drop`, which ends the tuiui that is there.
         say("this account uses tuiui; the test would end it");
         std::process::exit(1);
     }
     let env = [("HOME", a.home.display().to_string()), ("PATH", std::env::var("PATH").unwrap()), ("USER", std::env::var("USER").unwrap()), ("XDG_RUNTIME_DIR", a.run.display().to_string())];
     std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
-    std::fs::write(&unit, tuiui::service::systemd_unit(&a.old, &env.map(|(k, v)| (k.to_string(), v)))).unwrap();
+    let env = env.map(|(k, v)| (k.to_string(), v));
+    std::fs::write(&unit, tuiui::service::systemd_unit(&a.old, &env)).unwrap();
     a.systemctl(&["daemon-reload"]);
     // Enabled, as `service install` does it: systemd forgets at once how a unit
     // ended that nothing refers to.
@@ -182,4 +245,81 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
 
     a.ok(&["kill"]);
     a.stays_off("a confirmed kill");
+
+    std::fs::write(a.unit(SEATS), tuiui::service::systemd_seats_unit(env!("CARGO_BIN_EXE_tuiui"), &env)).unwrap();
+    a.systemctl(&["daemon-reload"]);
+    a.systemctl(&["enable", SEATS]);
+    a.ok(&["start"]);
+    saved_seats_open_after_a_start_as_taos_says(&a);
+}
+
+/// In the same test, for there is only one default instance.
+fn saved_seats_open_after_a_start_as_taos_says(a: &Account) {
+    let both = ["one", "two"];
+    std::fs::create_dir_all(a.config().parent().unwrap()).unwrap();
+    std::fs::write(a.config(), "seat_stagger_secs = 0\n").unwrap();
+    for name in both {
+        a.ok(&["seat", "add", name, "--cwd", "/", "--", "sleep", "300"]);
+    }
+
+    say("no taOS");
+    a.boots(None);
+    assert_eq!((a.live(), a.closed()), (both.map(String::from).to_vec(), None));
+
+    root(&format!("install -d -m 755 /etc/taos && touch {ASKS}"));
+    say("a crash");
+    a.boots(Some("wait"));
+    a.stays_closed("taOS said wait");
+    let why = a.closed().expect("`ps` gives no reason");
+    assert!(why.contains("`tuiui start`"), "{why}");
+    assert!(a.log().contains(&why), "not in the log");
+    let journal = a.command("journalctl", &["--user", "-o", "cat", "-n", "50", "-u", SEATS]);
+    assert!(String::from_utf8_lossy(&journal.stdout).contains(&why), "{journal:?}");
+    a.ok(&["start"]);
+    assert_eq!((a.live(), a.closed()), (both.map(String::from).to_vec(), None), "a person's `tuiui start` opens them");
+
+    say("a planned restart, and a seat that is open already");
+    a.boots(Some("wait"));
+    a.ok(&["seat", "start", "one"]);
+    assert_eq!(a.live(), ["one"]);
+    assert_eq!(a.closed(), Some(why), "the other one is still closed");
+    root(&said("open"));
+    a.start_unit(&[]);
+    assert_eq!((a.live(), a.closed()), (both.map(String::from).to_vec(), None), "each one once");
+
+    say("a person starts them while the unit waits");
+    a.ok(&["kill"]);
+    root(&format!("rm {ANSWER}"));
+    a.start_unit(&["--no-block"]);
+    a.until("the desktop is up while the unit waits", || a.tuiui(&["ps"]).status.success());
+    a.stays_closed("there is no answer yet");
+    a.ok(&["start"]);
+    assert_eq!(a.live(), both);
+    root(&said("wait"));
+    a.until("the unit is done", || a.systemctl(&["is-active", SEATS]) == "active");
+    assert_eq!((a.live(), a.closed()), (both.map(String::from).to_vec(), None), "nothing is closed, so there is no reason");
+
+    say("an answer that this account wrote");
+    a.ok(&["kill"]);
+    root(&format!("{} && chown $SUDO_UID {ANSWER}", said("open")));
+    let began = Instant::now();
+    a.start_unit(&[]);
+    assert!(began.elapsed() >= tuiui::atstart::LIMIT);
+    a.stays_closed("only root's answer counts");
+    assert!(a.closed().is_some_and(|why| why.contains("no answer")));
+
+    // Without the other unit the desktop starts the app server itself, so that
+    // its apps belong to the seats unit too.
+    say("`tuiui start` in an app of that unit");
+    a.ok(&["kill"]);
+    a.systemctl(&["disable", "--now", UNIT]);
+    std::fs::remove_file(a.unit(UNIT)).unwrap();
+    a.systemctl(&["daemon-reload"]);
+    root(&said("wait"));
+    a.start_unit(&[]);
+    a.stays_closed("taOS said wait");
+    let group = std::fs::read_to_string(format!("/proc/{}/cgroup", a.pid().unwrap())).unwrap();
+    assert!(group.contains(SEATS), "this case needs the app server in the unit: {group}");
+    a.ok(&["launch", "--name", "shell", "sh", "-c", concat!("'", env!("CARGO_BIN_EXE_tuiui"), "' start; sleep 300")]);
+    a.until("it did not open them", || a.live() == ["one", "shell", "two"]);
 }
