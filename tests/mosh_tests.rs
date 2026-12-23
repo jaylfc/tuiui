@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::time::{Duration, Instant};
-use tuiui::mosh::{connect, Programs};
+use tuiui::mosh::{connect, Person, Programs};
 use tuiui::systems::{attach_script, RemoteSystem, SwitchSpec};
 
 struct Dir(PathBuf);
@@ -28,6 +28,11 @@ impl Dir {
         fs::write(&p, format!("#!/bin/sh\n{text}")).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p.display().to_string()
+    }
+    fn keep(&self, name: &str, text: &str) {
+        let p = self.0.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
     }
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.0.join(name)).unwrap_or_default()
@@ -63,6 +68,24 @@ fn wait(secs: u64, mut done: impl FnMut() -> bool) -> bool {
 
 const FOUND: &str = "mosh=/usr/bin/mosh-server\nmosh-server (mosh 1.4.0) [build x]";
 
+/// Somebody who reads the lines and gives the answers in turn, then none.
+#[derive(Default)]
+struct Somebody {
+    read: Vec<String>,
+    answers: Vec<bool>,
+    asked: usize,
+}
+
+impl Person for Somebody {
+    fn tell(&mut self, line: &str) {
+        self.read.push(line.into());
+    }
+    fn agrees(&mut self, _: &str) -> Option<bool> {
+        self.asked += 1;
+        (!self.answers.is_empty()).then(|| self.answers.remove(0))
+    }
+}
+
 /// Connect with an ssh that opens a shared connection as `open` says and
 /// answers the look with `there`, and a mosh of `version` whose trial does
 /// `trial`. Returns what the person read and what was started, in order.
@@ -93,8 +116,14 @@ echo \"mosh $*\" | tr '\\n' ' ' >> {log}; echo >> {log}\n"
         ),
         None => d.path("no-mosh"),
     };
-    let mut said = Vec::new();
-    let status = connect(spec, &Programs { ssh, mosh }, true, &mut |l| said.push(l.to_string())).unwrap();
+    let mut person = Somebody::default();
+    let programs = Programs { ssh, mosh, not_wanted: Some(d.0.join("conf/not-wanted")) };
+    // Nothing on this machine may be installed from a test: say no from before.
+    if version.is_none() {
+        d.keep("conf/not-wanted", "me@box:2222\n");
+    }
+    let status = connect(spec, &programs, true, &mut person).unwrap();
+    let said = person.read;
     let started = d.read("log").lines().map(str::to_string).collect();
     let socket = d.read("log.socket");
     if !socket.is_empty() {
@@ -111,7 +140,7 @@ const OPENS: &str = "touch \"$2\"";
 fn mosh_is_used_when_both_have_it_and_it_gets_through() {
     let d = Dir::new("both");
     let (said, started, code) = run(&d, &spec(false), OPENS, FOUND, Some("1.4.0"), "exit 0");
-    assert!(said.len() == 1 && said[0].starts_with("using mosh") && said[0].contains("ssh_only = true"), "{said:?}");
+    assert!(said.len() == 1 && said[0].starts_with("using mosh") && said[0].contains("no pictures"), "{said:?}");
     assert_eq!(code, Some(0));
     assert_eq!(started.len(), 5, "{started:?}");
     assert_eq!([&started[0], &started[1], &started[2], &started[4]], ["open", "look", "trial", "close"]);
@@ -225,13 +254,82 @@ fn a_session_left_behind_is_ended_and_another_program_is_not() {
     living.wait().unwrap();
 }
 
+struct Printed;
+
+impl Person for Printed {
+    fn tell(&mut self, line: &str) {
+        println!("SAID {line}");
+    }
+    fn agrees(&mut self, _: &str) -> Option<bool> {
+        None
+    }
+}
+
+/// mosh is here and not there, where apt-get can install it. Each case is one
+/// person who switches as often as it has specs; `installs` is what the
+/// installation there does. Returns the lines, the questions and what ran.
+fn offered(name: &str, specs: &[SwitchSpec], answers: &[bool], installs: &str) -> (Vec<String>, usize, Vec<String>) {
+    utf8();
+    let d = Dir::new(name);
+    let (log, there) = (d.path("log"), d.path("installed"));
+    let ssh = d.script(
+        "ssh",
+        &format!(
+            "case \"$*\" in\n\
+*ControlMaster=yes*) touch \"$2\";;\n\
+*'-O exit'*) rm -f \"$2\";;\n\
+*@@tuiui*) echo @@tuiui; [ -e {there} ] && printf '%s\\n' 'mosh=/usr/bin/mosh-server' 'mosh-server (mosh 1.4.0)'; \
+printf '%s\\n' user=1000 sudo=yes apt-get=/usr/bin/apt-get @@end;;\n\
+*'install -y mosh'*) echo \"install $*\" >> {log}; {installs};;\n\
+*) echo ssh >> {log};;\n\
+esac\n"
+        ),
+    );
+    let mosh = d.script("mosh", &format!("[ \"$1\" = --version ] && {{ echo 'mosh 1.4.0'; exit 0; }}\nfor last; do :; done\n[ \"$last\" = true ] || echo mosh >> {log}\n"));
+    let programs = Programs { ssh, mosh, not_wanted: Some(d.0.join("conf/not-wanted")) };
+    let mut person = Somebody { answers: answers.to_vec(), ..Default::default() };
+    for s in specs {
+        connect(s, &programs, true, &mut person).unwrap();
+    }
+    let ran = d.read("log").replace(&there, "THERE").lines().map(str::to_string).collect();
+    (person.read, person.asked, ran)
+}
+
+#[test]
+fn a_yes_installs_mosh_in_the_terminal_and_uses_it() {
+    let (read, asked, ran) = offered("yes", &[spec(false)], &[true], "touch \"$(dirname \"$0\")/installed\"");
+    assert_eq!(asked, 1);
+    assert!(read[1].ends_with("sudo apt-get update && sudo apt-get install -y mosh"), "the exact command is shown: {read:?}");
+    assert!(read[2].starts_with("using mosh"), "{read:?}");
+    assert!(ran.len() == 2 && ran[0].contains(" -t ") && ran[0].contains("sudo apt-get update && sudo apt-get install -y mosh") && ran[1] == "mosh", "{ran:?}");
+}
+
+#[test]
+fn a_no_is_kept_until_the_person_asks_in_the_menu() {
+    let menu = SwitchSpec { offer_mosh: true, ..spec(false) };
+    let other = SwitchSpec { host: "me@other".into(), ..spec(false) };
+    let (read, asked, ran) = offered("no", &[spec(false), spec(false), menu, other], &[false], "true");
+    assert_eq!(asked, 3, "not the second time, but from the menu and for another machine");
+    assert_eq!(ran, ["ssh"; 4]);
+    assert_eq!(read.iter().filter(|l| *l == "mosh is not installed there, using ssh").count(), 4, "{read:?}");
+}
+
+#[test]
+fn without_an_answer_or_after_a_failure_it_is_ssh_and_nothing_is_kept() {
+    let (_, asked, ran) = offered("silent", &[spec(false), spec(false)], &[], "true");
+    assert_eq!((asked, ran.as_slice()), (2, &["ssh".to_string(), "ssh".to_string()][..]));
+    let (read, _, ran) = offered("failed", &[spec(false)], &[true], "exit 100");
+    assert_eq!(read[2..], ["mosh was not installed", "mosh is not installed there, using ssh"]);
+    assert!(ran.len() == 2 && ran[1] == "ssh", "{ran:?}");
+}
+
 /// Not a test: the process that [`the_real_programs`] runs in a terminal.
 #[test]
 #[ignore]
 fn connects_in_a_terminal() {
     let Ok(ssh) = std::env::var("TUIUI_TEST_SSH") else { return };
     let system = RemoteSystem { name: "box".into(), host: "box".into(), port: None, theme: Some("nord".into()), ssh_only: false };
-    let status = connect(&SwitchSpec::connect(&system), &Programs { ssh, mosh: "mosh".into() }, true, &mut |l| println!("SAID {l}")).unwrap();
+    let status = connect(&SwitchSpec::connect(&system), &Programs { ssh, mosh: "mosh".into(), not_wanted: None }, true, &mut Printed).unwrap();
     println!("ENDED {:?}", status.code());
 }
 

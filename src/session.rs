@@ -2300,13 +2300,27 @@ impl SessionCore {
         self.power_menu.form_open()
     }
 
+    /// Keep whether a saved system is always connected to with ssh.
+    fn set_ssh_only(&mut self, name: &str, ssh_only: bool) {
+        let Some(system) = self.systems.iter_mut().find(|s| s.name == name && s.ssh_only != ssh_only) else { return };
+        system.ssh_only = ssh_only;
+        crate::dbg_log(&format!("systems: '{name}' ssh_only={ssh_only}"));
+        if let Err(e) = crate::systems::save(&self.systems) {
+            crate::dbg_log(&format!("systems: save failed: {e}"));
+        }
+    }
+
     /// Carry out a confirmed power-menu outcome (button click or form submit).
     fn apply_power_outcome(&mut self, outcome: PowerOutcome) {
         match outcome {
             PowerOutcome::Detach => self.quit = true,
             PowerOutcome::Reload => self.reload = true,
             PowerOutcome::Shutdown => self.shutdown = true,
+            PowerOutcome::SshOnly { name, ssh_only } => self.set_ssh_only(&name, ssh_only),
             PowerOutcome::Switch(spec) => {
+                if spec.offer_mosh {
+                    self.set_ssh_only(&spec.name, false);
+                }
                 crate::dbg_log(&format!("systems: switch to '{}' ({})", spec.name, spec.host));
                 self.switch_to = Some(spec);
                 self.quit = true; // detach locally; apps keep running

@@ -60,7 +60,7 @@ tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with m
 
 Without the leader: `Ctrl+Alt+↑` / `↓` maximize / minimize, `Ctrl+Alt+←` / `→` snap left / right, `Ctrl+Alt+q` detaches.
 
-Exit/Restart/Shutdown live in the top-right **host-name menu** (`▾`): **Exit** detaches, **Restart** reloads the UI keeping apps alive, **Shutdown** stops everything. **Systems** cascades the machine switcher: click a saved machine to open its tuiui session (its `✕` opens a confirm, with an opt-in toggle to also revoke this PC's SSH key on that host), or **+ Add Remote…** to set up a new one (Tab/↑↓ between fields, `←`/`→` picks the theme, Enter connects). Setup also copies your terminal's **terminfo** to the remote (so Ghostty/Kitty `TERM`s like `xterm-ghostty` don't break curses apps there — with an automatic `xterm-256color` fallback on every connect) and syncs your saved-systems list. Troubleshooting a switch: every step logs to `~/tuiui-debug.log` (open it in-app via launcher → tuiui → **Logs**, press `c` to copy it); `TUIUI_DEBUG=1` additionally prints the exact ssh, mosh and setup commands.
+Exit/Restart/Shutdown live in the top-right **host-name menu** (`▾`): **Exit** detaches, **Restart** reloads the UI keeping apps alive, **Shutdown** stops everything. **Systems** cascades the machine switcher: click a saved machine to open its tuiui session (its `⚙` sets how to connect; its `✕` opens a confirm, with an opt-in toggle to also revoke this PC's SSH key on that host), or **+ Add Remote…** to set up a new one (Tab/↑↓ between fields, `←`/`→` picks the theme, Enter connects). Setup also copies your terminal's **terminfo** to the remote (so Ghostty/Kitty `TERM`s like `xterm-ghostty` don't break curses apps there — with an automatic `xterm-256color` fallback on every connect) and syncs your saved-systems list. Troubleshooting a switch: every step logs to `~/tuiui-debug.log` (open it in-app via launcher → tuiui → **Logs**, press `c` to copy it); `TUIUI_DEBUG=1` additionally prints the exact ssh, mosh and setup commands.
 
 CLI: `tuiui places [--json]` lists the places your `places_command` hook reports, and `tuiui launch --place <id> <command> [args]` opens a window running the command there through your `remote_launch` template. Both are off until configured; there is no launcher menu for places yet.
 
@@ -392,7 +392,7 @@ Persistent remote sessions work today: the daemon + apphost run on the host and 
 
 The machine switcher uses [mosh](https://mosh.org) by itself when it can. The session then survives a closed lid or a change of network, and on a slow line your typing shows at once. It needs:
 
-- mosh **1.4 or newer** on both machines (install it with your package manager; tuiui does not bring it along),
+- mosh **1.4 or newer** on both machines. If one of them has none, tuiui offers to install it with Homebrew, apt, dnf or pacman: it shows the exact command and runs it only after your `y`, in your terminal, so `sudo` asks you there. After an `n` it uses ssh and does not ask again for that machine,
 - a UTF-8 locale here,
 - UDP ports 60000 to 61000 open towards the other machine. tuiui tries this first, for 4 seconds at most.
 
@@ -400,7 +400,7 @@ If one of these is missing, the switch goes over ssh as before, and one line say
 
 If the other machine goes away for good, mosh keeps waiting for it and shows `Last contact … [To quit: Ctrl-^ .]`: press `Ctrl+^`, then `.`, to get back to your own desktop.
 
-**mosh shows no pictures.** If you want them on a machine, keep it on ssh: add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`.
+**mosh shows no pictures.** If you want them on a machine, keep it on ssh: **host name ▾ → Systems**, the **⚙** next to the machine, **Always use ssh**. The same dialog has **Install mosh and connect…**, also after an earlier `n`. In `~/.config/tuiui/systems.toml` the setting is `ssh_only = true`:
 
 ```toml
 [[systems]]

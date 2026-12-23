@@ -67,15 +67,24 @@ impl Why {
     }
 }
 
-/// The programs to start; a test names its own.
+/// The programs to start and the file with the machines on which mosh is not
+/// wanted; a test names its own.
 pub struct Programs {
     pub ssh: String,
     pub mosh: String,
+    pub not_wanted: Option<PathBuf>,
+}
+
+/// The person at the terminal.
+pub trait Person {
+    fn tell(&mut self, line: &str);
+    /// `None` if there was no answer, for example because the input ended.
+    fn agrees(&mut self, question: &str) -> Option<bool>;
 }
 
 impl Default for Programs {
     fn default() -> Self {
-        Programs { ssh: "ssh".into(), mosh: "mosh".into() }
+        Programs { ssh: "ssh".into(), mosh: "mosh".into(), not_wanted: crate::systems::no_mosh_path() }
     }
 }
 
@@ -99,11 +108,95 @@ fn is_utf8(all: Option<String>, ctype: Option<String>, lang: Option<String>) -> 
     })
 }
 
-/// What is run there to find mosh. A login that is not interactive often lacks
-/// the folders of Homebrew. The marks keep a talkative startup file out of it.
+/// What is run there to find mosh, or else what could install it. A login that
+/// is not interactive often lacks the folders of Homebrew. The marks keep a
+/// talkative startup file out of it.
 const LOOK_SCRIPT: &str = "echo @@tuiui; \
 PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin:$HOME/.local/bin\"; \
-m=$(command -v mosh-server) && echo \"mosh=$m\" && \"$m\" --version 2>&1 | head -n 1; echo @@end";
+m=$(command -v mosh-server) && echo \"mosh=$m\" && \"$m\" --version 2>&1 | head -n 1; \
+echo \"user=$(id -u)\"; command -v sudo >/dev/null && echo sudo=yes; \
+for p in brew apt-get dnf pacman; do m=$(command -v $p) && echo \"$p=$m\"; done; echo @@end";
+
+/// The command that installs mosh on the machine that printed `said`, as the
+/// person gets to see it and as it is run. `None` if tuiui knows no way there.
+fn install_command(said: &str) -> Option<String> {
+    let said = said.split("@@tuiui").nth(1)?.split_once("@@end")?.0;
+    let value = |key: &str| said.lines().find_map(|l| l.trim_end().strip_prefix(key)?.strip_prefix('='));
+    let root = value("user")? == "0";
+    // Needs no other rights, and refuses to run as root.
+    if let Some(brew) = value("brew").filter(|b| !root && b.starts_with('/')) {
+        return Some(format!("{} install mosh", if brew.contains([' ', '\'']) { sh_quote(brew) } else { brew.to_string() }));
+    }
+    let sudo = match (root, value("sudo")) {
+        (true, _) => "",
+        (false, Some(_)) => "sudo ",
+        (false, None) => return None,
+    };
+    if value("apt-get").is_some() {
+        Some(format!("{sudo}apt-get update && {sudo}apt-get install -y mosh"))
+    } else if value("dnf").is_some() {
+        Some(format!("{sudo}dnf install -y mosh"))
+    } else if value("pacman").is_some() {
+        Some(format!("{sudo}pacman -S --needed --noconfirm mosh"))
+    } else {
+        None
+    }
+}
+
+/// The line that stands for a machine in the file of [`Programs::not_wanted`].
+fn entry(spec: &SwitchSpec) -> String {
+    format!("{}:{}", spec.host, spec.port.unwrap_or(22))
+}
+
+fn is_unwanted(spec: &SwitchSpec, p: &Programs) -> bool {
+    let kept = p.not_wanted.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    kept.lines().any(|l| l == entry(spec))
+}
+
+fn keep_unwanted(spec: &SwitchSpec, p: &Programs) -> io::Result<()> {
+    let Some(path) = p.not_wanted.as_ref().filter(|_| !is_unwanted(spec, p)) else { return Ok(()) };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    io::Write::write_all(&mut f, format!("{}\n", entry(spec)).as_bytes())
+}
+
+/// Offer to run `command`, which installs mosh on `machine`, and run it with
+/// `run` after a yes. True if it ran and ended well. After a no the machine of
+/// `spec` is not asked about again, unless the person asks for it in the menu.
+fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, machine: &str, command: Option<String>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> bool {
+    if !spec.offer_mosh && is_unwanted(spec, p) {
+        return false;
+    }
+    let Some(command) = command else {
+        if spec.offer_mosh {
+            person.tell(&format!("tuiui does not know how to install mosh on {machine}; please use its package manager"));
+        }
+        return false;
+    };
+    person.tell(&format!("mosh is not installed on {machine}. With it, a session survives a closed lid and a change of network."));
+    person.tell(&format!("This would install it there: {command}"));
+    match person.agrees(&format!("Install mosh on {machine}?")) {
+        Some(true) => {}
+        Some(false) => {
+            log(&format!("mosh on {machine}: not wanted"));
+            if let Err(e) = keep_unwanted(spec, p) {
+                log(&format!("could not keep that: {e}"));
+            }
+            return false;
+        }
+        None => return false,
+    }
+    log(&format!("installs mosh on {machine}: {command}"));
+    let ended = run(&command);
+    log(&format!("that ended with {ended:?}"));
+    if ended.is_ok_and(|s| s.success()) {
+        return true;
+    }
+    person.tell("mosh was not installed");
+    false
+}
 
 /// The path of mosh-server there, from what [`LOOK_SCRIPT`] printed.
 fn there(said: &str) -> Result<String, Why> {
@@ -311,11 +404,20 @@ fn trial(mosh: &str, args: &[String]) -> Result<(), Why> {
     Err(Why::NotReached)
 }
 
-/// Whether mosh works to that machine: the path of mosh-server there.
-fn choose(shared: &Shared, mosh: &str) -> Result<String, Why> {
-    let said = shared.ask(LOOK_SCRIPT);
-    log(&format!("looked for mosh there: {said:?}"));
-    let server = there(&said.ok_or(Why::NoAnswer)?)?;
+/// Whether mosh works to that machine: the path of mosh-server there. If it is
+/// not installed there, `offer` gets what the look found, and says whether it
+/// is now.
+fn choose(shared: &Shared, mosh: &str, offer: &mut dyn FnMut(&str) -> bool) -> Result<String, Why> {
+    let look = || {
+        let said = shared.ask(LOOK_SCRIPT);
+        log(&format!("looked for mosh there: {said:?}"));
+        said.ok_or(Why::NoAnswer)
+    };
+    let said = look()?;
+    let server = match there(&said) {
+        Err(Why::NotThere) if offer(&said) => there(&look()?)?,
+        found => found?,
+    };
     let args = shared.mosh(&server, false, &["true"]);
     log(&format!("trial: {}", shown(mosh, &args)));
     let start = Instant::now();
@@ -325,34 +427,46 @@ fn choose(shared: &Shared, mosh: &str) -> Result<String, Why> {
 }
 
 /// Connect to the machine of `spec` and stay until the session there ends.
-/// `say` gets the lines for the person.
-pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, say: &mut dyn FnMut(&str)) -> io::Result<ExitStatus> {
+pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dyn Person) -> io::Result<ExitStatus> {
     let plain = || Command::new("sh").arg("-c").arg(attach_script(spec, &p.ssh)).status();
     if spec.ssh_only || !crate::systems::is_target(&spec.host) {
         return plain();
     }
-    if let Err(why) = here(p) {
-        say(why.text());
+    let mut on_this = here(p);
+    if on_this == Err(Why::NotHere) {
+        let command = crate::system::run_capped("sh", &["-c", LOOK_SCRIPT], 5).and_then(|said| install_command(&said));
+        if offer(spec, p, person, "this machine", command, |c| Command::new("sh").arg("-c").arg(c).status()) {
+            on_this = here(p);
+        }
+    }
+    if let Err(why) = on_this {
+        person.tell(why.text());
         return plain();
     }
     let shared = match Shared::open(spec, &p.ssh)? {
         Opened::Shared(s) => s,
         Opened::Failed(status) => return Ok(status),
         Opened::NotShared => {
-            say("could not set up mosh, using ssh");
+            person.tell("could not set up mosh, using ssh");
             return plain();
         }
     };
-    match choose(&shared, &p.mosh) {
+    let mut install = |said: &str| {
+        offer(spec, p, person, &spec.name, install_command(said), |c| {
+            // In a terminal, so that sudo asks the person and nobody else.
+            shared.command(&["-t", "-o", "ControlMaster=no"]).arg(&spec.host).arg(format!("sh -c {}", sh_quote(c))).status()
+        })
+    };
+    match choose(&shared, &p.mosh, &mut install) {
         Ok(server) => {
-            say("using mosh. It does not show pictures; for those, set `ssh_only = true` for this machine in systems.toml");
+            person.tell("using mosh. It shows no pictures; for those, choose ssh for this machine: Systems, then \u{2699}");
             let run = attach_command(spec, true);
             let args = shared.mosh(&server, truecolor, &["sh", "-c", &run]);
             log(&format!("runs {}", shown(&p.mosh, &args)));
             Command::new(&p.mosh).args(args).status()
         }
         Err(why) => {
-            say(why.text());
+            person.tell(why.text());
             shared.command(&["-t", "-o", "ControlMaster=no"]).arg(&spec.host).arg(attach_command(spec, false)).status()
         }
     }
@@ -407,6 +521,27 @@ mod tests {
         assert_eq!(there("@@tuiui\nmosh=/usr/bin/mosh-server\n@@end"), Err(Why::OldThere), "no version");
         assert_eq!(there("This account is not available."), Err(Why::NoAnswer));
         assert_eq!(there("@@tuiui\nmosh=/usr/bin/mosh-server"), Err(Why::NoAnswer), "cut off");
+    }
+
+    #[test]
+    fn the_command_to_install_mosh_fits_the_machine() {
+        let on = |lines: &str| install_command(&format!("Welcome!\n@@tuiui\n{lines}\n@@end\n"));
+        let apt = "sudo apt-get update && sudo apt-get install -y mosh";
+        assert_eq!(on("user=1000\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some(apt));
+        assert_eq!(on("user=0\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some("apt-get update && apt-get install -y mosh"));
+        assert_eq!(on("user=1000\napt-get=/usr/bin/apt-get"), None, "neither root nor sudo");
+        assert_eq!(on("user=501\nsudo=yes\nbrew=/opt/homebrew/bin/brew").as_deref(), Some("/opt/homebrew/bin/brew install mosh"));
+        assert_eq!(on("user=0\nbrew=/x/brew\ndnf=/usr/bin/dnf").as_deref(), Some("dnf install -y mosh"), "brew does not run as root");
+        assert_eq!(on("user=1000\nsudo=yes\npacman=/usr/bin/pacman").as_deref(), Some("sudo pacman -S --needed --noconfirm mosh"));
+        assert_eq!(on("user=1000\nsudo=yes"), None);
+        assert_eq!(install_command("user=0\napt-get=/usr/bin/apt-get"), None, "outside the marks");
+    }
+
+    #[test]
+    fn the_look_prints_what_it_promises() {
+        let said = crate::system::run_capped("sh", &["-c", LOOK_SCRIPT], 10).unwrap();
+        assert!(said.contains("@@tuiui\n") && said.contains("\nuser=") && said.trim_end().ends_with("@@end"), "{said}");
+        assert!(there(&said) != Err(Why::NoAnswer), "{said}");
     }
 
     #[test]

@@ -579,6 +579,35 @@ fn attach(spawn_if_missing: bool, takeover: bool, started: Option<&Started>, exp
     }
 }
 
+/// The person in front of this terminal, for the machine switcher.
+struct AtTerminal;
+
+impl tuiui::mosh::Person for AtTerminal {
+    fn tell(&mut self, line: &str) {
+        println!("tuiui: {line}");
+        tuiui::dbg_log(&format!("switch: {line}"));
+    }
+
+    /// Only a clear answer counts: a stray Enter neither installs anything nor
+    /// is kept as a no.
+    fn agrees(&mut self, question: &str) -> Option<bool> {
+        loop {
+            print!("tuiui: {question} [y/n] ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).ok()? == 0 {
+                println!();
+                return None;
+            }
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => return Some(true),
+                "n" | "no" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Switch to a remote system: the setup script if it is new, then mosh or ssh
 /// (see [`tuiui::mosh`]), with inherited stdio so password and host-key prompts
 /// are fully interactive. The setup password (if any) is passed via the
@@ -622,10 +651,7 @@ fn run_switch(spec: &tuiui::systems::SwitchSpec) {
                 eprintln!("tuiui: attach script, if it goes over ssh:\n{}", tuiui::systems::attach_script(spec, "ssh"));
             }
             let truecolor = tuiui::terminal::Caps::detect().truecolor;
-            tuiui::mosh::connect(spec, &Default::default(), truecolor, &mut |line| {
-                println!("tuiui: {line}");
-                tuiui::dbg_log(&format!("switch: {line}"));
-            })
+            tuiui::mosh::connect(spec, &Default::default(), truecolor, &mut AtTerminal)
         }
     };
     match ended {

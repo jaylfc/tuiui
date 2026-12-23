@@ -36,6 +36,7 @@ fn frame_msg_roundtrips_json() {
             setup: true,
             password: None,
             ssh_only: false,
+            offer_mosh: false,
         }),
     };
     let s = serde_json::to_string(&f).unwrap();

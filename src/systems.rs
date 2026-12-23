@@ -49,6 +49,10 @@ pub struct SwitchSpec {
     pub password: Option<String>,
     #[serde(default)]
     pub ssh_only: bool,
+    /// The person asked for mosh in the menu: offer to install it, also after
+    /// an earlier "no".
+    #[serde(default)]
+    pub offer_mosh: bool,
 }
 
 impl SwitchSpec {
@@ -62,6 +66,7 @@ impl SwitchSpec {
             setup: false,
             password: None,
             ssh_only: s.ssh_only,
+            offer_mosh: false,
         }
     }
 }
@@ -82,6 +87,13 @@ fn systems_file_path(
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".config")))?;
     Some(base.join("tuiui").join("systems.toml"))
+}
+
+/// Where the machines are kept on which the person did not want mosh installed.
+/// A file of the client, which asks: the daemon writes `systems.toml` from the
+/// list it holds and would overwrite an answer put there.
+pub fn no_mosh_path() -> Option<PathBuf> {
+    default_path().map(|p| p.with_file_name("mosh-not-wanted"))
 }
 
 fn default_path() -> Option<PathBuf> {
@@ -341,6 +353,7 @@ mod tests {
             setup: false,
             password: None,
             ssh_only: false,
+            offer_mosh: false,
         };
         let s = attach_script(&spec, "ssh");
         assert!(s.starts_with("exec ssh -t -p 2222 'pi@10.0.0.2'"), "{s}");
@@ -363,6 +376,7 @@ mod tests {
             setup,
             password: None,
             ssh_only: false,
+            offer_mosh: false,
         };
         for script in [attach_script(&spec(false), "ssh"), setup_script(&spec(true)), revoke_script(&host, None)] {
             assert!(!script.contains("ssh"), "{script}");
@@ -402,6 +416,7 @@ mod tests {
             setup: true,
             password: Some("hunter2".into()),
             ssh_only: false,
+            offer_mosh: false,
         };
         let s = setup_script(&spec);
         let key = s.find("ssh-keygen").expect("generates a key when missing");
