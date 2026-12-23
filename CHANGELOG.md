@@ -19,7 +19,7 @@ Upgrade notes:
 
 ### Breaking
 - **Scripts have to confirm a stop.** `tuiui kill`, `kill-app`, `restart` and `seat stop` no longer end a running app at once when nobody can be asked: without a terminal, or inside a tuiui window. Nothing is stopped then and the exit code is 6. The same goes for `tuiui service uninstall`, and on macOS `tuiui service install`, when that would end the app server.
-  - **What to do:** ask first with `--json`, look at `sessions`, then pass on the code: `code=$(tuiui kill-app work --json | jq -r .confirm)`, then `tuiui kill-app --confirm "$code" work`. `--confirm` goes right after the command. The code fits only the sessions that were listed, so it cannot be written into a script once and for all.
+  - **What to do:** ask first with `--json`, look at `sessions`, then pass on the code: `code=$(tuiui kill-app work --json | jq -r '.confirm // empty')`, then `[ -z "$code" ] || tuiui kill-app --confirm "$code" work`. An empty code means that nothing was running. `--confirm` goes right after the command. The code fits only the sessions that were listed, so it cannot be written into a script once and for all.
   - **No question** where nothing would end: no app runs, `kill-app all` (it only clears away apps that have ended), `tuiui reload`.
 - **Unknown flags and extra words are refused** with exit code 2, by every command. Many ignored them before, so `tuiui reload now` reloaded.
 - **`tuiui msg` no longer passes on** `Shutdown`, `ConfirmCloseYes`, `ActivityKill` and `ActivityConfirmKill`, which end apps or answer a question on somebody's screen. Use `tuiui kill` or `tuiui kill-app`.
@@ -34,6 +34,7 @@ Upgrade notes:
 
 ### Fixed
 - **`--help` after a command no longer runs it.** `tuiui kill --help` ended the desktop with all its apps and `tuiui reload --help` reloaded it. In all earlier versions.
+- **The button `Enter` presses is the bright one** in the close, Exit, Restart and Shut Down dialogs. In the close dialog it was the darkest of the three, so another button looked selected.
 
 ## [0.4.0] - 2026-12-23
 

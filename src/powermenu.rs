@@ -666,7 +666,7 @@ impl PowerMenu {
             // Buttons (local coords; pad the labels to fill their hit rects).
             let (cancel, confirm) = dialog_buttons(w, h);
             let cancel_s = format!("{:^width$}", "Cancel", width = cancel.w as usize);
-            let picked = (t.title_fg, t.title_focus);
+            let picked = t.picked_button();
             let (cancel_c, confirm_c) = if self.confirm_yes { ((t.text, t.active_bg), picked) } else { (picked, (t.close_fg, t.active_bg)) };
             buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, cancel_c.0, cancel_c.1);
             let confirm_s = format!("{:^width$}", confirm_label, width = confirm.w as usize);
@@ -806,6 +806,29 @@ mod tests {
         m.close();
         m.ask_shutdown();
         assert_eq!(m.confirm_key(), None, "Cancel is selected again the next time");
+    }
+
+    #[test]
+    fn the_button_enter_presses_stands_out_most() {
+        let light = |c: crate::cell::Rgba| c.r as i32 * 3 + c.g as i32 * 6 + c.b as i32;
+        for name in crate::theme::PRESETS {
+            let t = crate::theme::Theme::named(name);
+            let bright = light(t.picked_button().1) - light(t.window_bg);
+            let other = light(t.active_bg) - light(t.window_bg);
+            assert!(bright > other * 3 / 2, "{name}: selected {bright}, not selected {other}");
+        }
+        let (w, h) = (120, 40);
+        let mut m = PowerMenu::new();
+        m.ask_shutdown();
+        for shut_down in [false, true] {
+            let layers = m.render(w, h, &[], &[]);
+            let l = layers.last().unwrap();
+            let (cancel, confirm) = dialog_buttons(w, h);
+            let bg = |r: Rect| l.buf.get(r.x - l.origin.x + 3, r.y - l.origin.y).unwrap().bg;
+            let lit = crate::theme::current().picked_button().1;
+            assert_eq!((bg(cancel) == lit, bg(confirm) == lit), (!shut_down, shut_down));
+            m.confirm_switch();
+        }
     }
 
     #[test]
