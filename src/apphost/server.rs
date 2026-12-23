@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 
 /// The least time from one look at the apps to the next. An app that floods its
 /// screen is shown about 60 times a second.
-const PACE: Duration = Duration::from_millis(16);
+pub(crate) const PACE: Duration = Duration::from_millis(16);
 
 /// How long after a change to look: an app often draws its screen in several
 /// writes, and the first alone would be a torn or empty picture.
-const SETTLE: Duration = Duration::from_millis(2);
+pub(crate) const SETTLE: Duration = Duration::from_millis(2);
 
 /// When to look after a change that is noticed `now`.
 fn look_at(now: Instant, last_look: Option<Instant>) -> Instant {
@@ -211,9 +211,9 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     let mut writer = stream;
 
     // Registered before the roster is made, so that no change falls between.
-    let (waiter, look_anyway) = {
+    let (waiter, look_anyway, settle) = {
         let host = lock(local);
-        (host.wakers().register(), host.look_anyway)
+        (host.wakers().register(), host.look_anyway, host.settle)
     };
 
     // Frontend → channel on a reader thread.
@@ -355,7 +355,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
 
         let now = Instant::now();
         if due.is_none() && waiter.is_set() {
-            due = Some(look_at(now, last_look));
+            due = Some(last_look.map_or(now, |at| at + PACE).max(now + settle.0));
         }
         if due.is_some_and(|at| at <= now) || fallback <= now {
             due = None;
@@ -977,6 +977,30 @@ mod tests {
         assert_eq!(look_at(now, None), now + SETTLE);
         assert_eq!(look_at(now, now.checked_sub(PACE * 9)), now + SETTLE, "a key after a pause must not wait for a step");
         assert_eq!(look_at(now, Some(now)), now + PACE, "a flood");
+    }
+
+    /// An app that draws its screen in several writes is shown when it is done.
+    #[test]
+    fn a_screen_drawn_in_parts_is_shown_whole() {
+        let mut served = Served::new();
+        lock(&served.host).settle = (Duration::from_millis(400), Duration::from_secs(20));
+        let peer = served.connect();
+        served.sh("printf one; sleep 0.3; printf two; sleep 0.3; printf three; exec sleep 8");
+        peer.sees("the whole screen", |e| {
+            let now = text(e);
+            assert!(!now.contains("one") || now.contains("onetwothree"), "a part was shown: {now:?}");
+            now.contains("onetwothree")
+        });
+    }
+
+    /// An app that never stops writing is shown all the same.
+    #[test]
+    fn an_app_that_never_pauses_is_shown() {
+        let mut served = Served::new();
+        lock(&served.host).settle = (Duration::from_secs(60), Duration::from_millis(300));
+        let peer = served.connect();
+        served.sh("while :; do printf x; sleep 0.05; done");
+        peer.sees("a part of it", |e| text(e).contains('x'));
     }
 
     /// Nothing happens: no look. A flood: no more looks than frames can be shown.

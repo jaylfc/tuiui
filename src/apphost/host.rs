@@ -56,6 +56,9 @@ pub struct LocalAppHost {
     /// How long a connection thread waits at most before it looks at the apps
     /// without having been woken. Only a safety net; tests make it very long.
     pub(crate) look_anyway: std::time::Duration,
+    /// How long the apps must have been silent before a connection thread looks,
+    /// and how long it waits for that at most.
+    pub(crate) settle: (std::time::Duration, std::time::Duration),
     /// How often a connection thread looked at the apps.
     #[cfg(test)]
     pub(crate) looks: u64,
@@ -63,7 +66,7 @@ pub struct LocalAppHost {
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), #[cfg(test)] looks: 0 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), settle: (super::server::SETTLE, super::server::PACE), #[cfg(test)] looks: 0 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
