@@ -182,8 +182,15 @@ fn each_leaves_the_app(tag: &str, lines: &[Vec<&str>], code: i32, says: &str) {
     e.ok(&["start"]);
     e.ok(&["seat", "add", "keep", "--cwd", "/", "--", "sleep", "300"]);
     e.ok(&["seat", "start", "keep"]);
-    let servers = |e: &Env| serde_json::from_slice::<Value>(&e.run(&["ps", "--json"]).stdout).unwrap_or_default()["server"].clone();
+    // The processes behind both sockets: a reload replaces the first.
+    let servers = |e: &Env| {
+        ["daemon-ctl.sock", "apphost.sock"].map(|sock| {
+            let s = std::os::unix::net::UnixStream::connect(e.inst().join(sock)).ok()?;
+            tuiui::peercred::peer_pid(&s)
+        })
+    };
     let mut before = (e.live(), servers(&e));
+    assert!(before.0.len() == 1 && before.1.iter().all(Option::is_some), "{before:?}");
     let mut faults = Vec::new();
     for line in lines {
         let o = e.run(line);
@@ -191,7 +198,7 @@ fn each_leaves_the_app(tag: &str, lines: &[Vec<&str>], code: i32, says: &str) {
             faults.push(format!("{line:?} gave {}", show(&o)));
         }
         // An app server that was told to end may need a moment for it.
-        if matches!(line[0], "kill" | "kill-app" | "restart" | "seat" | "service") {
+        if matches!(line[0], "kill" | "kill-app" | "reload" | "restart" | "seat" | "service") {
             std::thread::sleep(Duration::from_millis(150));
         }
         let now = (e.live(), servers(&e));
@@ -203,7 +210,7 @@ fn each_leaves_the_app(tag: &str, lines: &[Vec<&str>], code: i32, says: &str) {
         }
     }
     let seats: Value = serde_json::from_str(&e.ok(&["seat", "list", "--json"])).unwrap();
-    assert!(faults.is_empty(), "{} of {} lines:\n{}", faults.len(), lines.len(), faults.join("\n"));
+    assert!(faults.is_empty(), "{} faults in {} command lines:\n{}", faults.len(), lines.len(), faults.join("\n"));
     assert_eq!((seats.as_array().unwrap().len(), &seats[0]["enabled"]), (1, &Value::Bool(true)), "{seats}");
     let calls = std::fs::read_to_string(e.root.join("calls")).unwrap_or_default();
     assert!(!calls.lines().any(|c| c.contains("enable") || c.contains("load") || c.contains("boot")), "{calls}");
