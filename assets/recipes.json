@@ -1402,12 +1402,11 @@
   "verified": true
  },
  "bluetuith": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 --branch v0.2.7 https://github.com/bluetuith-org/bluetuith . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/bluetuith .",
-  "method": "go",
+  "install": "cd \"$(mktemp -d)\" && curl -fsSL \"https://github.com/bluetuith-org/bluetuith/releases/download/v0.2.7/bluetuith_0.2.7_$(uname -s)_$(uname -m | sed 's/aarch64/arm64/;s/armv7l/armv7/;s/armv6l/armv6/;s/i686/i386/').tar.gz\" | tar xz && mkdir -p ~/.local/bin && install -m 755 bluetuith ~/.local/bin/bluetuith",
+  "method": "script",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
