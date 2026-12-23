@@ -18,7 +18,8 @@
 //!   and every saved seat that is not running.
 //! - `tuiui seat …`     add|list|remove|start|stop saved seats (see `tuiui::seats`).
 //! - `tuiui --daemon`   run the daemon (normally spawned automatically).
-//! - `tuiui kill`       shut the daemon down (closing all windows).
+//! - `tuiui kill`       shut the daemon down (closing all windows). It asks first,
+//!   like every command that ends an app (see `tuiui::stopask`).
 //! - `tuiui reload`     restart the frontend only; apps keep running.
 //! - `tuiui service …`  install|uninstall|status the per-user service (apphost and saved seats).
 //! - `tuiui launch …`   open a new app window in the running desktop.
@@ -40,8 +41,10 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tuiui::clihelp;
 use tuiui::protocol::{server_argv, socket_dir, socket_path};
 use tuiui::reexec::{self, Decision, Identity};
+use tuiui::stopask::{self, Caller, Plan, Session};
 use tuiui::system::run_capped;
 use tuiui::agentstate::{State, WaitStep};
 use tuiui::apphost::proto::InputOutcome;
@@ -229,6 +232,24 @@ fn run() -> std::io::Result<()> {
     });
     let cmd = args.next();
     let rest: Vec<String> = args.collect();
+    // Before anything else: help never runs a command, and a command that is
+    // not in the table does not exist.
+    if let Some(name) = cmd.as_deref() {
+        if matches!(name, "--help" | "-h" | "help") {
+            no_words("help", &rest);
+            return print_lines(&[clihelp::overview()]);
+        }
+        let Some(c) = clihelp::find(name) else {
+            eprintln!("tuiui: unknown command '{name}' (try: {}, --instance DIR <command>, --help)", clihelp::names());
+            std::process::exit(2);
+        };
+        if clihelp::wants_help(name, &rest) {
+            return print_lines(&[clihelp::text(c)]);
+        }
+        if matches!(name, "--daemon" | "--apphost" | "reload" | "tile") {
+            no_words(name, &rest);
+        }
+    }
     match cmd.as_deref() {
         Some("--daemon") => server_exit(tuiui::daemon::run()),
         Some("--apphost") => server_exit(tuiui::apphost::server::run()),
@@ -244,7 +265,7 @@ fn run() -> std::io::Result<()> {
         // The installed service always runs the default instance.
         Some("service") if explicit => instance_error("service does not take --instance".into()),
         Some("start") => start(&rest),
-        Some("kill") => kill(),
+        Some("kill") => kill(&rest),
         Some("kill-app") => kill_app(&rest),
         Some("wait") => wait_cmd(&rest),
         Some("ps") => ps(&rest),
@@ -283,46 +304,39 @@ fn run() -> std::io::Result<()> {
             }
         },
         Some("reload") => reload(),
-        Some("service") => match rest.first().map(String::as_str) {
-            Some("install") => tuiui::service::install(end_daemon),
-            Some("uninstall") => tuiui::service::uninstall(end_daemon),
-            Some("status") | None => tuiui::service::status(),
-            Some(other) => {
-                eprintln!("tuiui service: unknown '{other}' (try: install, uninstall, status)");
-                std::process::exit(2);
-            }
-        },
+        Some("service") => service(&rest),
         Some("places") => places(&rest),
         Some("launch") => launch(&rest),
         Some("seat") => cli_seat::run(&rest),
         Some("store") => cli_store::run(&rest),
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
-        Some("theme") => match rest.first() {
-            Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
-            None => {
+        Some("theme") => match rest.as_slice() {
+            [name] if !name.starts_with('-') => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
+            _ => {
                 eprintln!("usage: tuiui theme <{}>", tuiui::theme::PRESETS.join("|"));
                 std::process::exit(2);
             }
         },
-        Some("msg") => match rest.first() {
-            Some(json) => match serde_json::from_str::<tuiui::session::ClientMsg>(json) {
+        Some("msg") => match rest.as_slice() {
+            [json] => match serde_json::from_str::<tuiui::session::ClientMsg>(json) {
+                // These answer a question on somebody's screen, or need none.
+                Ok(msg) if msg.ends_apps() => {
+                    eprintln!("tuiui msg: nothing was stopped; use `tuiui kill` or `tuiui kill-app <app>`, which ask first");
+                    std::process::exit(2);
+                }
                 Ok(msg) => ctl(&msg),
                 Err(e) => {
                     eprintln!("tuiui msg: not a valid ClientMsg: {e}");
                     std::process::exit(2);
                 }
             },
-            None => {
+            _ => {
                 eprintln!("usage: tuiui msg '<ClientMsg JSON>'  e.g.  tuiui msg '\"MaximizeFocused\"'");
                 std::process::exit(2);
             }
         },
-        Some(other) => {
-            eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, store, tile, theme, msg, service, --instance DIR <command>, --daemon)"
-            );
-            std::process::exit(2);
-        }
+        // In the table but not above: a mistake in this file, and nothing runs.
+        Some(other) => usage_exit(&clihelp::unexpected(other, other)),
         None => {
             need_terminal();
             attach(true, false, started.as_ref(), explicit)
@@ -1032,8 +1046,168 @@ fn end_daemon() {
     }
 }
 
+/// A usage error: nothing was done, exit 2.
+fn usage_exit(text: &str) -> ! {
+    let _ = writeln!(std::io::stderr(), "{text}");
+    std::process::exit(2);
+}
+
+/// Refuse every word after a command that takes none.
+fn no_words(cmd: &str, rest: &[String]) {
+    if let Some(a) = rest.first() {
+        usage_exit(&clihelp::unexpected(cmd, a));
+    }
+}
+
+/// `--confirm` and `--json` out of the words of a command that stops apps.
+fn take_stop(cmd: &str, args: &[String]) -> stopask::Taken {
+    stopask::take(args).unwrap_or_else(|e| usage_exit(&format!("tuiui {cmd}: {e}")))
+}
+
+/// Where this command runs: in one of `apps`, in another tuiui app, or in none.
+/// The parents say it, and the session, for a process whose parent has ended.
+/// App servers older than this build are recognised too, so no variable is read.
+fn caller(apps: &[tuiui::apphost::AppListEntry]) -> Caller {
+    let mut at = tuiui::procs::proc(std::process::id());
+    let sid = at.map_or(0, |p| p.sid);
+    for _ in 0..64 {
+        let Some(p) = at else { break };
+        if let Some(a) = apps.iter().find(|a| a.alive && a.pid == Some(p.pid)) {
+            return Caller::App(a.app);
+        }
+        if tuiui::procs::argv(p.pid).get(1).is_some_and(|a| a == "--apphost") {
+            return Caller::OtherApp;
+        }
+        at = tuiui::procs::proc(p.ppid);
+    }
+    let own = apps.iter().find(|a| a.alive && sid != 0 && a.pid == Some(sid));
+    own.map_or(Caller::Outside, |a| Caller::App(a.app))
+}
+
+/// What `cmd args` would end: the running ones of `apps` that `ends` picks.
+fn stop_plan(cmd: &'static str, args: &[String], list: Result<&AppList, String>, ends: impl Fn(u64) -> bool) -> Plan {
+    let apps = list.as_ref().map_or(&[][..], |l| &l.apps);
+    let caller = caller(apps);
+    let rows = ps_rows(apps, &tuiui::pslist::Probe::new());
+    let run = list.as_ref().map_or((None, None), |l| (l.server.pid, l.server.started));
+    let sessions = rows.into_iter().filter(|r| r.alive && ends(r.id)).map(|r| Session {
+        caller: caller == Caller::App(r.id),
+        id: r.id,
+        name: r.launch_name,
+        cmd: r.cmd.rsplit('/').next().unwrap_or(&r.cmd).to_string(),
+        pid: r.pid,
+        started: r.started,
+        state: r.state.as_str(),
+    });
+    Plan {
+        cmd,
+        args: args.to_vec(),
+        program: std::env::args_os().next().map_or("tuiui".into(), |a| a.to_string_lossy().into_owned()),
+        instance: socket_dir().display().to_string(),
+        names_instance: !cmd.starts_with("service"),
+        server: false,
+        run,
+        caller,
+        sessions: list.as_ref().map(|_| sessions.collect()).map_err(Clone::clone),
+    }
+}
+
+/// Ask before `look`'s plan is carried out. Returns once it is confirmed, by
+/// the code or by a person in this terminal, and logged; or when there is
+/// nothing to end (`None`). Otherwise the process ends here, with nothing done.
+fn ask_stop(taken: &stopask::Taken, look: impl Fn() -> std::io::Result<Option<Plan>>) -> std::io::Result<()> {
+    use std::io::IsTerminal;
+    let Some(plan) = look()? else { return Ok(()) };
+    let refuse = |plan: &Plan, given: Option<&str>| -> ! {
+        if taken.json {
+            let _ = print_lines(&[plan.refusal_json(given)]);
+        } else {
+            let _ = writeln!(std::io::stderr(), "{}", plan.refusal(given));
+        }
+        std::process::exit(stopask::EXIT_ASK);
+    };
+    let person = plan.caller == Caller::Outside && !taken.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let how = match &taken.confirm {
+        Some(c) if *c == plan.code() => "its code",
+        Some(c) => refuse(&plan, Some(c)),
+        None if !person => refuse(&plan, None),
+        None => {
+            let _ = write!(std::io::stderr(), "{}", plan.question());
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                let _ = writeln!(std::io::stderr(), "tuiui {}: nothing was stopped", plan.cmd);
+                std::process::exit(stopask::EXIT_ASK);
+            }
+            // The answer was for the list on screen, however long ago that was.
+            match look()? {
+                None => return Ok(()),
+                Some(now) if now.code() != plan.code() => refuse(&now, Some(&plan.code())),
+                Some(_) => "a person in a terminal",
+            }
+        }
+    };
+    let parent = tuiui::procs::proc(std::process::id()).map_or(0, |p| p.ppid);
+    let from = match plan.caller {
+        Caller::App(id) => format!(" in app {id}"),
+        Caller::OtherApp => " in another tuiui app".into(),
+        Caller::Outside => String::new(),
+    };
+    let name = tuiui::procs::argv(parent).first().map(|a| stopask::plain(a.rsplit('/').next().unwrap_or(a))).unwrap_or_default();
+    // Written first: the stop can end this process too.
+    tuiui::dbg_log(&plan.log_line(&format!("pid {} (parent {parent} {name}){from}", std::process::id()), how));
+    Ok(())
+}
+
+/// The app server's list for a question about all of it. `None`: neither it nor
+/// a daemon runs. A list that cannot be had is never taken for an empty one.
+fn server_plan(cmd: &'static str, args: &[String]) -> Option<Plan> {
+    let list = query_app_list();
+    let daemon = || UnixStream::connect(tuiui::protocol::daemon_ctl_path()).ok().map(|s| tuiui::peercred::peer_pid(&s).map(|p| p as u32));
+    let mut plan = match &list {
+        Ok(l) => stop_plan(cmd, args, Ok(l), |_| true),
+        Err(e) => {
+            let pid = match daemon() {
+                Some(pid) => pid,
+                None if e.no_host() => return None,
+                None => None,
+            };
+            let why = if e.no_host() { "no app server answers here, but the desktop runs".into() } else { e.to_string() };
+            let mut plan = stop_plan(cmd, args, Err(why), |_| true);
+            plan.run = (pid, pid.and_then(tuiui::procs::proc).map(|p| p.started));
+            plan
+        }
+    };
+    plan.server = true;
+    Some(plan)
+}
+
+/// `tuiui service [install|uninstall|status]`.
+fn service(rest: &[String]) -> std::io::Result<()> {
+    let taken = take_stop("service", rest);
+    if taken.json {
+        usage_exit(&clihelp::unexpected("service", "--json"));
+    }
+    let words: Vec<&str> = taken.rest.iter().map(String::as_str).collect();
+    let (cmd, installs) = match words.as_slice() {
+        [] | ["status"] if taken.confirm.is_none() => return tuiui::service::status(),
+        ["install"] => ("service install", true),
+        ["uninstall"] => ("service uninstall", false),
+        _ => usage_exit(&clihelp::unexpected("service", words.first().unwrap_or(&"--confirm"))),
+    };
+    ask_stop(&taken, || Ok(if tuiui::service::ends_app_server(installs) { server_plan(cmd, &[]) } else { None }))?;
+    if installs {
+        tuiui::service::install(end_daemon)
+    } else {
+        tuiui::service::uninstall(end_daemon)
+    }
+}
+
 /// Tell a running daemon to shut down, and stop the apphost.
-fn kill() -> std::io::Result<()> {
+fn kill(rest: &[String]) -> std::io::Result<()> {
+    let taken = take_stop("kill", rest);
+    no_words("kill", &taken.rest);
+    ask_stop(&taken, || Ok(server_plan("kill", &[])))?;
     let reached = send_control(&tuiui::session::ClientMsg::Shutdown)?;
     // Also stop the apphost directly. When a daemon is attached it shuts the
     // apphost down in-band; this covers the case where the apphost is running
@@ -1046,6 +1220,9 @@ fn kill() -> std::io::Result<()> {
         }
     }
     // Last, because `put_line` exits here when nobody reads the output.
+    if taken.json {
+        return put_line("{\"stopped\":true}");
+    }
     put_line(if reached { "tuiui: shutdown requested" } else { "tuiui: no daemon running" })
 }
 
@@ -1229,6 +1406,9 @@ fn query_app_list() -> Result<AppList, ListError> {
 /// `tuiui places [--json]`: list the places from the configured
 /// `places_command` hook (off while unset).
 fn places(args: &[String]) -> std::io::Result<()> {
+    if let Some(a) = args.iter().find(|a| *a != "--json") {
+        usage_exit(&clihelp::unexpected("places", a));
+    }
     let cfg = tuiui::config::Config::load();
     let Some(cmd) = cfg.places_command else {
         eprintln!("tuiui places: `places_command` is not set in config.toml (see README, Configuration)");
@@ -1259,6 +1439,9 @@ fn places(args: &[String]) -> std::io::Result<()> {
 }
 
 fn ps(args: &[String]) -> std::io::Result<()> {
+    if let Some(a) = args.iter().find(|a| *a != "--json" && *a != "--watch") {
+        usage_exit(&clihelp::unexpected("ps", a));
+    }
     let json = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| a == "--watch") {
         if !json || args.len() != 2 {
@@ -1652,7 +1835,7 @@ fn text(args: &[String]) -> std::io::Result<()> {
             "--from" => from = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--count" => count = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             v => {
-                if target.is_some() {
+                if target.is_some() || v.starts_with('-') {
                     usage(); // one app target only
                 }
                 target = Some(v.to_string());
@@ -1687,7 +1870,7 @@ fn capture(args: &[String]) -> std::io::Result<()> {
             "--json" => json = true,
             "--lines" => lines_opt = Some(it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage())),
             v => {
-                if target.is_some() {
+                if target.is_some() || v.starts_with('-') {
                     usage();
                 }
                 target = Some(v.to_string());
@@ -1731,12 +1914,17 @@ fn capture(args: &[String]) -> std::io::Result<()> {
 /// Needs an apphost speaking proto 7+. Five seconds overall.
 fn restart(args: &[String]) -> std::io::Result<()> {
     use tuiui::restartargs as ra;
-    let parsed = ra::parse(args).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2);
-    });
+    let taken = take_stop("restart", args);
+    let parsed = ra::parse(&taken.rest).unwrap_or_else(|e| usage_exit(&e));
+    let parsed = ra::RestartArgs { json: taken.json, ..parsed };
     let mut c = HostConn::open_with(Duration::from_secs(5), ra::MIN_PROTO, ra::too_old_message)?;
-    let app = resolve_or_exit(&parsed.app, &c.list_apps()?);
+    let apps = c.list_apps()?;
+    let app = resolve_or_exit(&parsed.app, &apps);
+    if apps.iter().any(|a| a.app == app && a.alive) {
+        ask_stop(&taken, || one_app_plan("restart", &taken.rest, app))?;
+        // Somebody may have taken a while to answer.
+        c = HostConn::open_with(Duration::from_secs(5), ra::MIN_PROTO, ra::too_old_message)?;
+    }
     match c.respawn(app, &parsed)? {
         Ok(pid) => {
             let line = if parsed.json { ra::json_line(app, pid) } else { ra::plain_line(app, pid) };
@@ -1846,6 +2034,25 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The plan of `tuiui seat stop`: the running apps that `pick` finds.
+fn seats_plan(args: &[String], pick: impl Fn(&[tuiui::apphost::AppListEntry]) -> Vec<u64>) -> std::io::Result<Option<Plan>> {
+    let list = match query_app_list() {
+        Ok(l) => l,
+        Err(e) if e.no_host() || e.ended() => return Ok(None),
+        Err(e) => return Err(std::io::Error::other(e.to_string())),
+    };
+    let ids = pick(&list.apps);
+    let plan = stop_plan("seat stop", args, Ok(&list), |a| ids.contains(&a));
+    Ok(Some(plan).filter(|p| p.sessions.as_ref().is_ok_and(|s| !s.is_empty())))
+}
+
+/// The plan of a command that ends app `id`; `None` when it runs no more.
+fn one_app_plan(cmd: &'static str, args: &[String], id: u64) -> std::io::Result<Option<Plan>> {
+    let list = query_app_list().map_err(list_error)?;
+    let plan = stop_plan(cmd, args, Ok(&list), |a| a == id);
+    Ok(Some(plan).filter(|p| p.sessions.as_ref().is_ok_and(|s| !s.is_empty())))
+}
+
 /// `tuiui kill-app <app|all>`: send `HostReq::Kill` for one (or all dead)
 /// hosted apps. `<id>` may be the apphost's numeric AppId. `all` is a safe
 /// cleanup target: it kills only apps in the `dead` state (already exited);
@@ -1853,12 +2060,11 @@ fn send_input(args: &[String]) -> std::io::Result<()> {
 /// running.
 fn kill_app(args: &[String]) -> std::io::Result<()> {
     use tuiui::apphost::proto::{send, HostReq};
-    let target = match args.first().map(String::as_str) {
-        Some(t) => t,
-        None => {
-            eprintln!("usage: tuiui kill-app <app|all>");
-            std::process::exit(2);
-        }
+    let taken = take_stop("kill-app", args);
+    let target = match taken.rest.as_slice() {
+        [t] if !t.starts_with('-') => t.as_str(),
+        [] => usage_exit(clihelp::find("kill-app").map_or("", |c| c.usage)),
+        [t, more @ ..] => usage_exit(&clihelp::unexpected("kill-app", more.first().unwrap_or(t))),
     };
     let (_, apps) = fetch_app_list()?;
     let to_kill: Vec<u64> = if target == "all" {
@@ -1876,6 +2082,9 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
                 if known.is_empty() { "(none)".into() } else { known.join(", ") }
             );
             std::process::exit(1);
+        }
+        if apps.iter().any(|a| a.app == id && a.alive) {
+            ask_stop(&taken, || one_app_plan("kill-app", &taken.rest, id))?;
         }
         // A deliberate stop must not be restarted: disable the seat this app
         // stands for (by its launch name) BEFORE the kill, so the daemon does not
@@ -1904,7 +2113,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         }
         vec![id]
     };
-    if to_kill.is_empty() {
+    if to_kill.is_empty() && !taken.json {
         println!("tuiui kill-app: no dead apps to reap");
         return Ok(());
     }
@@ -1923,7 +2132,9 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         bound(&s);
         send(&mut s, &HostReq::Kill { app: *id })?;
     }
-    if to_kill.len() == 1 {
+    if taken.json {
+        println!("{}", serde_json::json!({ "stopped": true, "apps": to_kill }));
+    } else if to_kill.len() == 1 {
         println!("tuiui kill-app: sent kill to app {}", to_kill[0]);
     } else {
         println!("tuiui kill-app: sent kill to {} app(s)", to_kill.len());

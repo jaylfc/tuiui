@@ -2,6 +2,8 @@
 //! XDG_RUNTIME_DIR / USER like `tests/start_tests.rs`; the daemon is killed in
 //! `Drop`.
 
+mod common;
+
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -85,7 +87,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.cmd(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.cmd(a).output().expect("run tuiui"));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }

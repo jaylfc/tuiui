@@ -1,6 +1,8 @@
 //! `tuiui send`: write input to an app's PTY. Each test runs the real binary against a private HOME / XDG_RUNTIME_DIR /
 //! USER so it never touches a real session.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -48,7 +50,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.cmd(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.cmd(a).output().expect("run tuiui"));
         std::thread::sleep(Duration::from_millis(300));
         // If `kill` is what broke, stop this test's own servers anyway: match
         // the whole command line with its private instance dir.

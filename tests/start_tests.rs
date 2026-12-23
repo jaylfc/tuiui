@@ -2,6 +2,8 @@
 //! Each test runs the real binary against a private HOME / XDG_RUNTIME_DIR /
 //! USER so it never touches a real session.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -51,7 +53,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.cmd(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.cmd(a).output().expect("run tuiui"));
         std::thread::sleep(Duration::from_millis(300));
         // If `kill` is what broke, stop this test's own servers anyway: match
         // the whole command line with its private instance dir.
@@ -334,7 +336,8 @@ fn kill_piped_to_closed_reader_still_stops_the_app_server() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(env.run(&["ps"]).0.status.success(), "the app server must outlive its daemon");
-    exits_quietly_on_closed_pipe(&env, &["kill"]);
+    let code = common::code(&env.run(&["kill"]).0).expect("the question");
+    exits_quietly_on_closed_pipe(&env, &["kill", "--confirm", &code]);
     let deadline = Instant::now() + Duration::from_secs(5);
     while env.run(&["ps"]).0.status.success() {
         assert!(Instant::now() < deadline, "the app server survived `tuiui kill`");
@@ -384,7 +387,7 @@ fn the_debug_log_holds_no_typed_text_and_no_launch_arguments() {
     let read = || std::fs::read_to_string(&path).unwrap();
     // `kill` returns before the servers are gone; a `start` would still find them.
     let stop = || {
-        let _ = env.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| env.run(a).0);
         let deadline = Instant::now() + Duration::from_secs(10);
         for sock in ["daemon-ctl.sock", "apphost.sock"] {
             while std::os::unix::net::UnixStream::connect(env.root.join("inst").join(sock)).is_ok() {
@@ -502,16 +505,17 @@ fn kill_during_start_with(env: &Env, setup: impl Fn(&mut Command)) -> Duration {
         std::thread::sleep(Duration::from_millis(5));
     }
     let killed = Instant::now();
-    let mut kill = env.cmd(&["kill"]).stdout(Stdio::null()).spawn().expect("run tuiui kill");
-    let status = loop {
-        if let Some(status) = daemon.try_wait().unwrap() {
-            break status;
+    let (status, took) = std::thread::scope(|all| {
+        // It asks first, and again when the app server came up in between.
+        all.spawn(|| common::stop(&["kill"], |a| env.cmd(a).output().expect("run tuiui kill")));
+        loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                break (status, killed.elapsed());
+            }
+            assert!(killed.elapsed() < Duration::from_secs(30), "the daemon never ended:\n{}", log());
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(killed.elapsed() < Duration::from_secs(30), "the daemon never ended:\n{}", log());
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let took = killed.elapsed();
-    let _ = kill.wait();
+    });
     assert!(status.success(), "a kill is not an error: {status:?} after {took:?}\n{}", log());
     for sock in ["daemon.sock", "daemon-ctl.sock"] {
         assert!(!env.inst.join(sock).exists(), "{sock} was left behind");
@@ -533,7 +537,9 @@ fn kill_ends_a_daemon_that_waits_for_a_silent_app_server() {
         }
     });
     let took = kill_during_start(&env);
-    assert!(took < Duration::from_secs(4), "it took {took:?}");
+    // Both the question and the confirmed `kill` wait 3 s for the list. The
+    // daemon alone would wait 10 s.
+    assert!(took < Duration::from_secs(9), "it took {took:?}");
 }
 
 /// The same while the daemon waits for an app server that never comes up.

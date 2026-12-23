@@ -129,6 +129,9 @@ impl AddForm {
 pub struct PowerMenu {
     open: bool,
     confirm: Option<PowerAction>,
+    /// The confirm dialog's action button is selected. Off when it opens: Enter
+    /// alone changes nothing.
+    confirm_yes: bool,
     /// The "forget this system?" dialog (with the optional key-revoke toggle).
     forget: Option<ForgetConfirm>,
     systems_open: bool,
@@ -242,6 +245,15 @@ fn forget_buttons(w: i32, h: i32) -> (Rect, Rect) {
     (cancel, remove)
 }
 
+/// What confirming `action` does.
+fn outcome(action: PowerAction) -> PowerOutcome {
+    match action {
+        PowerAction::Exit => PowerOutcome::Detach,
+        PowerAction::Restart => PowerOutcome::Reload,
+        PowerAction::Shutdown => PowerOutcome::Shutdown,
+    }
+}
+
 impl PowerMenu {
     pub fn new() -> Self {
         Self::default()
@@ -251,6 +263,29 @@ impl PowerMenu {
     /// dialog). When true the menu is modal and the session routes clicks to it.
     pub fn is_open(&self) -> bool {
         self.open || self.confirm.is_some() || self.forget.is_some() || self.form.is_some()
+    }
+
+    /// Whether one of the Exit / Restart / Shut Down dialogs is showing.
+    pub fn confirm_open(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// Show the Shut Down dialog, with Cancel selected.
+    pub fn ask_shutdown(&mut self) {
+        self.close();
+        self.confirm = Some(PowerAction::Shutdown);
+    }
+
+    /// Select the dialog's other button.
+    pub fn confirm_switch(&mut self) {
+        self.confirm_yes = !self.confirm_yes;
+    }
+
+    /// Enter in the dialog: carry out the selected button and close it.
+    pub fn confirm_key(&mut self) -> Option<PowerOutcome> {
+        let action = self.confirm.filter(|_| self.confirm_yes);
+        self.close();
+        action.map(outcome)
     }
 
     /// Whether the Add Remote form is open (the client forwards typed chars).
@@ -271,6 +306,7 @@ impl PowerMenu {
     pub fn close(&mut self) {
         self.open = false;
         self.confirm = None;
+        self.confirm_yes = false;
         self.forget = None;
         self.systems_open = false;
         self.form = None;
@@ -418,15 +454,12 @@ impl PowerMenu {
             let (cancel, confirm) = dialog_buttons(w, h);
             if confirm.contains(p) {
                 self.close();
-                return match action {
-                    PowerAction::Exit => PowerClick::Act(PowerOutcome::Detach),
-                    PowerAction::Restart => PowerClick::Act(PowerOutcome::Reload),
-                    PowerAction::Shutdown => PowerClick::Act(PowerOutcome::Shutdown),
-                };
+                return PowerClick::Act(outcome(action));
             }
             if cancel.contains(p) {
                 // Back to the dropdown so the user can pick again.
                 self.confirm = None;
+                self.confirm_yes = false;
                 self.open = true;
                 return PowerClick::Consumed;
             }
@@ -633,9 +666,11 @@ impl PowerMenu {
             // Buttons (local coords; pad the labels to fill their hit rects).
             let (cancel, confirm) = dialog_buttons(w, h);
             let cancel_s = format!("{:^width$}", "Cancel", width = cancel.w as usize);
-            buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, t.text, t.active_bg);
+            let picked = t.picked_button();
+            let (cancel_c, confirm_c) = if self.confirm_yes { ((t.text, t.active_bg), picked) } else { (picked, (t.close_fg, t.active_bg)) };
+            buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, cancel_c.0, cancel_c.1);
             let confirm_s = format!("{:^width$}", confirm_label, width = confirm.w as usize);
-            buf.write_str(confirm.x - d.x, confirm.y - d.y, &confirm_s, t.close_fg, t.accent);
+            buf.write_str(confirm.x - d.x, confirm.y - d.y, &confirm_s, confirm_c.0, confirm_c.1);
             layers.push(Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None });
         }
 
@@ -754,6 +789,46 @@ mod tests {
         m.on_click(center(item_rect(w, 2)), w, h, &s); // Shutdown is item 2
         let (_, confirm) = dialog_buttons(w, h);
         assert_eq!(m.on_click(center(confirm), w, h, &s), PowerClick::Act(PowerOutcome::Shutdown));
+    }
+
+    #[test]
+    fn the_shutdown_question_starts_on_cancel() {
+        let mut m = PowerMenu::new();
+        m.ask_shutdown();
+        assert!(m.is_open() && m.confirm_open());
+        assert_eq!(m.confirm_key(), None, "Enter alone keeps everything running");
+        assert!(!m.is_open());
+        m.ask_shutdown();
+        m.confirm_switch();
+        assert_eq!(m.confirm_key(), Some(PowerOutcome::Shutdown));
+        m.ask_shutdown();
+        m.confirm_switch();
+        m.close();
+        m.ask_shutdown();
+        assert_eq!(m.confirm_key(), None, "Cancel is selected again the next time");
+    }
+
+    #[test]
+    fn the_button_enter_presses_stands_out_most() {
+        let light = |c: crate::cell::Rgba| c.r as i32 * 3 + c.g as i32 * 6 + c.b as i32;
+        for name in crate::theme::PRESETS {
+            let t = crate::theme::Theme::named(name);
+            let bright = light(t.picked_button().1) - light(t.window_bg);
+            let other = light(t.active_bg) - light(t.window_bg);
+            assert!(bright > other * 3 / 2, "{name}: selected {bright}, not selected {other}");
+        }
+        let (w, h) = (120, 40);
+        let mut m = PowerMenu::new();
+        m.ask_shutdown();
+        for shut_down in [false, true] {
+            let layers = m.render(w, h, &[], &[]);
+            let l = layers.last().unwrap();
+            let (cancel, confirm) = dialog_buttons(w, h);
+            let bg = |r: Rect| l.buf.get(r.x - l.origin.x + 3, r.y - l.origin.y).unwrap().bg;
+            let lit = crate::theme::current().picked_button().1;
+            assert_eq!((bg(cancel) == lit, bg(confirm) == lit), (!shut_down, shut_down));
+            m.confirm_switch();
+        }
     }
 
     #[test]

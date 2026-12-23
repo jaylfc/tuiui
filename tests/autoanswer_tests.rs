@@ -3,6 +3,8 @@
 //! it too. Every CLI command names its own instance directory; nothing here
 //! looks in a shared directory for a host.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -71,7 +73,7 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

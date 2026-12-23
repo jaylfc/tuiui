@@ -1,0 +1,437 @@
+//! Help never runs a command, a mistyped command does nothing, and every
+//! command that ends an app asks first. Runs the real binary against its own
+//! instance: a private root, `--instance` on every call but `service`, which
+//! takes none and gets the same directory as its default. The service managers
+//! are stand-ins that only note their calls.
+
+mod common;
+
+use common::{code, confirmed, EXIT_ASK};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_tuiui");
+
+struct Env {
+    root: PathBuf,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cs{tag}{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["home", "xdg", "xdg/tuiui-it", "bin", "w"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for name in ["systemctl", "launchctl", "loginctl"] {
+            let p = root.join("bin").join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n", root.join("calls").display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Env { root }
+    }
+
+    fn inst(&self) -> PathBuf {
+        self.root.join("xdg/tuiui-it")
+    }
+
+    fn vars(&self) -> Vec<(&'static str, String)> {
+        let at = |p: &str| self.root.join(p).display().to_string();
+        vec![
+            ("HOME", at("home")),
+            ("XDG_CONFIG_HOME", at("home/config")),
+            ("XDG_DATA_HOME", at("home/data")),
+            ("XDG_RUNTIME_DIR", at("xdg")),
+            ("TMPDIR", at("xdg")),
+            ("USER", "it".into()),
+            ("TERM", "xterm-256color".into()),
+            ("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", at("bin"))),
+        ]
+    }
+
+    /// Ends by itself after 12 s: a command that should only have printed its
+    /// help could be a server that stays.
+    fn run(&self, args: &[&str]) -> Output {
+        let mut c = Command::new(BIN);
+        if args[0] != "service" {
+            c.arg("--instance").arg(self.inst());
+        }
+        c.args(args).env_clear().envs(self.vars()).current_dir(self.root.join("w"));
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run tuiui");
+        let end = Instant::now() + Duration::from_secs(12);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > end {
+                let _ = child.kill();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert!(o.status.success(), "{args:?}: {}", show(&o));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn launch(&self, name: &str) -> u64 {
+        let v: Value = serde_json::from_str(&self.ok(&["launch", "--json", "--name", name, "sleep", "300"])).unwrap();
+        // The desktop writes the name down just after the start.
+        self.until("the app has no name", || self.live().iter().any(|(n, _)| n == name));
+        v["app"].as_u64().unwrap()
+    }
+
+    /// The running apps: name and pid. Empty as well when no app server answers.
+    fn live(&self) -> Vec<(String, u64)> {
+        let o = self.run(&["ps", "--json"]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+        let rows = v["apps"].as_array().cloned().unwrap_or_default();
+        rows.iter()
+            .filter(|a| a["alive"] == true)
+            .map(|a| (a["launch_name"].as_str().unwrap().to_string(), a["pid"].as_u64().unwrap()))
+            .collect()
+    }
+
+    /// `args` is refused with the question, and nothing changes.
+    fn refused(&self, args: &[&str]) -> Output {
+        let before = self.live();
+        let o = self.run(args);
+        assert_eq!(o.status.code(), Some(EXIT_ASK), "{args:?}: {}", show(&o));
+        assert!(show(&o).contains("nothing was stopped") || args.contains(&"--json"), "{args:?}: {}", show(&o));
+        assert_eq!(self.live(), before, "{args:?}");
+        o
+    }
+
+    fn confirm(&self, args: &[&str], refusal: &Output) -> Output {
+        let all = confirmed(args, &code(refusal).expect("a code"));
+        self.run(&all.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < end, "{what}\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.root.join("home/tuiui-debug.log")).unwrap_or_default()
+    }
+
+    /// Run `args` in a terminal, type `keys` once it has asked, and give the
+    /// exit code and what it showed.
+    fn in_a_terminal(&self, args: &[&str], keys: &str) -> (u32, String) {
+        let pty = native_pty_system().openpty(PtySize { rows: 40, cols: 160, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut c = CommandBuilder::new(BIN);
+        c.env_clear();
+        self.vars().into_iter().for_each(|(k, v)| c.env(k, v));
+        c.arg("--instance");
+        c.arg(self.inst());
+        c.args(args);
+        let mut out = pty.master.try_clone_reader().unwrap();
+        let mut keyboard = pty.master.take_writer().unwrap();
+        let mut child = pty.slave.spawn_command(c).unwrap();
+        drop(pty.slave);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        });
+        let mut shown = String::new();
+        while !shown.contains("[y/N]") {
+            shown += &rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("it did not ask: {shown}"));
+        }
+        keyboard.write_all(keys.as_bytes()).unwrap();
+        let code = child.wait().unwrap().exit_code();
+        while let Ok(more) = rx.recv_timeout(Duration::from_millis(300)) {
+            shown += &more;
+        }
+        (code, shown)
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = common::stop(&["kill"], |a| self.run(a));
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn show(o: &Output) -> String {
+    format!("{:?}\n{}{}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+/// Every command there is. The test below fails when `--help` names another.
+const COMMANDS: &[&str] = &[
+    "open", "attach", "start", "ps", "launch", "send", "text", "capture", "wait", "view", "restart", "kill-app", "kill", "reload",
+    "seat", "store", "service", "places", "tile", "theme", "msg", "version",
+];
+
+/// Run each of `lines` with an app running, and collect every one that did not
+/// exit with `code` or that changed what runs.
+fn each_leaves_the_app(tag: &str, lines: &[Vec<&str>], code: i32, says: &str) {
+    let e = Env::new(tag);
+    e.ok(&["start"]);
+    e.ok(&["seat", "add", "keep", "--cwd", "/", "--", "sleep", "300"]);
+    e.ok(&["seat", "start", "keep"]);
+    // The processes behind both sockets: a reload replaces the first.
+    let servers = |e: &Env| {
+        ["daemon-ctl.sock", "apphost.sock"].map(|sock| {
+            let s = std::os::unix::net::UnixStream::connect(e.inst().join(sock)).ok()?;
+            tuiui::peercred::peer_pid(&s)
+        })
+    };
+    let mut before = (e.live(), servers(&e));
+    assert!(before.0.len() == 1 && before.1.iter().all(Option::is_some), "{before:?}");
+    let mut faults = Vec::new();
+    for line in lines {
+        let o = e.run(line);
+        if o.status.code() != Some(code) || !show(&o).contains(says) {
+            faults.push(format!("{line:?} gave {}", show(&o)));
+        }
+        // An app server that was told to end may need a moment for it.
+        if matches!(line[0], "kill" | "kill-app" | "reload" | "restart" | "seat" | "service") {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let now = (e.live(), servers(&e));
+        if now != before {
+            faults.push(format!("{line:?} CHANGED WHAT RUNS: {before:?} -> {now:?}"));
+            e.run(&["start"]);
+            e.run(&["seat", "start", "keep"]);
+            before = (e.live(), servers(&e));
+        }
+    }
+    let seats: Value = serde_json::from_str(&e.ok(&["seat", "list", "--json"])).unwrap();
+    assert!(faults.is_empty(), "{} faults in {} command lines:\n{}", faults.len(), lines.len(), faults.join("\n"));
+    assert_eq!((seats.as_array().unwrap().len(), &seats[0]["enabled"]), (1, &Value::Bool(true)), "{seats}");
+    let calls = std::fs::read_to_string(e.root.join("calls")).unwrap_or_default();
+    assert!(!calls.lines().any(|c| c.contains("enable") || c.contains("load") || c.contains("boot")), "{calls}");
+}
+
+#[test]
+fn help_never_runs_a_command() {
+    let mut lines: Vec<Vec<&str>> = Vec::new();
+    for c in COMMANDS.iter().chain(&["--daemon", "--apphost"]) {
+        lines.extend([vec![*c, "--help"], vec![*c, "-h"]]);
+    }
+    for line in [
+        "kill-app keep --help", "kill-app all -h", "restart keep --help", "seat stop --help", "seat stop keep --help",
+        "seat stop --all -h", "seat remove keep --help", "seat start keep -h", "seat list --help", "seat add x --help",
+        "store list --help", "store install --help", "service install --help", "service uninstall --help", "service status -h",
+        "send keep --help", "view keep --help", "launch --name x --help",
+    ] {
+        lines.push(line.split(' ').collect());
+    }
+    each_leaves_the_app("h", &lines, 0, "usage: tuiui");
+}
+
+#[test]
+fn a_mistyped_command_does_nothing() {
+    let mut lines: Vec<Vec<&str>> = Vec::new();
+    for c in COMMANDS.iter().chain(&["--daemon", "--apphost"]) {
+        lines.push(vec![*c, "--no-such-flag"]);
+    }
+    for line in [
+        "kill now", "kill all", "kill --instance", "kill --confirm", "kill --force", "kill -y", "reload now", "tile now", "start now",
+        "open now", "attach now", "ps now", "places now", "version now", "theme dark now", "msg \"TileAll\" now", "text keep now",
+        "capture keep now", "kill-app keep now", "kill-app keep --force", "kill-app --confirm", "restart keep now", "seat stop keep now",
+        "seat stop keep --force", "seat stop --confirm", "seat list now", "seat remove keep now", "seat start keep now", "store list now",
+        "service now", "service status now", "service install now", "service uninstall now", "service uninstall --force",
+        "msg \"Shutdown\"", "msg \"ConfirmCloseYes\"", "--daemon now", "--apphost now", "no-such-command",
+    ] {
+        lines.push(line.split(' ').collect());
+    }
+    each_leaves_the_app("m", &lines, 2, "tuiui");
+}
+
+#[test]
+fn the_help_names_every_command() {
+    let e = Env::new("l");
+    let text = e.ok(&["--help"]);
+    let named: Vec<&str> = text.lines().filter(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).collect();
+    assert_eq!(named, COMMANDS, "a new command belongs into the lists of these tests too");
+}
+
+#[test]
+fn kill_asks_and_the_code_is_only_for_that_list() {
+    let e = Env::new("k");
+    e.ok(&["start"]);
+    e.launch("one");
+    e.launch("two");
+    let o = e.refused(&["kill"]);
+    let text = show(&o);
+    for want in ["2 running sessions", "  one  ", "  two  ", "run exactly:", " kill --confirm "] {
+        assert!(text.contains(want), "{want:?} is missing: {text}");
+    }
+    assert!(o.stdout.is_empty(), "{text}");
+
+    let json: Value = serde_json::from_slice(&e.refused(&["kill", "--json"]).stdout).unwrap();
+    assert_eq!((&json["stopped"], &json["reason"], &json["app_server"]), (&false.into(), &"confirm".into(), &true.into()), "{json}");
+    assert_eq!(json["sessions"].as_array().unwrap().len(), 2, "{json}");
+    assert_eq!(json["confirm"], code(&o).unwrap(), "the same list has the same code");
+
+    // One more session: whoever has the old code never saw it.
+    e.launch("three");
+    let before = e.live();
+    let late = e.confirm(&["kill"], &o);
+    assert_eq!(late.status.code(), Some(EXIT_ASK), "{}", show(&late));
+    assert!(show(&late).contains("nothing was stopped") && show(&late).contains("  three  "), "{}", show(&late));
+    assert_eq!(e.live(), before);
+    assert_eq!(e.run(&["kill-app", "--confirm", &code(&late).unwrap(), "one"]).status.code(), Some(EXIT_ASK), "a code of another command");
+    assert_eq!(e.live(), before);
+    assert!(!e.log().contains("stop: "), "a refusal is no stop: {}", e.log());
+
+    let done = e.confirm(&["kill"], &late);
+    assert!(done.status.success(), "{}", show(&done));
+    e.until("the app server did not end", || e.live().is_empty());
+    let log = e.log();
+    let line = log.lines().find(|l| l.contains("stop: ")).unwrap_or_else(|| panic!("no line about the stop: {log}"));
+    for want in ["`tuiui kill` by pid ", "confirmed by its code", ":one ", ":three"] {
+        assert!(line.contains(want), "{want:?} is missing: {line}");
+    }
+    let o = e.run(&["kill"]);
+    assert!(o.status.success(), "nothing runs, nothing to ask: {}", show(&o));
+}
+
+/// The case it was made for: an agent in a session runs `tuiui kill`. It has a
+/// terminal, but nobody sits at it, and its own session is on the list.
+#[test]
+fn a_kill_from_inside_a_session_is_refused_and_says_so() {
+    let e = Env::new("i");
+    e.ok(&["start"]);
+    e.launch("other");
+    // It waits for `go`, until the app has its name.
+    let script = format!("until [ -e go ]; do sleep 0.05; done; '{BIN}' --instance '{}' kill 2>out; echo code=$? >>out; '{BIN}' --instance '{0}' kill; echo code=$?; exec sleep 300", e.inst().display());
+    let cwd = e.root.join("w").display().to_string();
+    e.ok(&["launch", "--name", "agent", "--cwd", &cwd, "sh", "-c", &script]);
+    e.until("the app has no name", || e.live().iter().any(|(n, _)| n == "agent"));
+    std::fs::write(e.root.join("w/go"), "").unwrap();
+    let out = || std::fs::read_to_string(e.root.join("w/out")).unwrap_or_default();
+    e.until("the command did not end", || out().contains("code="));
+    let text = out();
+    assert!(text.contains(&format!("code={EXIT_ASK}")), "{text}");
+    let own: Vec<&str> = text.lines().filter(|l| l.contains("THIS COMMAND RUNS INSIDE IT")).collect();
+    assert!(own.len() == 1 && own[0].contains("  agent  "), "{text}");
+    assert!(text.contains("Your own session is one of them"), "{text}");
+    e.until("in the terminal it waits for an answer", || e.ok(&["capture", "agent"]).contains(&format!("code={EXIT_ASK}")));
+    assert_eq!(e.live().len(), 2);
+}
+
+#[test]
+fn kill_app_restart_and_seat_stop_ask_too() {
+    let e = Env::new("a");
+    e.ok(&["start"]);
+    e.ok(&["seat", "add", "seat", "--cwd", "/", "--", "sleep", "300"]);
+    e.ok(&["seat", "start", "seat"]);
+    e.launch("plain");
+    let enabled = || serde_json::from_str::<Value>(&e.ok(&["seat", "list", "--json"])).unwrap()[0]["enabled"] == true;
+    let has = |name: &str| e.live().iter().any(|(n, _)| n == name);
+
+    let o = e.refused(&["kill-app", "plain"]);
+    assert!(show(&o).contains("  plain  ") && !show(&o).contains("  seat  "), "{}", show(&o));
+    assert!(e.confirm(&["kill-app", "plain"], &o).status.success());
+    e.until("the app did not end", || !has("plain"));
+
+    let o = e.refused(&["restart", "seat", "--", "sleep", "301"]);
+    let old = e.live();
+    let again = e.confirm(&["restart", "seat", "--", "sleep", "301"], &o);
+    assert!(again.status.success(), "{}", show(&again));
+    assert!(has("seat") && e.live() != old, "a new process in the same window: {:?}", e.live());
+
+    e.refused(&["kill-app", "seat"]);
+    assert!(enabled(), "a refused kill-app switched the seat off");
+    e.refused(&["seat", "stop", "--all"]);
+    let o = e.refused(&["seat", "stop", "seat"]);
+    assert!(enabled(), "a refused stop switched the seat off");
+    // As the scripts do it.
+    let json: Value = serde_json::from_slice(&e.refused(&["seat", "stop", "seat", "--json"]).stdout).unwrap();
+    assert_eq!(json["confirm"], code(&o).unwrap());
+    let done = e.run(&["seat", "stop", "--confirm", json["confirm"].as_str().unwrap(), "seat"]);
+    assert!(done.status.success(), "{}", show(&done));
+    e.until("the seat did not end", || !has("seat"));
+    assert!(!enabled());
+    let o = e.run(&["seat", "stop", "seat"]);
+    assert!(o.status.success(), "it is stopped already, nothing to ask: {}", show(&o));
+    assert_eq!(e.log().lines().filter(|l| l.contains("stop: `tuiui ")).count(), 3, "{}", e.log());
+}
+
+/// An app server that takes connections and says nothing has sessions, as far
+/// as anybody knows.
+#[test]
+fn a_silent_app_server_is_not_taken_for_an_empty_one() {
+    let e = Env::new("q");
+    let server = std::os::unix::net::UnixListener::bind(e.inst().join("apphost.sock")).unwrap();
+    let held = std::thread::spawn(move || server.incoming().take(3).map_while(Result::ok).collect::<Vec<_>>());
+    let t = Instant::now();
+    let o = e.run(&["kill"]);
+    assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+    assert!(show(&o).contains("EVERY session in it") && show(&o).contains("cannot be listed"), "{}", show(&o));
+    assert!(t.elapsed() < Duration::from_secs(8), "it took {:?}", t.elapsed());
+    // The same server, so the same code: it can be ended all the same.
+    let o = e.confirm(&["kill"], &o);
+    assert!(o.status.success(), "{}", show(&o));
+    assert!(held.join().unwrap().len() == 3, "the confirmed kill reached it");
+}
+
+/// Whether these tests run inside a tuiui app: then nobody is asked `[y/N]`.
+fn inside_tuiui() -> bool {
+    let mut at = tuiui::procs::proc(std::process::id());
+    while let Some(p) = at {
+        if tuiui::procs::argv(p.pid).get(1).is_some_and(|a| a == "--apphost") {
+            return true;
+        }
+        at = tuiui::procs::proc(p.ppid);
+    }
+    false
+}
+
+#[test]
+fn a_person_in_a_terminal_is_asked_and_enter_keeps_everything() {
+    if inside_tuiui() {
+        eprintln!("not tested: this runs inside a tuiui app");
+        return;
+    }
+    let e = Env::new("t");
+    e.ok(&["start"]);
+    e.launch("one");
+    let before = e.live();
+    for keys in ["\n", "n\n", "\u{4}"] {
+        let (code, shown) = e.in_a_terminal(&["kill"], keys);
+        assert_eq!(code, EXIT_ASK as u32, "{keys:?}: {shown}");
+        assert!(shown.contains("  one  ") && shown.contains("nothing was stopped"), "{keys:?}: {shown}");
+        assert_eq!(e.live(), before, "{keys:?}");
+    }
+    let (code, shown) = e.in_a_terminal(&["kill"], "y\n");
+    assert_eq!(code, 0, "{shown}");
+    e.until("the app server did not end", || e.live().is_empty());
+    assert!(e.log().contains("confirmed by a person in a terminal"), "{}", e.log());
+}
+
+/// launchd ends the app server with its agent.
+#[cfg(target_os = "macos")]
+#[test]
+fn removing_the_service_asks_first() {
+    let e = Env::new("s");
+    e.ok(&["start"]);
+    e.launch("one");
+    let agents = e.root.join("home/Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let plist = agents.join("co.uk.janlabs.tuiui-apphost.plist");
+    std::fs::write(&plist, "").unwrap();
+    for what in ["uninstall", "install"] {
+        let o = e.refused(&["service", what]);
+        assert!(show(&o).contains(&format!("tuiui service {what} --confirm ")) || show(&o).contains(&format!(" service {what} --confirm ")), "{}", show(&o));
+    }
+    assert!(plist.exists());
+    assert!(!e.root.join("calls").exists(), "launchctl was called");
+}

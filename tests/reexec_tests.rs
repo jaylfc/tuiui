@@ -5,6 +5,8 @@
 //! Linux only: the assertions read `/proc/<pid>/exe`.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtyPair, PtySize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -133,7 +135,8 @@ impl Seat {
 
     /// End the instance and check the client left the terminal as it found it.
     fn end(mut self) {
-        self.cli(&["kill"]);
+        let o = common::stop(&["kill"], |a| self.command(a).output().expect("run tuiui"));
+        assert!(o.status.success(), "kill: {o:?}");
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.client.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "the client outlived `kill`");
@@ -150,7 +153,7 @@ impl Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let _ = self.command(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.command(a).output().expect("run tuiui"));
         let _ = self.client.kill();
         let _ = self.client.wait();
         let _ = std::fs::remove_dir_all(&self.dir);

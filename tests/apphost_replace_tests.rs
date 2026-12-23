@@ -19,6 +19,8 @@
 //!     test flips it idle it answers `replaced: true`, pushes a `Gone`, and exits.
 //!     That is the "busy, then idle" moment the card's item-4 deferral covers.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -107,7 +109,7 @@ impl Root {
 impl Drop for Root {
     fn drop(&mut self) {
         // Stop ONLY this instance's daemon + app server; never a host by name.
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
         std::thread::sleep(Duration::from_millis(300));
     }
 }

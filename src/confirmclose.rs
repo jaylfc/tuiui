@@ -195,13 +195,13 @@ impl ConfirmClose {
             buf.write_str(2, 3, "Detach keeps it running.", t.text, t.window_bg);
         }
         // Buttons (local coords; pad labels to fill their hit rects). The selected
-        // button is drawn highlighted (title_fg on title_focus), others unselected.
+        // button is drawn highlighted (`Theme::picked_button`), others unselected.
         let (detach, kill, cancel) = dialog_buttons(w, h);
         let buttons = [(detach, "Detach"), (kill, "Kill"), (cancel, "Cancel")];
         for (i, (r, label)) in buttons.iter().enumerate() {
             let label_s = format!("{:^width$}", label, width = r.w as usize);
             let (fg, bg) = if i == self.selected {
-                (t.title_fg, t.title_focus)
+                t.picked_button()
             } else if i == 1 {
                 (t.close_fg, t.active_bg)
             } else {
@@ -247,7 +247,7 @@ mod tests {
             for x in 0..layer.buf.width() {
                 let cell = layer.buf.get(x, y).copied().unwrap_or_default();
                 let on_button_row = y == button_row_local;
-                if on_button_row && cell.bg == t.title_focus && cell.ch != ' ' {
+                if on_button_row && cell.bg == t.picked_button().1 && cell.ch != ' ' {
                     row.push('#');
                 } else {
                     row.push(cell.ch);
@@ -280,7 +280,7 @@ mod tests {
             let layer = c.render(w, 24).remove(0);
             let any_highlight = (0..layer.buf.height()).any(|y| {
                 (0..layer.buf.width())
-                    .any(|x| layer.buf.get(x, y).is_some_and(|cell| cell.bg == t.title_focus && cell.ch != ' '))
+                    .any(|x| layer.buf.get(x, y).is_some_and(|cell| cell.bg == t.picked_button().1 && cell.ch != ' '))
             });
             assert!(any_highlight, "w={w} focus={focus}: a button renders with the focus highlight");
         }
