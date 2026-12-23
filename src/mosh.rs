@@ -124,8 +124,11 @@ fn install_command(said: &str) -> Option<String> {
     let value = |key: &str| said.lines().find_map(|l| l.trim_end().strip_prefix(key)?.strip_prefix('='));
     let root = value("user")? == "0";
     // Needs no other rights, and refuses to run as root.
-    if let Some(brew) = value("brew").filter(|b| !root && b.starts_with('/')) {
-        return Some(format!("{} install mosh", if brew.contains([' ', '\'']) { sh_quote(brew) } else { brew.to_string() }));
+    // The path is what the other machine says: it must not be able to change
+    // the command, or what the terminal shows of it.
+    if let Some(brew) = value("brew").filter(|b| !root && b.starts_with('/') && !b.contains(char::is_control)) {
+        let plain = brew.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+        return Some(format!("{} install mosh", if plain { brew.to_string() } else { sh_quote(brew) }));
     }
     let sudo = match (root, value("sudo")) {
         (true, _) => "",
@@ -531,6 +534,8 @@ mod tests {
         assert_eq!(on("user=0\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some("apt-get update && apt-get install -y mosh"));
         assert_eq!(on("user=1000\napt-get=/usr/bin/apt-get"), None, "neither root nor sudo");
         assert_eq!(on("user=501\nsudo=yes\nbrew=/opt/homebrew/bin/brew").as_deref(), Some("/opt/homebrew/bin/brew install mosh"));
+        assert_eq!(on("user=501\nbrew=/x;$(id)/brew").as_deref(), Some("'/x;$(id)/brew' install mosh"));
+        assert_eq!(on("user=501\nbrew=/x\u{1b}[2K/brew"), None, "nothing that changes what is shown");
         assert_eq!(on("user=0\nbrew=/x/brew\ndnf=/usr/bin/dnf").as_deref(), Some("dnf install -y mosh"), "brew does not run as root");
         assert_eq!(on("user=1000\nsudo=yes\npacman=/usr/bin/pacman").as_deref(), Some("sudo pacman -S --needed --noconfirm mosh"));
         assert_eq!(on("user=1000\nsudo=yes"), None);
