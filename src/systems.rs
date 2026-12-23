@@ -116,6 +116,18 @@ pub fn parse_target(s: &str) -> (String, Option<u16>) {
     (s.to_string(), None)
 }
 
+/// Whether `host` can be a machine. ssh would read one that starts with `-` as
+/// an option, and an option can name a program to run on this machine. `--`
+/// alone does not do: not every `ssh-copy-id` knows it.
+pub fn is_target(host: &str) -> bool {
+    !host.is_empty() && !host.starts_with('-')
+}
+
+/// The script in place of one that would hand such a `host` to ssh.
+fn refusal(host: &str) -> String {
+    format!("printf 'tuiui: ERROR — not a machine name: %s\\n' {} >&2; exit 1\n", sh_quote(host))
+}
+
 /// Single-quote `s` for POSIX sh (handles embedded single quotes).
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -154,6 +166,9 @@ fn scp_port_flag(port: Option<u16>) -> String {
 /// The password — if any — is delivered via the `SSHPASS` env var by the
 /// spawner, never embedded in the script.
 pub fn switch_script(spec: &SwitchSpec) -> String {
+    if !is_target(&spec.host) {
+        return refusal(&spec.host);
+    }
     let target = sh_quote(&spec.host);
     let pf = port_flag(spec.port);
     let run = sh_quote(&remote_run_command(spec.theme.as_deref()));
@@ -241,6 +256,9 @@ fi\n",
 /// local key or an unreachable host is a quiet no-op, never a hang; any real
 /// remote-side failure exits non-zero so the caller can log it truthfully.
 pub fn revoke_script(host: &str, port: Option<u16>) -> String {
+    if !is_target(host) {
+        return refusal(host);
+    }
     let target = sh_quote(host);
     let pf = port_flag(port);
     // Remote side: filter our piped public keys out of authorized_keys, dropping
@@ -311,6 +329,29 @@ mod tests {
         assert!(s.contains("infocmp"), "guards against missing remote terminfo: {s}");
         assert!(s.contains("TERM=xterm-256color"), "falls back to a universal TERM: {s}");
         assert!(!s.contains("ssh-copy-id"), "no setup steps on a plain switch");
+    }
+
+    /// Run for real: a host that ssh would read as an option starts nothing.
+    #[test]
+    fn a_host_that_is_an_option_never_reaches_ssh() {
+        let mark = std::env::temp_dir().join(format!("tuiui-option-{}", std::process::id()));
+        let host = format!("-oProxyCommand=touch {}", mark.display());
+        let spec = |setup| SwitchSpec {
+            name: "x".into(),
+            host: host.clone(),
+            port: None,
+            theme: None,
+            setup,
+            password: None,
+        };
+        for script in [switch_script(&spec(false)), switch_script(&spec(true)), revoke_script(&host, None)] {
+            assert!(!script.contains("ssh"), "{script}");
+            let out = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&host), "it names the host");
+            assert!(!mark.exists());
+        }
+        assert!(is_target("pi@10.0.0.2") && is_target("my-pi") && !is_target(""));
     }
 
     #[test]

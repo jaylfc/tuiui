@@ -3724,26 +3724,8 @@ or a remote-side error — its authorized_keys was left untouched)",
         // Build one scp invocation per path; remote↔remote uses scp -3 (via us).
         let mut cmds: Vec<Vec<String>> = Vec::new();
         for p in &paths {
-            let mut args: Vec<String> = vec!["-r".into()];
-            match (&source, &dest_backend) {
-                (Some((st, sp)), None) => {
-                    if let Some(port) = sp { args.extend(["-P".into(), port.to_string()]); }
-                    args.push(format!("{}:{}", st, p.display()));
-                    args.push(format!("{}/", cwd.display()));
-                }
-                (None, Some((dt, dp))) => {
-                    if let Some(port) = dp { args.extend(["-P".into(), port.to_string()]); }
-                    args.push(p.display().to_string());
-                    args.push(format!("{}:{}/", dt, cwd.display()));
-                }
-                (Some((st, _)), Some((dt, _))) => {
-                    args.insert(0, "-3".into());
-                    args.push(format!("{}:{}", st, p.display()));
-                    args.push(format!("{}:{}/", dt, cwd.display()));
-                }
-                (None, None) => continue, // handled by the non-cross path
-            }
-            cmds.push(args);
+            // `None` is handled by the non-cross path.
+            cmds.extend(scp_args(source.as_ref(), dest_backend.as_ref(), p, &cwd));
         }
         f.set_status(format!("transferring {} item(s) in the background (scp)…", cmds.len()));
         crate::dbg_log(&format!("scp transfer: {} item(s) → {}", cmds.len(), cwd.display()));
@@ -5875,6 +5857,35 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 }
 
+/// The arguments of the `scp` that copies `p` into the folder `cwd`. Each side
+/// is a target with its port, or `None` for this machine; `None` if both are.
+fn scp_args(
+    source: Option<&(String, Option<u16>)>,
+    dest: Option<&(String, Option<u16>)>,
+    p: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Option<Vec<String>> {
+    let mut args: Vec<String> = vec!["-r".into()];
+    let (from, to) = match (source, dest) {
+        (Some((st, sp)), None) => {
+            if let Some(port) = sp { args.extend(["-P".into(), port.to_string()]); }
+            (format!("{}:{}", st, p.display()), format!("{}/", cwd.display()))
+        }
+        (None, Some((dt, dp))) => {
+            if let Some(port) = dp { args.extend(["-P".into(), port.to_string()]); }
+            (p.display().to_string(), format!("{}:{}/", dt, cwd.display()))
+        }
+        (Some((st, _)), Some((dt, _))) => {
+            args.insert(0, "-3".into());
+            (format!("{}:{}", st, p.display()), format!("{}:{}/", dt, cwd.display()))
+        }
+        (None, None) => return None,
+    };
+    // Neither place is an option.
+    args.extend(["--".into(), from, to]);
+    Some(args)
+}
+
 /// Rewrite a CLI-flagged app's command/args into the `sh -lc` wrapper: run the
 /// bare binary with `--help` so its usage is visible immediately, then drop
 /// into the user's shell (tool still on `$PATH`, ready to invoke properly).
@@ -6259,6 +6270,22 @@ fn semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In every direction `--` stands right before the two places, so that
+    /// neither can be read as an option.
+    #[test]
+    fn scp_never_reads_a_place_as_an_option() {
+        let p = std::path::Path::new("/a/f");
+        let cwd = std::path::Path::new("/b");
+        let evil = Some(("-oProxyCommand=x".to_string(), Some(2222)));
+        let plain = Some(("pi@box".to_string(), None));
+        let args = |s: &FmBackend, d: &FmBackend| scp_args(s.as_ref(), d.as_ref(), p, cwd).map(|a| a.join(" "));
+        assert_eq!(args(&evil, &None).unwrap(), "-r -P 2222 -- -oProxyCommand=x:/a/f /b/");
+        assert_eq!(args(&None, &evil).unwrap(), "-r -P 2222 -- /a/f -oProxyCommand=x:/b/");
+        assert_eq!(args(&evil, &plain).unwrap(), "-3 -r -- -oProxyCommand=x:/a/f pi@box:/b/");
+        assert_eq!(args(&plain, &None).unwrap(), "-r -- pi@box:/a/f /b/");
+        assert_eq!(args(&None, &None), None);
+    }
 
     #[test]
     fn compat_dialog_arms_only_for_old_hosts_with_apps() {
