@@ -15,6 +15,11 @@ use std::time::{Duration, Instant};
 
 const UNIT: &str = "tuiui-apphost.service";
 
+/// Seen also when the test passes, or ends the process.
+fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "systemd test: {text}");
+}
+
 struct Account {
     old: String,
     home: PathBuf,
@@ -72,6 +77,19 @@ impl Account {
         }
     }
 
+    /// How often the desktop found the next app server. One that ends before that
+    /// is not missed by it.
+    fn found(&self) -> usize {
+        self.log().matches("daemon: connected to the next app server").count()
+    }
+
+    /// Stop it unasked. Until the desktop has found the next one.
+    fn comes_back(&self, what: &str) {
+        let before = self.found();
+        self.stop_unasked();
+        self.until(what, || self.found() > before);
+    }
+
     /// A stop as an old copy sends it, to the app server alone. Until it is gone.
     fn stop_unasked(&self) {
         let before = self.pid().expect("no app server");
@@ -96,13 +114,15 @@ impl Drop for Account {
     fn drop(&mut self) {
         let _ = self.tuiui(&["kill"]);
         self.systemctl(&["disable", "--now", UNIT]);
+        let _ = std::fs::remove_file(self.home.join(".config/systemd/user").join(UNIT));
+        self.systemctl(&["daemon-reload"]);
     }
 }
 
 #[test]
 fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     let Some(old) = std::env::var("TUIUI_TEST_SYSTEMD").ok() else {
-        eprintln!("SKIPPED: TUIUI_TEST_SYSTEMD is not set");
+        say("SKIPPED: TUIUI_TEST_SYSTEMD is not set");
         return;
     };
     let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap();
@@ -110,7 +130,7 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     let unit = a.home.join(".config/systemd/user").join(UNIT);
     if a.server().is_some() || unit.exists() {
         // Not `panic!`: that would run `drop`, which ends the tuiui that is there.
-        eprintln!("this account uses tuiui; the test would end it");
+        say("this account uses tuiui; the test would end it");
         std::process::exit(1);
     }
     let env = [("HOME", a.home.display().to_string()), ("PATH", std::env::var("PATH").unwrap()), ("USER", std::env::var("USER").unwrap()), ("XDG_RUNTIME_DIR", a.run.display().to_string())];
@@ -141,8 +161,7 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     // count back.
     a.ok(&["seat", "remove", "one"]);
     for time in 1..=3 {
-        a.stop_unasked();
-        a.until(&format!("it did not come back, time {time}"), || a.server().is_some());
+        a.comes_back(&format!("it did not come back, time {time}"));
     }
     a.stop_unasked();
     a.stays_off("the fourth time in ten minutes");
@@ -151,11 +170,9 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     assert!(o.status.code() == Some(1) && said.contains(tuiui::comeback::STAYS_OFF), "{o:?}");
     a.ok(&["start"]);
     assert!(a.server().is_some(), "`tuiui start` without a saved seat");
-    // Shown by the desktop, so it has found this app server: one that ends before
-    // that is not missed by it.
+    // Opened by the desktop, so it has found this app server.
     a.ok(&["launch", "--name", "seen", "sleep", "300"]);
-    a.stop_unasked();
-    a.until("the count did not start over", || a.server().is_some());
+    a.comes_back("the count did not start over");
 
     a.ok(&["kill"]);
     a.stays_off("a confirmed kill");
