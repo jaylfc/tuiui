@@ -248,12 +248,15 @@ def right_repo(app, urls, what, said):
     ours, theirs = repos_in(app["homepage"]), repos_in(*urls)
     now = {(said.get(r) or {}).get("nameWithOwner", r).lower() for r in ours}  # a repository that moved
     if ours and theirs and not (ours | now) & theirs:
+        # The package may still name the account the project has left.
+        theirs |= {(gh("api", f"repos/{t}") or {}).get("full_name", t).lower() for t in repos_named(" ".join(u for u in urls if u))}
+    if ours and theirs and not (ours | now) & theirs:
         yield (DOUBT, f"{what} comes from {', '.join(sorted(theirs)[:2])}, the store means {', '.join(sorted(ours))}")
 
 
 def links(command):
     """Files a recipe fetches."""
-    for url in re.findall(r"https?://[^\s\"'|;&)]+", command):
+    for url in re.findall(r"https?://[^\s\"'|;&)]*[^\s\"'|;&),.:]", command):
         if not re.search(r"\.git$", url) and not re.fullmatch(r"https://github\.com/[^/]+/[^/]+/?", url) and "$" not in url:
             if get(url, head=True) is None:
                 yield (BROKEN, f"{url} is gone")
@@ -262,9 +265,12 @@ def links(command):
 def repos_named(text):
     """Every repository on GitHub that a text names, the taps of Homebrew too."""
     found = re.findall(r"(?:github\.com[/:]|raw\.githubusercontent\.com/)(?!features/)([\w.-]+/[\w.-]+)", text)
+    # A tap that was added with an address of its own is named by that.
+    own = {(u, t) for u, t in re.findall(r"\bbrew tap ([\w-]+)/([\w-]+) +['\"]?https?:", text)}
     for args in re.findall(r"\bbrew (?:install|tap) ([^;&|]+)", text):
-        for user, tap in re.findall(r"(?<!\S)([\w-]+)/([\w-]+)(?:/[\w@.+-]+)?(?!\S)(?! +https?:)", args):
-            found.append(f"{user}/homebrew-{tap.removeprefix('homebrew-')}")
+        for user, tap in re.findall(r"(?<!\S)([\w-]+)/([\w-]+)(?:/[\w@.+-]+)?(?!\S)", args):
+            if (user, tap) not in own:
+                found.append(f"{user}/homebrew-{tap.removeprefix('homebrew-')}")
     return [f.removesuffix(".git") for f in found]
 
 
