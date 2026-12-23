@@ -1690,7 +1690,6 @@ mod tests {
         assert_eq!(strip_profile_block(base), base); // no-op when absent
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_stop_message_is_told_from_every_other_end() {
         let show = |pid: u32, code: u32, status: u32| format!("ExecMainPID={pid}\nExecMainCode={code}\nExecMainStatus={status}\n");
@@ -1709,6 +1708,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_service_is_told_from_an_app_server_started_by_hand() {
         let base = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";

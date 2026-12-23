@@ -116,6 +116,28 @@ fn start_json_reports_started_then_running() {
     assert_eq!(v["running"], true);
 }
 
+/// The desktop gave up bringing the app server back: `ps` says why there is
+/// none, and `start` counts from the beginning.
+#[test]
+fn ps_says_that_the_app_server_stays_off_until_a_start() {
+    let env = Env::new("off");
+    let (out, _) = env.run(&["ps"]);
+    let said = |o: &Output| String::from_utf8_lossy(&o.stderr).contains(tuiui::comeback::STAYS_OFF);
+    assert!(out.status.code() == Some(1) && !said(&out), "nothing was started yet: {out:?}");
+
+    let file = env.inst.join("comebacks");
+    std::fs::write(&file, r#"{"times":[1,2,3],"off":true}"#).unwrap();
+    for args in [&["ps"][..], &["ps", "--json"]] {
+        let (out, _) = env.run(args);
+        assert!(out.status.code() == Some(1) && said(&out) && out.stdout.is_empty(), "{args:?}: {out:?}");
+    }
+    let (out, _) = env.run(&["start"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!file.exists(), "the count is still there");
+    let (out, _) = env.run(&["ps"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// A headless control message is applied exactly once. The wake poke on the
 /// main socket used to carry the message itself, and the unattached daemon
 /// served that poke as a client, re-applying it: 5 launches gave 6 apps.

@@ -95,7 +95,7 @@ impl Account {
 impl Drop for Account {
     fn drop(&mut self) {
         let _ = self.tuiui(&["kill"]);
-        self.systemctl(&["stop", UNIT]);
+        self.systemctl(&["disable", "--now", UNIT]);
     }
 }
 
@@ -117,7 +117,9 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
     std::fs::write(&unit, tuiui::service::systemd_unit(&a.old, &env.map(|(k, v)| (k.to_string(), v)))).unwrap();
     a.systemctl(&["daemon-reload"]);
-    let started = a.systemctl(&["start", UNIT]);
+    // Enabled, as `service install` does it: systemd forgets at once how a unit
+    // ended that nothing refers to.
+    let started = a.systemctl(&["enable", "--now", UNIT]);
     a.until(&format!("the service did not start: {started}"), || a.server().is_some());
 
     a.ok(&["seat", "add", "one", "--cwd", "/", "--", "sleep", "300"]);

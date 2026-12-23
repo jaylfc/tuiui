@@ -595,6 +595,14 @@ and a notice on screen name the sender (pid and program). `Shutdown` from an
 attached client opens the Shut Down dialog. Where the system tells no start
 times, no note is needed.
 
+An apphost older than this rule ends on any `Shutdown`. If systemd ran it, it
+exited with code 0 and no note names it, the daemon starts the next one and
+opens the saved seats that ran. It does so 3 times within 600 s, counted in the
+file `comebacks` in the instance directory, `{"times":[SECONDS,..],"off":BOOL}`.
+Then `off` is true and none is started: `tuiui ps` exits 1 and says so on
+stderr. Opening an app starts one but keeps the count; `tuiui start` removes the
+file.
+
 **Help and mistakes.** `--help` or `-h` after any command prints how to use it
 and never runs it. In `launch`, `seat add` and `restart`, what follows the
 program or `--` belongs to that program. An unknown flag or a word too many is

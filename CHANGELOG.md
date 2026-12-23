@@ -29,6 +29,12 @@ carry user-visible feature work and the occasional breaking config change.
   - **How:** nothing to set. `tuiui kill`, the **Shutdown** entry in the host-name menu and `Ctrl+Space` then `Q` work as before, with their question.
   - **Upgrade:** `tuiui reload` protects the desktop. The app server is protected once it is of this version; tuiui starts that one by itself as soon as no app is running. **Rollback:** reinstall the previous version and `tuiui reload`.
   - **Limitations:** it guards against mistakes. A program that may write to your files, or `kill PID`, can still end tuiui.
+- **An app server that was stopped without a confirmation comes back.**
+  - **Why:** the app server you are running keeps its older code while apps run in it, and one from 0.4.1 or before still ends on any stop message. Where `tuiui service` runs it with systemd, it then stayed off.
+  - **What:** the desktop starts the next one and opens the saved seats again that were running. Apps that are not saved seats do not come back. After three times within 10 minutes it stays off, so that a program that repeats its stop does not keep it going round for ever; a notice, the log and `tuiui ps` say so.
+  - **How:** nothing to set. `tuiui start` opens it again and starts the count over; now it also does so without a saved seat, while the desktop runs. After `tuiui kill` or `systemctl --user stop tuiui-apphost` it stays off as before.
+  - **Upgrade:** `tuiui reload` is enough. **Rollback:** reinstall the previous version and `tuiui reload`.
+  - **Limitations:** the limit counts only where systemd runs the app server. On macOS, or without the service, the desktop starts the next one each time, as before.
 - **`tuiui kill` and `kill-app` say "stopped" only when it is true.** They wait until the processes are gone, 10 seconds at most. If something still runs then, they name it and exit with 1; with `--json` the answer is `"stopped":false,"reason":"still running"`.
 - **A typed letter shows up sooner, and the desktop rests while nothing happens.**
   - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
