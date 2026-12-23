@@ -25,6 +25,8 @@ EXCLUDE_APPS = {
     "learnbyexample", # collection of separate tutorial apps, no single binary
     "codex",          # already curated as "Codex" (AI category)
     "crush",          # already curated as "Crush" (AI category)
+    "endcord",        # listed under its new name, "donacord"
+    "tizonia-openmax-il", # its installer checks no certificate and needs a server that is gone
 }
 
 # Binary names that differ from the project name (improves detection).

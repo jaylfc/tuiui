@@ -7,6 +7,11 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Security
+- **Store recipes use the current address of each project.**
+  - **What was wrong:** the recipes of bluetuith, BrogueCE, endcord, pass-cli, RadioGoGo, Slack-term, SuperChat, tui-shop and wb named an account the project has since left. The addresses of damon and valveFM were gone.
+  - **Now:** each names the account the project belongs to today, checked by GitHub's own number of the project and its history. **endcord is now called donacord**, in the store too; its installer puts it into `~/.local/bin` without asking for `sudo`. **tizonia is no longer in the store:** its installer needs a server that was shut down.
+  - **What to do:** nothing for apps you have installed; they stay. endcord no longer shows up in the launcher by itself: install donacord from the store. valveFM can be installed on macOS only.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **A saved machine whose address starts with `-` is refused.** `ssh` read such an address as an option, and an option can start a program on your own machine. It could only get there through `~/.config/tuiui/systems.toml` or the "Add Remote" form. Now the form does not accept it, switching to it says so, and the file manager's `ssh` and `scp` no longer take it for an option. No real machine name starts with `-`, so nothing else changes. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
 
 ### Added
