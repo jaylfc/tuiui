@@ -32,9 +32,10 @@ carry user-visible feature work and the occasional breaking config change.
 ### Fixed
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
-  - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, dvtm, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
-  - **Not offered for Windows any more:** dbee, DOOM-ASCII, lazytrivy, valveFM and vv, whose recipes need Linux or macOS.
-  - **Linux only now:** vv, whose new source does not build on macOS yet.
+  - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
+  - **Not offered for Windows any more:** dbee, DOOM-ASCII, lazytrivy, valveFM and vv.
+  - **Linux only now:** dvtm and vv, which do not build on macOS at present.
+  - **macOS only now:** lazytrivy and valveFM, whose packages do not install or start on a plain Linux.
   - **Upgrade:** `tuiui reload` after the update. An app you already installed stays as it is. **Rollback:** reinstall the previous version, installed apps stay.
 - **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
   - **What was wrong:** the launcher and the store looked only in the folders of `$PATH` and in `~/.local/bin`. opencode, Grok and Amp install into folders of their own and could be missing after the install. Kilo Code and the editor `kilo`, or the two different programs called `grok`, were listed for one another.

@@ -2041,11 +2041,10 @@
   "verified": true
  },
  "dvtm": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/martanne/dvtm . && make CC=\"cc -DSIGWINCH=28\" && make CC=\"cc -DSIGWINCH=28\" PREFIX=\"$HOME/.local\" install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/martanne/dvtm . && make && make PREFIX=\"$HOME/.local\" install",
   "method": "source",
   "os": [
-   "linux",
-   "macos"
+   "linux"
   ],
   "verified": true
  },
@@ -3075,11 +3074,10 @@
   "verified": true
  },
  "lazytrivy": {
-  "install": "if [ \"$(uname)\" = Darwin ]; then brew install owenrumney/tools/lazytrivy; else go install github.com/owenrumney/lazytrivy@latest; fi",
-  "method": "go",
+  "install": "brew install owenrumney/tools/lazytrivy",
+  "method": "brew",
   "os": [
-   "macos",
-   "linux"
+   "macos"
   ],
   "verified": true
  },
@@ -5367,7 +5365,7 @@
   "verified": true
  },
  "turbo": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 --recursive https://github.com/magiblot/turbo . && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 && cmake --install build --prefix ~/.local",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 --recursive https://github.com/magiblot/turbo . && cmake -B build -DCMAKE_BUILD_TYPE=Release -DMAGIC=OFF && cmake --build build -j4 && cmake --install build --prefix ~/.local",
   "method": "source",
   "os": [
    "linux",
@@ -5481,8 +5479,7 @@
   "install": "brew install zorig/tap/valvefm",
   "method": "brew",
   "os": [
-   "macos",
-   "linux"
+   "macos"
   ],
   "verified": true
  },
@@ -6074,7 +6071,7 @@
   "verified": true
  },
  "gitwig": {
-  "install": "cargo install gitwig --locked",
+  "install": "LIBGIT2_NO_PKG_CONFIG=1 cargo install gitwig --locked",
   "method": "cargo",
   "os": [
    "macos",
