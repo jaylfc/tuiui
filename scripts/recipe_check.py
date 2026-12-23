@@ -98,7 +98,7 @@ def main():
     part, parts = map(int, os.environ.get("SHARD", "0/1").split("/"))
     rows, bad = [], 0
     for name in sorted(names)[part::parts]:
-        install, program = now[name]
+        install, program, _ = now[name]
         print(f"::group::{name}: {install}", flush=True)
         start = time.monotonic()
         fine, text, out = check(install, program)
