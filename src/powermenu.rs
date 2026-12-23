@@ -117,7 +117,7 @@ impl AddForm {
         let theme = (self.theme_idx > 0).then(|| theme_choices()[self.theme_idx].to_string());
         let password = (!self.password.is_empty()).then(|| self.password.clone());
         Some(PowerOutcome::AddAndConnect {
-            system: RemoteSystem { name, host, port, theme },
+            system: RemoteSystem { name, host, port, theme, ssh_only: false },
             password,
         })
     }
@@ -719,7 +719,7 @@ mod tests {
     }
 
     fn one_system() -> Vec<RemoteSystem> {
-        vec![RemoteSystem { name: "pi".into(), host: "pi@10.0.0.2".into(), port: None, theme: Some("nord".into()) }]
+        vec![RemoteSystem { name: "pi".into(), host: "pi@10.0.0.2".into(), port: None, theme: Some("nord".into()), ssh_only: false }]
     }
 
     #[test]

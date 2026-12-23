@@ -27,6 +27,9 @@ pub struct RemoteSystem {
     /// Theme applied on the remote session (`None` = the remote's own theme).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Always connect with ssh, never with mosh (which shows no pictures).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_only: bool,
 }
 
 /// What the client should switch to, shipped daemon → client inside a frame.
@@ -44,6 +47,8 @@ pub struct SwitchSpec {
     pub setup: bool,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub ssh_only: bool,
 }
 
 impl SwitchSpec {
@@ -56,6 +61,7 @@ impl SwitchSpec {
             theme: s.theme.clone(),
             setup: false,
             password: None,
+            ssh_only: s.ssh_only,
         }
     }
 }
@@ -133,20 +139,28 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The command run on the remote end of `ssh -t`: guard against a missing
+/// The command run on the other machine: end what a dead mosh client left, guard against a missing
 /// terminfo entry for the local terminal (e.g. `xterm-ghostty` on a stock
 /// Ubuntu — ncurses apps would die with "cannot find terminfo entry"), extend
 /// PATH to the places the installer puts the binary, carry the per-system
 /// theme, and start tuiui. The setup flow also installs the real terminfo
-/// (see [`switch_script`]); this guard covers systems set up before that, or
+/// (see [`setup_script`]); this guard covers systems set up before that, or
 /// by hand.
-fn remote_run_command(theme: Option<&str>) -> String {
-    let theme_env = theme
+pub(crate) fn attach_command(spec: &SwitchSpec, mosh: bool) -> String {
+    let theme_env = spec.theme
+        .as_deref()
         .map(|t| format!("TUIUI_THEME={} ", sh_quote(t)))
         .unwrap_or_default();
+    // mosh clears the screen when it ends, and what tuiui said with it.
+    let (note, hold) = if mosh {
+        (crate::mosh::note_session(), " || { printf '\\nPress Enter to go back. '; read -r _; }")
+    } else {
+        (String::new(), "")
+    };
     format!(
-        "if ! infocmp \"$TERM\" >/dev/null 2>&1; then export TERM=xterm-256color; fi; \
-PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" {theme_env}tuiui"
+        "{}{note}if ! infocmp \"$TERM\" >/dev/null 2>&1; then export TERM=xterm-256color; fi; \
+PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\" {theme_env}tuiui{hold}",
+        crate::mosh::end_dead_session(),
     )
 }
 
@@ -160,49 +174,55 @@ fn scp_port_flag(port: Option<u16>) -> String {
     port.map(|p| format!("-P {p} ")).unwrap_or_default()
 }
 
-/// The local shell script the client runs to switch to `spec`. For a plain
-/// switch it just attaches; with `setup` it first transfers a key and installs
-/// tuiui (mac / linux / WSL2) + gpm (Linux console mouse) on the remote.
-/// The password — if any — is delivered via the `SSHPASS` env var by the
-/// spawner, never embedded in the script.
-pub fn switch_script(spec: &SwitchSpec) -> String {
+/// The local shell script that attaches to `spec` over plain ssh.
+pub fn attach_script(spec: &SwitchSpec, ssh: &str) -> String {
+    if !is_target(&spec.host) {
+        return refusal(&spec.host);
+    }
+    let (ssh, pf, target) = (if ssh == "ssh" { ssh.to_string() } else { sh_quote(ssh) }, port_flag(spec.port), sh_quote(&spec.host));
+    format!("exec {ssh} -t {pf}{target} {}\n", sh_quote(&attach_command(spec, false)))
+}
+
+/// The local shell script of the first-time setup, run before attaching: it
+/// transfers a key and installs tuiui (mac / linux / WSL2) + gpm (Linux console
+/// mouse) on the remote. The password, if any, is delivered via the `SSHPASS`
+/// env var by the spawner, never embedded in the script.
+pub fn setup_script(spec: &SwitchSpec) -> String {
     if !is_target(&spec.host) {
         return refusal(&spec.host);
     }
     let target = sh_quote(&spec.host);
     let pf = port_flag(spec.port);
-    let run = sh_quote(&remote_run_command(spec.theme.as_deref()));
     let mut s = String::new();
-    if spec.setup {
-        let name = sh_quote(&spec.name);
-        let install = sh_quote(&format!(
-            "curl -fsSL {repo_raw}/main/install.sh | TUIUI_INSTALL_DEPS=1 sh || \
+    let name = sh_quote(&spec.name);
+    let install = sh_quote(&format!(
+        "curl -fsSL {repo_raw}/main/install.sh | TUIUI_INSTALL_DEPS=1 sh || \
 {{ command -v cargo >/dev/null 2>&1 && cargo install --git {repo}; }}",
-            repo = crate::REPO_URL,
-            repo_raw = "https://raw.githubusercontent.com/jaylfc/tuiui",
-        ));
-        let gpm = sh_quote(
-            "if [ \"$(uname -s)\" = Linux ] && ! command -v gpm >/dev/null 2>&1; then \
+        repo = crate::REPO_URL,
+        repo_raw = "https://raw.githubusercontent.com/jaylfc/tuiui",
+    ));
+    let gpm = sh_quote(
+        "if [ \"$(uname -s)\" = Linux ] && ! command -v gpm >/dev/null 2>&1; then \
 echo 'tuiui: installing gpm (console mouse)…'; \
 sudo apt-get install -y gpm 2>/dev/null || sudo dnf install -y gpm 2>/dev/null || \
 sudo pacman -S --noconfirm gpm 2>/dev/null || echo 'tuiui: could not install gpm automatically'; \
 command -v systemctl >/dev/null 2>&1 && sudo systemctl enable --now gpm 2>/dev/null; fi; true",
-        );
-        s.push_str(&format!("echo \"── tuiui: setting up\" {name} \"──\"\n"));
-        // 1. Make sure we have a key to transfer.
-        s.push_str(
-            "mkdir -p \"$HOME/.ssh\"\n\
+    );
+    s.push_str(&format!("echo \"── tuiui: setting up\" {name} \"──\"\n"));
+    // 1. Make sure we have a key to transfer.
+    s.push_str(
+        "mkdir -p \"$HOME/.ssh\"\n\
 if [ ! -f \"$HOME/.ssh/id_ed25519\" ] && [ ! -f \"$HOME/.ssh/id_rsa\" ]; then\n\
   echo 'tuiui: generating an SSH key (~/.ssh/id_ed25519)…'\n\
   ssh-keygen -t ed25519 -N '' -f \"$HOME/.ssh/id_ed25519\"\n\
 fi\n",
-        );
-        let spf = scp_port_flag(spec.port);
-        // 2. Transfer it (sshpass automates the prompt when a password was given).
-        //    A failed transfer aborts loudly — every later step would just hang
-        //    on the same auth problem.
-        s.push_str(&format!(
-            "echo \"tuiui: [1/5] copying SSH key to\" {target} \"…\"\n\
+    );
+    let spf = scp_port_flag(spec.port);
+    // 2. Transfer it (sshpass automates the prompt when a password was given).
+    //    A failed transfer aborts loudly — every later step would just hang
+    //    on the same auth problem.
+    s.push_str(&format!(
+        "echo \"tuiui: [1/5] copying SSH key to\" {target} \"…\"\n\
 if [ -n \"${{SSHPASS:-}}\" ] && command -v sshpass >/dev/null 2>&1; then\n\
   sshpass -e ssh-copy-id {pf}{target} || {{ echo 'tuiui: ERROR — key transfer failed (wrong host/password?)'; exit 1; }}\n\
 else\n\
@@ -210,13 +230,13 @@ else\n\
   ssh-copy-id {pf}{target} || {{ echo 'tuiui: ERROR — key transfer failed (wrong host/password?)'; exit 1; }}\n\
 fi\n\
 echo 'tuiui: key transfer OK'\n",
-        ));
-        // 3. Teach the remote this terminal's terminfo. Modern terminals
-        //    (Ghostty: xterm-ghostty; Kitty: xterm-kitty) aren't in older
-        //    distros' ncurses databases, so without this every curses app on
-        //    the remote dies with "cannot find terminfo entry for '$TERM'".
-        s.push_str(&format!(
-            "echo \"tuiui: [2/5] teaching the remote your terminal type ($TERM)…\"\n\
+    ));
+    // 3. Teach the remote this terminal's terminfo. Modern terminals
+    //    (Ghostty: xterm-ghostty; Kitty: xterm-kitty) aren't in older
+    //    distros' ncurses databases, so without this every curses app on
+    //    the remote dies with "cannot find terminfo entry for '$TERM'".
+    s.push_str(&format!(
+        "echo \"tuiui: [2/5] teaching the remote your terminal type ($TERM)…\"\n\
 if command -v infocmp >/dev/null 2>&1 && infocmp -x \"$TERM\" >/dev/null 2>&1; then\n\
   infocmp -x \"$TERM\" | ssh {pf}{target} 'mkdir -p ~/.terminfo && tic -x -' \\\n\
     && echo 'tuiui: terminfo installed' \\\n\
@@ -224,32 +244,30 @@ if command -v infocmp >/dev/null 2>&1 && infocmp -x \"$TERM\" >/dev/null 2>&1; t
 else\n\
   echo 'tuiui: no local terminfo for '\"$TERM\"' — remote will fall back to xterm-256color'\n\
 fi\n",
-        ));
-        // 4. Install tuiui + gpm on the remote.
-        s.push_str(&format!(
-            "echo 'tuiui: [3/5] installing tuiui on the remote (mac/linux/wsl2)…'\n\
+    ));
+    // 4. Install tuiui + gpm on the remote.
+    s.push_str(&format!(
+        "echo 'tuiui: [3/5] installing tuiui on the remote (mac/linux/wsl2)…'\n\
 ssh -t {pf}{target} {install} || {{ echo 'tuiui: ERROR — remote install failed (output above)'; exit 1; }}\n\
 echo 'tuiui: [4/5] checking gpm (Linux console mouse)…'\n\
 ssh -t {pf}{target} {gpm}\n",
-        ));
-        // 5. Sync the saved-systems list so the assistant (and the Systems
-        //    menu) on the remote knows the same machines as here.
-        s.push_str(&format!(
-            "echo 'tuiui: [5/5] syncing your saved systems — connecting…'\n\
+    ));
+    // 5. Sync the saved-systems list so the assistant (and the Systems
+    //    menu) on the remote knows the same machines as here.
+    s.push_str(&format!(
+        "echo 'tuiui: [5/5] syncing your saved systems — connecting…'\n\
 if [ -f \"$HOME/.config/tuiui/systems.toml\" ]; then\n\
   ssh {pf}{target} 'mkdir -p ~/.config/tuiui' \\\n\
     && scp {spf}\"$HOME/.config/tuiui/systems.toml\" {target}:.config/tuiui/ >/dev/null \\\n\
     || echo 'tuiui: systems sync failed (non-fatal)'\n\
 fi\n",
-        ));
-    }
-    s.push_str(&format!("exec ssh -t {pf}{target} {run}\n"));
+    ));
     s
 }
 
 /// The local shell script that removes *this* machine's public key(s) from a
 /// remote's `~/.ssh/authorized_keys` — the inverse of the `ssh-copy-id` that
-/// [`switch_script`]'s setup performs. It is best-effort and non-interactive
+/// [`setup_script`] performs. It is best-effort and non-interactive
 /// (`BatchMode=yes`, short `ConnectTimeout`): it authenticates with the very key
 /// it is revoking, filters that exact full line out of `authorized_keys`
 /// (keeping a `.tuiui.bak`), and leaves any other keys untouched. A missing
@@ -322,8 +340,9 @@ mod tests {
             theme: Some("nord".into()),
             setup: false,
             password: None,
+            ssh_only: false,
         };
-        let s = switch_script(&spec);
+        let s = attach_script(&spec, "ssh");
         assert!(s.starts_with("exec ssh -t -p 2222 'pi@10.0.0.2'"), "{s}");
         assert!(s.contains("TUIUI_THEME=") && s.contains("nord"), "theme rides over ssh: {s}");
         assert!(s.contains("infocmp"), "guards against missing remote terminfo: {s}");
@@ -343,8 +362,9 @@ mod tests {
             theme: None,
             setup,
             password: None,
+            ssh_only: false,
         };
-        for script in [switch_script(&spec(false)), switch_script(&spec(true)), revoke_script(&host, None)] {
+        for script in [attach_script(&spec(false), "ssh"), setup_script(&spec(true)), revoke_script(&host, None)] {
             assert!(!script.contains("ssh"), "{script}");
             let out = std::process::Command::new("sh").arg("-c").arg(&script).output().unwrap();
             assert_eq!(out.status.code(), Some(1));
@@ -373,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_script_has_key_install_gpm_then_attach() {
+    fn setup_script_has_key_install_gpm() {
         let spec = SwitchSpec {
             name: "mini".into(),
             host: "me@mini.local".into(),
@@ -381,16 +401,17 @@ mod tests {
             theme: None,
             setup: true,
             password: Some("hunter2".into()),
+            ssh_only: false,
         };
-        let s = switch_script(&spec);
+        let s = setup_script(&spec);
         let key = s.find("ssh-keygen").expect("generates a key when missing");
         let copy = s.find("ssh-copy-id").expect("transfers the key");
         let terminfo = s.find("tic -x -").expect("copies the local terminfo (xterm-ghostty etc.)");
         let install = s.find("install.sh").expect("installs tuiui remotely");
         let gpm = s.find("gpm").expect("installs gpm for the console mouse");
         let sync = s.find("systems.toml").expect("syncs the saved-systems list");
-        let attach = s.find("exec ssh -t").expect("ends by attaching");
-        assert!(key < copy && copy < terminfo && terminfo < install && install < gpm && gpm < sync && sync < attach);
+        assert!(key < copy && copy < terminfo && terminfo < install && install < gpm && gpm < sync);
+        assert!(!s.contains("exec ssh"), "attaching is a step of its own");
         assert!(s.contains("infocmp -x"), "terminfo export uses the extended format");
         assert!(!s.contains("hunter2"), "the password must never be embedded in the script");
         assert!(s.contains("sshpass -e"), "password flows via the SSHPASS env var");
