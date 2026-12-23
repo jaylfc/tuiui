@@ -1,0 +1,78 @@
+name: service-try
+on:
+  push:
+    branches: ["try/service-update"]
+permissions:
+  contents: read
+jobs:
+  pack:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir tuiui-service-check
+          cp scripts/try/check.sh tuiui-service-check/
+          for v in 0.2.19 0.3.3; do
+            gh release download "v$v" -p tuiui-x86_64-unknown-linux-gnu.tar.gz -O "tuiui-service-check/old-$v.tar.gz"
+          done
+          tar -C target/release -czf tuiui-service-check/new.tar.gz tuiui
+          echo "$GITHUB_SHA" > tuiui-service-check/COMMIT
+          tar -czf tuiui-service-check.tgz tuiui-service-check
+          sha256sum tuiui-service-check.tgz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: check
+          path: tuiui-service-check.tgz
+  check:
+    needs: pack
+    name: ${{ matrix.image }} ${{ matrix.new }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian/13", "ubuntu/24.04"]
+        # "control" installs 0.3.3 as the new build: the check has to fail.
+        new: [build, control]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: check
+      - name: Container
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy incus
+          sudo incus admin init --minimal
+          sudo incus launch "images:${{ matrix.image }}" c
+          for i in $(seq 60); do sudo incus exec c -- systemctl is-system-running 2>/dev/null | grep -q 'running\|degraded' && break; sleep 1; done
+          sudo incus file push tuiui-service-check.tgz c/root/
+          sudo incus exec c -- tar -xzf /root/tuiui-service-check.tgz -C /root
+      - name: Not outside a container
+        run: |
+          tar -xzf tuiui-service-check.tgz
+          code=0; sudo tuiui-service-check/check.sh || code=$?
+          test "$code" = 2
+      - name: Control
+        if: matrix.new == 'control'
+        run: |
+          sudo incus exec c -- cp /root/tuiui-service-check/old-0.3.3.tar.gz /root/tuiui-service-check/new.tar.gz
+          code=0; sudo incus exec c -- /root/tuiui-service-check/check.sh || code=$?
+          test "$code" = 1
+      - name: Before the reboot
+        if: matrix.new == 'build'
+        run: sudo incus exec c -- /root/tuiui-service-check/check.sh
+      - name: It wants a reboot first
+        if: matrix.new == 'build'
+        run: |
+          code=0; sudo incus exec c -- /root/tuiui-service-check/check.sh || code=$?
+          test "$code" = 2
+      - name: After the reboot
+        if: matrix.new == 'build'
+        run: |
+          sudo incus restart c
+          for i in $(seq 60); do sudo incus exec c -- systemctl is-system-running 2>/dev/null | grep -q 'running\|degraded' && break; sleep 1; done
+          sudo incus exec c -- /root/tuiui-service-check/check.sh
