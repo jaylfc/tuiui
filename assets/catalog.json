@@ -2202,13 +2202,6 @@
   "homepage": "https://github.com/ajeetdsouza/clidle"
  },
  {
-  "name": "csol",
-  "bin": "csol",
-  "category": "Games",
-  "description": "Collection of solitaire/patience games, such as Klondike, FreeCell, Spider, and Yukon",
-  "homepage": "https://github.com/nielssp/csol"
- },
- {
   "name": "DOOM-ASCII",
   "bin": "doom-ascii",
   "category": "Games",
@@ -4301,13 +4294,6 @@
   "category": "Productivity",
   "description": "a TUI for running multiple commands in parallel in easily switchable terminals",
   "homepage": "https://github.com/napisani/procmux"
- },
- {
-  "name": "productivity-timer",
-  "bin": "pt",
-  "category": "Productivity",
-  "description": "A command line time tracker application with a sleek TUI.",
-  "homepage": "https://github.com/h-sifat/productivity-timer"
  },
  {
   "name": "rote",

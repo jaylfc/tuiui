@@ -31,9 +31,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Fixed
 - **Store apps that could not be installed, or did not start afterwards, work again.**
-  - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 13 apps the store looked for a program of the wrong name, so they never showed as installed.
-  - **Now:** 65 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, dvtm, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
-  - **Not offered for Windows any more:** dbee, DOOM-ASCII, valveFM and vv, whose recipes need Linux or macOS.
+  - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
+  - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, dvtm, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
+  - **Not offered for Windows any more:** dbee, DOOM-ASCII, lazytrivy, valveFM and vv, whose recipes need Linux or macOS.
   - **Linux only now:** vv, whose new source does not build on macOS yet.
   - **Upgrade:** `tuiui reload` after the update. An app you already installed stays as it is. **Rollback:** reinstall the previous version, installed apps stay.
 - **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
@@ -64,7 +64,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **Upgrade:** `tuiui reload` after the update; your apps keep running. That also brings the installed units up to date, and the new memory rule holds for the app server that is already running. Units you edited are left alone: `tuiui service status` names them, and `tuiui service install` replaces them. **Rollback:** reinstall the previous version and run `tuiui reload`. It takes the new units for edited ones and leaves them alone; they work with it.
 
 ### Removed
-- **Six apps left the store because they cannot be installed any more** or are no longer kept up: Plandex, cointop, ID-Spoofer, grv, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
+- **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ## [0.3.3] - 2026-12-22
 

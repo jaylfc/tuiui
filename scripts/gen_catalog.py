@@ -32,6 +32,8 @@ EXCLUDE_APPS = {
     "plandex",           # its cloud and install address are gone
     "dua-cli",           # already listed as "dua"
     "catenavetus",       # has no command to start
+    "csol",              # finds its games only in a system folder, which needs root
+    "productivity-timer", # does not build with the current Node.js
 }
 
 # The list names a fork, the store installs the original.
@@ -58,7 +60,6 @@ BIN_OVERRIDES = {
     "MAL-Cli": "mal",
     "minesweep-rs": "minesweep",
     "minesweeper_4d_rs": "minesweeper_4d",
-    "productivity-timer": "pt",
     "Raijin": "Raijin",
     "Rebels in the sky": "rebels",
     "sockttop": "socktop",
