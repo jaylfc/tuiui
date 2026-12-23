@@ -6,6 +6,19 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+The store can be used from scripts and other programs, tuiui does far less while nothing happens and shows what you type sooner, and it recovers by itself when its app server ends. It also refuses a saved machine whose address `ssh` would read as an option, and brings store recipes up to date.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **The app server you are running keeps its older code** as long as apps run in it, and nobody has to end a session for this update. Until it is replaced, typing is not faster yet and the app server uses as much CPU as before; the rest of this release works with it.
+  - **Started by 0.3.1 or newer:** it is replaced on its own once no app is running.
+  - **Started by 0.3.0 or older:** it is never replaced on its own. When it suits you, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.** Settings → Updates shows whether yours is still on an older version.
+- Roll back by reinstalling 0.3.3 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.3.3 cannot read, and apps installed from the store stay.
+- **Measured on one Linux machine,** the time from a key to its picture with `cat`: 44 ms before and 26 ms now in the middle, and 66 ms before and 35 ms now for the slowest in a hundred. On a busy machine it is slower: 48 before and 28 now, 80 before and 54 now.
+- **Tested for this release:** the automatic tests on Linux and macOS, and an update from 0.3.3 with running apps and back again on both. With the installed service, an update from 0.2.19 and from 0.3.3 on Debian 13 and Ubuntu 24.04 (systemd 257 and 255), also after a reboot. Copying special file names with the `scp` of OpenSSH 8.2 to 10.5. `tuiui store install` really installed all 14 agents on Linux (x86_64 and arm64) and on an Apple-silicon Mac, without administrator rights. The store recipes that changed were really installed on Linux and macOS. **Not tested:** the other store recipes, an agent after signing in to it, a whole install as root, an Intel Mac beyond building it, CPU use on macOS and on small boards such as a Raspberry Pi, a run of several days, and the update button in Settings.
+
 ### Security
 - **A saved machine whose address starts with `-` is refused.** `ssh` read such an address as an option, and an option can start a program on your own machine. It could only get there through `~/.config/tuiui/systems.toml` or the "Add Remote" form. Now the form does not accept it, switching to it says so, and the file manager's `ssh` and `scp` no longer take it for an option. No real machine name starts with `-`, so nothing else changes. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
 
@@ -14,7 +27,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.
   - **What an install may do:** it runs the vendor's own installer, with your rights only. It cannot ask questions, gets no `sudo`, does not see the caller's other environment variables, ends after 15 minutes at the latest, and ends when the caller goes away. Only the ids of the built-in list are accepted, never a command.
   - **As root it refuses,** also under `sudo`. `--allow-root` allows it, for a machine or container whose only user is root: the installer then runs as root, and the two protections (no `sudo`, and on Linux no way to more rights) do nothing. Without it, tuiui does not start an installed agent as root to ask for its version either: `list` leaves the version out, as does `install` for an app that is already there.
-  - **It does not replace another program:** if the installer may write over one that is not a listed app, in its own folder or in `~/.local/bin`, the install is refused and names it. The same goes for a file there that cannot run, and for a link to nowhere, unless this app left it behind.
+  - **It does not replace another program:** if the installer may write over one that is not a listed app, in its own folder or in `~/.local/bin`, the install is refused and names it. The same goes for a file there that cannot run, and for a link to nowhere, unless an app of the list left it behind.
   - **The folder you stand in decides nothing:** empty and relative entries of `$PATH` are ignored when looking for these apps and when installing.
   - **npm packages** go to npm's own folder if you may write to it, else to `~/.local`, so a Node.js that came with the system needs no root.
   - **Limitations:** Linux and macOS. An installer may add a line to your shell's startup file, as it does when you run it by hand. `install` does not update an app that is already there. On macOS `sudo` is kept away by a stand-in that comes first on the search path, not by the system as on Linux.
@@ -33,6 +46,11 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Fixed
 - **New service files are read by systemd also if it is busy at first.** tuiui asked once, after the files were written, and never again; now it asks up to three times, and `~/tuiui-debug.log` says so if all of them failed. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
+- **The file manager copies files with special characters in their name between machines, also with an older `scp`.**
+  - **What was wrong:** `scp` before OpenSSH 9.0 (Ubuntu 22.04 and older, for example) passes the path on the other machine through the shell there. Names with spaces, quotes, parentheses and the like did not arrive.
+  - **Now:** such paths are copied over SFTP, which takes them as they are. Paths with plain names are copied as before. Nothing to set.
+  - **Limitations:** needs OpenSSH 8.7 or newer on this machine and SFTP on the other one (the default of its ssh server). With an older `scp` such a file is not copied, and `~/tuiui-debug.log` says that `scp` failed. A name with a backslash cannot be copied from another machine, nor, with OpenSSH 8.7 to 8.9 here, one that has square brackets and one of the other special characters.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
   - **What was wrong:** the launcher and the store looked only in the folders of `$PATH` and in `~/.local/bin`. opencode, Grok and Amp install into folders of their own and could be missing after the install. Kilo Code and the editor `kilo`, or the two different programs called `grok`, were listed for one another.
   - **Now:** for the 14 agents above tuiui also looks in the installer's own folder, and tells them apart by where the program really lies. If it cannot tell, it lists them as before.

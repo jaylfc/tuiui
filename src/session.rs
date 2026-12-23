@@ -5857,6 +5857,13 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 }
 
+/// A character that no shell gives a meaning inside an absolute path. `[` and
+/// `]` can at most name another file, and scp 8.7 to 8.9 does not find such a
+/// name over SFTP.
+fn plain_in_shell(c: char) -> bool {
+    c.is_alphanumeric() || "/._-+,@%=:~#[]".contains(c)
+}
+
 /// The arguments of the `scp` that copies `p` into the folder `cwd`. Each side
 /// is a target with its port, or `None` for this machine; `None` if both are.
 fn scp_args(
@@ -5881,6 +5888,12 @@ fn scp_args(
         }
         (None, None) => return None,
     };
+    // Over SFTP no shell on the remote side reads the path. scp has the option
+    // since OpenSSH 8.7 and does it by itself since 9.0; an older one stops there.
+    let special = |p: &std::path::Path| !p.to_string_lossy().chars().all(plain_in_shell);
+    if (source.is_some() && special(p)) || (dest.is_some() && special(cwd)) {
+        args.insert(0, "-s".into());
+    }
     // Neither place is an option.
     args.extend(["--".into(), from, to]);
     Some(args)
@@ -6285,6 +6298,29 @@ mod tests {
         assert_eq!(args(&evil, &plain).unwrap(), "-3 -r -- -oProxyCommand=x:/a/f pi@box:/b/");
         assert_eq!(args(&plain, &None).unwrap(), "-r -- pi@box:/a/f /b/");
         assert_eq!(args(&None, &None), None);
+    }
+
+    /// A remote path that a shell could read goes over SFTP; one on this side
+    /// never needs it, and plain names keep the command that every scp knows.
+    #[test]
+    fn scp_keeps_special_remote_names_away_from_the_shell() {
+        let here: FmBackend = None;
+        let box_: FmBackend = Some(("pi@box".to_string(), Some(2222)));
+        let nas: FmBackend = Some(("nas".to_string(), None));
+        let sftp = |s: &FmBackend, d: &FmBackend, p: &str, cwd: &str| {
+            scp_args(s.as_ref(), d.as_ref(), p.as_ref(), cwd.as_ref()).unwrap().contains(&"-s".to_string())
+        };
+        for bad in ["/a/$(id)", "/a/`id`", "/a/x;id", "/a/x|id", "/a/x&id", "/a/a b", "/a/it's", "/a/x\nid", "/a/[1] $(id)", "/a/x>y", "/a/\\x", "/a/\"x", "/a/*", "/a/{a,b}", "/a/!x"] {
+            assert!(sftp(&box_, &here, bad, "/b"), "{bad:?} read there");
+            assert!(sftp(&here, &box_, "/b", bad), "{bad:?} written there");
+            assert!(sftp(&nas, &box_, bad, "/b") && sftp(&nas, &box_, "/b", bad), "{bad:?} between two machines");
+            assert!(!sftp(&here, &box_, bad, "/b") && !sftp(&box_, &here, "/b", bad), "{bad:?} is on this side only");
+        }
+        for plain in ["/home/pi/My-file_1.2+3.tar.gz", "/a/Übung/日本", "/a/f~", "/a/C#/x=1,2@3%:", "/a/x[1].png"] {
+            assert!(!sftp(&box_, &here, plain, plain) && !sftp(&here, &box_, plain, plain), "{plain}");
+        }
+        let args = scp_args(box_.as_ref(), None, "/a/a b".as_ref(), "/c".as_ref()).unwrap();
+        assert_eq!(args, ["-s", "-r", "-P", "2222", "--", "pi@box:/a/a b", "/c/"]);
     }
 
     #[test]
