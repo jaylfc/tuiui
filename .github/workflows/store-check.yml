@@ -47,6 +47,21 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           cargo build --locked
+      # Root is refused before a download, and gets past that with the flag. The
+      # stand-in for curl only leaves a mark.
+      - name: Root has to insist
+        run: |
+          home="$(mktemp -d)"
+          mkdir "$home/bin"
+          printf '#!/bin/sh\ntouch "$HOME/asked"\nexit 7\n' > "$home/bin/curl"
+          chmod +x "$home/bin/curl"
+          as_root() { sudo env HOME="$home" PATH="$home/bin:/usr/bin:/bin" target/debug/tuiui store install devin --json "$@" || true; }
+          as_root | tee out
+          grep -q '"code":"root"' out
+          if [ -e "$home/asked" ]; then echo "it downloaded as root"; exit 1; fi
+          as_root --allow-root | tee out
+          grep -q '"code":"command_failed"' out
+          [ -e "$home/asked" ]
       # A runner is in effect an administrator. Most people are not: Node.js and
       # /usr/local belong to root, and sudo asks for a password nobody types.
       - name: Take the rights of an administrator away

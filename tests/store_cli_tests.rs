@@ -40,6 +40,24 @@ impl Home {
             .unwrap()
     }
 
+    /// The same as root, or `None` where this test cannot become it: a user
+    /// namespace, so nothing outside this home is at stake. The real root of
+    /// Linux and macOS is tried in store-check.yml.
+    fn as_root(&self, args: &[&str]) -> Option<Output> {
+        let root = |c: &str| Command::new("unshare").args(["-r", c]).stdin(Stdio::null()).output();
+        root("true").ok().filter(|o| o.status.success())?;
+        let o = Command::new("unshare")
+            .args(["-r", env!("CARGO_BIN_EXE_tuiui"), "--instance"])
+            .arg(self.0.join("inst"))
+            .args(args)
+            .env("HOME", &self.0)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.0.join("bin").display()))
+            .env_remove("XDG_DATA_HOME")
+            .stdin(Stdio::null())
+            .output();
+        Some(o.unwrap())
+    }
+
     fn list(&self, args: &[&str]) -> serde_json::Value {
         let o = self.tuiui(&[&["store", "list", "--json"], args].concat());
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -205,4 +223,104 @@ fn a_sign_in_at_the_end_of_an_installer_is_not_a_failure() {
     std::fs::write(h.0.join("vendor"), amp).unwrap();
     let (e, code) = h.install("amp-code");
     assert_eq!((e["error"]["code"].as_str(), code), (Some("command_failed"), 1), "{e}");
+}
+
+fn last(o: &Output) -> serde_json::Value {
+    serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap()
+}
+
+/// Root is refused before anything is downloaded, unless the caller insists.
+#[test]
+fn root_is_refused_unless_allowed() {
+    let h = Home::new("root");
+    h.program("bin/curl", "echo x > \"$HOME/asked\"; exit 7");
+    let Some(o) = h.as_root(&["store", "install", "devin", "--json"]) else {
+        return eprintln!("skipped: no user namespaces here");
+    };
+    assert_eq!((last(&o)["error"]["code"].as_str(), o.status.code()), (Some("root"), Some(1)));
+    assert!(!h.0.join("asked").exists());
+
+    let devin = |args: &[&str]| {
+        let l = last(&h.as_root(&[&["store", "list", "--json"], args].concat()).unwrap());
+        let a = app(&l, "devin");
+        (a["installable"].as_bool().unwrap(), a["why_not"].as_str().unwrap_or("").to_string())
+    };
+    let (can, why) = devin(&[]);
+    assert!(!can && why.contains("--allow-root"), "{why}");
+    assert_eq!(devin(&["--allow-root"]), (true, String::new()));
+
+    let o = h.as_root(&["store", "install", "devin", "--json", "--allow-root"]).unwrap();
+    assert_eq!(last(&o)["error"]["code"], "command_failed");
+    assert!(h.0.join("asked").exists());
+}
+
+/// A program the installer would write over is left alone; one of the same name
+/// elsewhere does not matter.
+#[test]
+fn another_program_is_not_replaced() {
+    let h = Home::new("other");
+    std::os::unix::fs::symlink("/bin/bash", h.0.join("bin/bash")).unwrap();
+    h.program("bin/curl", "echo x > \"$HOME/asked\"; exit 7");
+    h.program("bin/grok", "echo elsewhere");
+    let (e, _) = h.install("grok-build");
+    assert_eq!(e["error"]["code"], "command_failed", "{e}");
+    assert!(h.0.join("asked").exists());
+    std::fs::remove_file(h.0.join("asked")).unwrap();
+
+    for at in [".grok/bin/grok", ".local/bin/grok"] {
+        let other = h.program(at, "echo mine");
+        let (e, code) = h.install("grok-build");
+        assert_eq!((e["error"]["code"].as_str(), code), (Some("other_program"), 1), "{e}");
+        assert!(e["error"]["text"].as_str().unwrap().contains(other.to_str().unwrap()), "{e}");
+        assert_eq!(app(&h.list(&[]), "grok-build")["installable"], false);
+        assert!(!h.0.join("asked").exists());
+        std::fs::remove_file(other).unwrap();
+    }
+}
+
+/// Empty and relative entries of `$PATH` name the caller's current folder. No
+/// program from there is found or run, also not by what the installer starts.
+#[test]
+fn the_current_folder_decides_nothing() {
+    let h = Home::new("relative");
+    for p in ["curl", "bash", "npm", "node", "codex"] {
+        h.program(&format!("here/{p}"), "echo x > \"$HOME/was-run\"");
+        h.program(&format!("here/sub/{p}"), "echo x > \"$HOME/was-run\"");
+    }
+    let run = |path: String, args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_tuiui"))
+            .arg("--instance")
+            .arg(h.0.join("inst"))
+            .args(args)
+            .current_dir(h.0.join("here"))
+            .env("HOME", &h.0)
+            .env("PATH", path)
+            .env("TMPDIR", ".")
+            .env_remove("XDG_DATA_HOME")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        last(&o)
+    };
+    let l = run("::.:sub".into(), &["store", "list", "--json"]);
+    assert_eq!(app(&l, "codex")["installed"], false);
+    assert_eq!(app(&l, "codex")["why_not"], "needs Node.js with npm");
+    assert_eq!(app(&l, "devin")["why_not"], "needs curl");
+
+    // The installer's own search path.
+    std::os::unix::fs::symlink("/bin/bash", h.0.join("bin/bash")).unwrap();
+    std::os::unix::fs::symlink("/bin/cat", h.0.join("bin/cat")).unwrap();
+    h.program("bin/curl", "while [ \"$1\" != -o ]; do shift; done; printf 'echo \"$PATH\" > \"$HOME/path\"' > \"$2\"");
+    let e = run(format!(":.:sub:{}", h.0.join("bin").display()), &["store", "install", "devin", "--json"]);
+    assert_eq!(e["error"]["code"], "not_found_after", "{e}");
+    let path = std::fs::read_to_string(h.0.join("path")).unwrap();
+    assert!(path.trim().split(':').all(|d| d.starts_with('/')), "{path}");
+
+    // npm is a script that looks for `node` itself, before the installer runs.
+    h.program("bin/node", "echo v22.19.0");
+    std::fs::write(h.0.join("bin/npm"), "#!/usr/bin/env node\n").unwrap();
+    std::fs::set_permissions(h.0.join("bin/npm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = run(format!(":.:sub:{}", h.0.join("bin").display()), &["store", "install", "codex", "--json"]);
+    assert_eq!(e["error"]["code"], "not_found_after", "{e}");
+    assert!(!h.0.join("was-run").exists());
 }

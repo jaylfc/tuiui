@@ -162,7 +162,11 @@ tuiui store install codex      # runs the vendor's installer, asks nothing, need
 
 With `--json`, `list` prints one object: `{"schema":1,"os":"linux","apps":[...]}`, each app with `id` (never changes), `name`, `program`, `category`, `installed`, `path`, `version`, `installable` and `why_not`. `installed` is `null` if a program of that name is there but is not proven to be this app: do not start it. `path` is what to start; it need not be on `$PATH`.
 
-`install <id> --json` prints one object per line: `start` with the command, `output` with a `text`, `alive` when the installer is silent, and `end` with `result` (`installed`, `already` or `failed`), `path`, `version` and `error` (`code` is `unknown_id`, `not_installable`, `busy`, `timeout`, `command_failed` or `not_found_after`; `text` says it in words). Ignore events and fields you do not know. Exit code: 0 installed or already there, 1 failed, 2 wrong call. An install ends after 15 minutes, or when its reader goes away.
+`install <id> --json` prints one object per line: `start` with the command, `output` with a `text`, `alive` when the installer is silent, and `end` with `result` (`installed`, `already` or `failed`), `path`, `version` and `error` (`code` is `unknown_id`, `not_installable`, `busy`, `timeout`, `command_failed`, `not_found_after`, `root` or `other_program`; `text` says it in words). Ignore events and fields you do not know. Exit code: 0 installed or already there, 1 failed, 2 wrong call. An install ends after 15 minutes, or when its reader goes away.
+
+- **As root** `install` refuses with `root`, also under `sudo`: the vendor's installer would run as root and could leave files of root in your home folder. `--allow-root` allows it, for a machine or container whose only user is root. The installer then runs as root, and the two protections against it (no `sudo`, and on Linux no way to more rights) do nothing. `list` works as root; give it `--allow-root` too to see what else is missing.
+- **Another program is not replaced.** If the installer would write over a program that is not one of the listed apps, in its own folder or in `~/.local/bin`, `install` refuses with `other_program` and names it. One of the same name elsewhere does not matter.
+- **Only whole paths of `$PATH` count.** Empty and relative entries are ignored, so the folder you stand in decides nothing.
 
 ### Scripting
 

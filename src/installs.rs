@@ -29,9 +29,13 @@ pub struct Install {
     /// Names its program goes by, the usual one first.
     pub programs: Vec<String>,
     /// Folders below the home folder where the installer puts it, searched in
-    /// addition to [`crate::system::exec_search_dirs`].
+    /// addition to [`search_dirs`].
     #[serde(default)]
     pub dirs: Vec<String>,
+    /// Other names its installer takes in those folders and in `~/.local/bin`,
+    /// whoever has them.
+    #[serde(default)]
+    pub replaces: Vec<String>,
     /// The program is the right one if its real path (links followed) contains
     /// one of these. It is never run to find out.
     pub proof: Vec<String>,
@@ -79,11 +83,33 @@ pub fn first_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|p| is_program(p))
 }
 
+/// The folders of [`crate::system::exec_search_dirs`] that do not depend on
+/// where the caller stands: an empty or relative entry of `$PATH` would let the
+/// current folder decide which program runs.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = crate::system::exec_search_dirs();
+    dirs.retain(|d| d.is_absolute());
+    dirs
+}
+
+/// The home folder, if it is set to a whole path.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())
+}
+
 impl Install {
     /// Look for the program on this machine.
     pub fn find(&self) -> Found {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        self.find_in(&crate::system::exec_search_dirs(), home.as_deref())
+        self.find_in(&search_dirs(), home().as_deref())
+    }
+
+    /// Another program that the installer would replace: one it writes over in
+    /// its own folders or in `~/.local/bin`, and that no app of the list owns.
+    pub fn in_the_way(&self, home: &Path) -> Option<PathBuf> {
+        let dirs = self.dirs.iter().map(String::as_str).chain([".local/bin"]);
+        let names = || self.programs.iter().chain(&self.replaces);
+        dirs.flat_map(|d| names().map(move |n| home.join(d).join(n)))
+            .find(|p| is_program(p) && !all().iter().any(|a| a.proves(p)))
     }
 
     /// Look for it in `dirs`, then in its own folders below `home`. The first
@@ -196,6 +222,29 @@ mod tests {
         let real = d.program(".grok/downloads/grok-1.0.0");
         d.link(&real, ".grok/bin/grok");
         assert_eq!(grok.find_in(&[], Some(&d.0)), Found::Proven(at));
+    }
+
+    /// Only what the installer would write over is in the way.
+    #[test]
+    fn a_program_the_installer_would_replace_is_in_the_way() {
+        let d = Dir::new("way");
+        let (grok, cursor, kilo) = (by_id("grok-build").unwrap(), by_id("cursor-cli").unwrap(), by_id("kilo-code").unwrap());
+        d.program("usr/bin/kilo");
+        assert_eq!(kilo.in_the_way(&d.0), None);
+        let other = d.program(".local/bin/kilo");
+        assert_eq!(kilo.in_the_way(&d.0), Some(other));
+        assert_eq!(grok.in_the_way(&d.0), None);
+        let other = d.program(".grok/bin/grok");
+        assert_eq!(grok.in_the_way(&d.0), Some(other.clone()));
+        std::fs::remove_file(&other).unwrap();
+        // Both link a second name, `agent`. Each other's may go, a third one not.
+        let agent = d.program(".local/bin/agent");
+        assert_eq!(cursor.in_the_way(&d.0), Some(agent.clone()));
+        assert_eq!(grok.in_the_way(&d.0), Some(agent.clone()));
+        std::fs::remove_file(&agent).unwrap();
+        let real = d.program(".local/share/cursor-agent/versions/1/cursor-agent");
+        d.link(&real, ".local/bin/agent");
+        assert_eq!(grok.in_the_way(&d.0), None);
     }
 
     #[test]

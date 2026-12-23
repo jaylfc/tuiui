@@ -1,5 +1,5 @@
 //! Installs an app of [`crate::installs`] with nobody watching: no terminal, no
-//! questions, no root. Used by `tuiui store install`, which another program may
+//! questions, no way to root. Used by `tuiui store install`, which another program may
 //! call from far away, so what may run is fixed here and in `installs.json`.
 //!
 //! The vendor's installer runs
@@ -77,7 +77,8 @@ pub struct Work(PathBuf);
 impl Work {
     pub fn new() -> std::io::Result<Work> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let mut name = std::env::temp_dir().join("tuiui-install-XXXXXX").as_os_str().as_bytes().to_vec();
+        // Whole, also if `$TMPDIR` is not: the installer runs in another folder.
+        let mut name = std::path::absolute(std::env::temp_dir())?.join("tuiui-install-XXXXXX").as_os_str().as_bytes().to_vec();
         name.push(0);
         // SAFETY: `name` ends in a zero byte and outlives the call, which only
         // replaces the six X in it.
@@ -119,6 +120,13 @@ fn writable(path: &Path) -> bool {
 fn node_version(s: &str) -> Option<[u32; 2]> {
     let mut n = s.trim().trim_start_matches('v').split('.').map(|p| p.parse().ok());
     Some([n.next()??, n.next()??])
+}
+
+/// Whether we run with root's rights. The installer would have them too, and the
+/// protections above would mean nothing.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// Why `app` cannot be installed here, or `None`.
@@ -558,7 +566,7 @@ mod tests {
     /// entry's arguments, each one a word of its own.
     #[test]
     fn a_script_is_fetched_whole_then_run() {
-        let dirs = crate::system::exec_search_dirs();
+        let dirs = crate::installs::search_dirs();
         let work = Work::new().unwrap();
         let app = crate::installs::by_id("hermes").unwrap();
         let s = steps(app, &dirs, Path::new("/home/x"), &work).unwrap();
