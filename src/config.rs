@@ -274,6 +274,11 @@ impl Config {
     /// Where the config file is, whether or not it exists: `None` only without
     /// a home directory.
     pub fn path() -> Option<std::path::PathBuf> {
+        // The unit tests run in one process, with the environment of whoever
+        // runs them: they must not write into that person's settings.
+        if cfg!(test) {
+            return Some(std::env::temp_dir().join(format!("tuiui-unit-{}", std::process::id())).join("config.toml"));
+        }
         config_file_path(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir())
     }
 

@@ -210,6 +210,16 @@ pub fn exec_search_dirs() -> Vec<std::path::PathBuf> {
 /// **only** sanctioned way to shell out — it keeps a hung tool from freezing
 /// any caller (the poller or a control dispatch).
 pub fn run_capped(program: &str, args: &[&str], secs: u64) -> Option<String> {
+    String::from_utf8(run_capped_bytes(program, args, secs)?).ok()
+}
+
+/// [`run_capped`] for output that may hold text in another encoding, such as
+/// the greeting of a login: what is not UTF-8 is replaced.
+pub fn run_capped_lossy(program: &str, args: &[&str], secs: u64) -> Option<String> {
+    run_capped_bytes(program, args, secs).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn run_capped_bytes(program: &str, args: &[&str], secs: u64) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let mut child = Command::new(program)
@@ -227,7 +237,7 @@ pub fn run_capped(program: &str, args: &[&str], secs: u64) -> Option<String> {
                 if !status.success() {
                     return None;
                 }
-                return String::from_utf8(out.stdout).ok();
+                return Some(out.stdout);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {

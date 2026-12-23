@@ -3,6 +3,8 @@
 //! apps stay reachable. Runs the real binary against a private HOME /
 //! XDG_RUNTIME_DIR / USER.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -83,7 +85,7 @@ impl Env {
             assert!(Instant::now() < deadline, "the daemon sockets were not re-bound");
             std::thread::sleep(Duration::from_millis(100));
         }
-        let o = self.run(&["kill"]);
+        let o = common::stop(&["kill"], |a| self.run(a));
         assert!(o.status.success(), "kill: {o:?}");
         while alive(pid) {
             assert!(Instant::now() < deadline, "app {pid} survived `tuiui kill`");
@@ -97,7 +99,7 @@ impl Drop for Env {
         // A failed rebind test may have left the root read-only; make it
         // removable before `kill` and the cleanup.
         chmod(&self.root, 0o700);
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
         std::thread::sleep(Duration::from_millis(300));
         // If a test failed because the sockets are gone, `kill` reached nobody.
         // Match the whole command line with this test's own instance dir.
