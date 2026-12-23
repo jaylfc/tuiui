@@ -88,7 +88,7 @@
   "verified": true
  },
  "BrogueCE": {
-  "install": "git clone https://github.com/BrogueCE/BrogueCE.git && cd BrogueCE && make bin/brogue",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/BrogueCE/BrogueCE . && make TERMINAL=YES GRAPHICS=NO bin/brogue && mkdir -p ~/.local/bin && cp bin/brogue ~/.local/bin/brogue",
   "method": "source",
   "os": [
    "macos",
@@ -896,12 +896,11 @@
   "verified": true
  },
  "SuperChat": {
-  "install": "curl -fsSL https://raw.githubusercontent.com/serialexp/superchat/main/install.sh | sh",
+  "install": "cd \"$(mktemp -d)\" && curl -fsSL -o superchat \"https://github.com/serialexp/superchat/releases/latest/download/superchat-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')\" && chmod +x superchat && mkdir -p ~/.local/bin && mv superchat ~/.local/bin/superchat",
   "method": "script",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -1403,7 +1402,7 @@
   "verified": true
  },
  "bluetuith": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/bluetuith-org/bluetuith . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/bluetuith .",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 --branch v0.2.7 https://github.com/bluetuith-org/bluetuith . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/bluetuith .",
   "method": "go",
   "os": [
    "macos",
