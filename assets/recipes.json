@@ -5411,7 +5411,7 @@
   "verified": true
  },
  "twitch-tui": {
-  "install": "cargo install twitch-tui",
+  "install": "PKG_CONFIG=\"$(ls /usr/bin/pkg-config 2>/dev/null || echo pkg-config)\" cargo install twitch-tui",
   "method": "cargo",
   "os": [
    "macos",
