@@ -35,6 +35,12 @@ carry user-visible feature work and the occasional breaking config change.
   - **How:** nothing to set. `tuiui start` opens it again and starts the count over; now it also does so without a saved seat, while the desktop runs. After `tuiui kill` or `systemctl --user stop tuiui-apphost` it stays off as before.
   - **Upgrade:** `tuiui reload` is enough. **Rollback:** reinstall the previous version and `tuiui reload`.
   - **Limitations:** the limit counts only where systemd runs the app server. On macOS, or without the service, the desktop starts the next one each time, as before.
+- **Where taOS is installed, saved seats open by themselves only after a planned restart.**
+  - **Why:** `tuiui-seats.service` opened every saved seat at each start of the machine or container, also right after a crash that one of them may have caused.
+  - **What:** the service asks taOS first. After a planned restart the seats open. After a crash, or if taOS does not answer within 60 seconds, they stay closed. The desktop runs in any case. A notice, the log and the new field `seats_closed` in `tuiui ps --json` say why. **Without taOS nothing changes.**
+  - **How:** nothing to set. `tuiui start` opens all of them, `tuiui seat start NAME` one.
+  - **Upgrade:** it counts from the next start of the machine. **Rollback:** reinstall the previous version; the count of recent crashes of each seat then starts over.
+  - **Limitations:** it needs a user systemd. In a container without one, the seats open when you log in, as before.
 - **`tuiui kill` and `kill-app` say "stopped" only when it is true.** They wait until the processes are gone, 10 seconds at most. If something still runs then, they name it and exit with 1; with `--json` the answer is `"stopped":false,"reason":"still running"`.
 - **A typed letter shows up sooner, and the desktop rests while nothing happens.**
   - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
@@ -55,6 +61,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ### Fixed
+- **A crashed seat no longer opens by itself after `tuiui kill` or a restart of the machine.** If it was waiting to be started again when the desktop ended, the next desktop opened it, even if you had not asked for your seats. Now `tuiui start` or `tuiui seat start NAME` opens it; `tuiui reload` keeps the wait as before.
 - **Only what you confirmed is stopped.** If a seat or an app became another process between the question and your yes, `seat stop`, `kill-app` and `restart` ended the new one unasked. Now they ask again and show it.
 - **`tuiui service uninstall` asks about the app server that the service really runs,** also when it was installed from a shell with another `XDG_RUNTIME_DIR`. If that one cannot be reached, it asks and says so.
 - **`tuiui seat stop` switches the seat off even if the app server does not answer.** Since 0.4.1 it only reported the error, and the seat opened again at the next start. It still reports the error, with exit code 1, and says what it did.

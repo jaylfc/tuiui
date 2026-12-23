@@ -377,6 +377,14 @@ If a seat cannot be started, `tuiui-seats.service` shows as failed
 (`systemctl --user status tuiui-seats.service` names the seat); the daemon and the other
 seats keep running.
 
+On a machine or in a container that **taOS** looks after, `tuiui-seats.service` first asks
+whether it may open your saved seats: after a planned restart they open, after a crash they
+stay closed. If no answer comes within 60 seconds they stay closed too. The desktop runs in
+any case, and a notice, `tuiui ps --json` (`seats_closed`) and
+`journalctl --user -u tuiui-seats` say why. `tuiui start` opens them all, `tuiui seat start
+NAME` one of them; a command you type never waits for taOS. Without taOS nobody is asked.
+Without a user systemd nothing asks either: the seats open when you log in.
+
 If the apphost crashes, the service starts it again after 2 s, and the desktop connects to
 it and opens the saved seats that were running. On systemd, a program that runs out of
 memory ends alone: the units set `OOMPolicy=continue`, so the apphost and the other
@@ -388,7 +396,8 @@ An app server from 0.4.1 or older still ends on any stop message, also one that 
 confirmed. On systemd the desktop then starts it again and opens the saved seats that were
 running. After three times within 10 minutes it stays off, and a notice and `tuiui ps` say
 so: something keeps sending stops, and `~/tuiui-debug.log` may show what. `tuiui start` opens
-it again.
+it again. This limit is for Linux with systemd only: on macOS, or without the service, the
+desktop starts the next one each time.
 
 The installer bakes your current `PATH`/`HOME`/`SHELL`/`LANG` into the service so it
 can find and launch your apps, and `USER`/`TMPDIR`/`XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`
@@ -411,8 +420,9 @@ updates: they run in the separate apphost process, not the UI you attach to.
 They do not survive the apphost stopping or the host rebooting. After a reboot,
 `tuiui start` opens your [saved seats](#saved-seats) again, and
 [`tuiui service install`](#run-tuiui-as-a-service) makes that happen by itself;
-`tuiui service status` says whether that is at boot or at login. Apps you did
-not save as a seat do not come back.
+`tuiui service status` says whether that is at boot or at login. Where taOS is
+installed it may keep the seats closed after a crash of the machine; `tuiui start`
+opens them. Apps you did not save as a seat do not come back.
 
 Agent CLIs resume their own sessions: `tuiui ps --json` reports each Claude
 app's session id in its `claude` field, so a saved seat can carry on where it

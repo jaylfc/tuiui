@@ -210,6 +210,8 @@ Lifecycle:
 - `AskShutdown`: open the Shut Down dialog on screen (`Ctrl+Space` then `Q`),
   with Cancel selected. While it is open, `ConfirmCloseYes` carries out the
   selected button and `ConfirmCloseNo` cancels.
+- `SeatsClosed`: the saved seats stay closed after this start of the machine; show
+  the reason kept in the instance directory. `tuiui-seats.service` sends it.
 - `Reload`: restart the frontend only, keeping the apphost and apps alive.
 
 ## 6. Takeover
@@ -452,7 +454,8 @@ except `tuiui view`, which renders full-screen in the current one.
   saved seat of this instance that has no live app with its launch name, after
   the stdout line and with progress on stderr. Exit 1 if one could not be
   started; the daemon and the other seats are up. An unreadable `seats.toml` is
-  exit 1 before anything is started.
+  exit 1 before anything is started. Run by `tuiui-seats.service`, it may leave
+  the seats closed, with exit 0 (see "Saved seats after a start of the machine").
 - `tuiui seat add <name> [--cwd DIR] [--max] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] -- <cmd> [args...]`,
   `seat list [--json]`, `seat remove <name>`, `seat start <name>|--all`,
   `seat stop [--confirm CODE] [--json] <name>|--all`: saved seats, kept in `seats.toml` beside
@@ -605,6 +608,25 @@ Then `off` is true and none is started: `tuiui ps` exits 1 and says so on
 stderr. Opening an app starts one but keeps the count; `tuiui start` removes the
 file.
 
+**Saved seats after a start of the machine.** Only the `tuiui start` that
+`tuiui-seats.service` runs asks, and only if `/etc/taos/asks-before-seats`
+exists. The answer is the file `/run/taos/tuiui-seats`, two lines:
+
+    boot=<boot id>:<start time of process 1>
+    seats=open|wait
+
+The boot id is `/proc/sys/kernel/random/boot_id`, the start time is field 22 of
+`/proc/1/stat`, both as seen inside the machine or container that tuiui runs in.
+The file and its folder must belong to root and be writable for nobody else, and
+neither may be a link. Write it under another name and rename it. An answer that
+fails any of this, or is for another start, counts as none, and tuiui looks again
+every 0.5 s. `open` opens the seats. `wait`, or no answer within 60 s, leaves them
+closed: the daemon runs, and the reason is in the file `seats-closed` in the
+instance directory (`{"start":..,"why":LINE}`), in the log, in a notice and in
+`tuiui ps --json` as `"seats_closed"`, a line of text or null. It is null again
+after `tuiui start` has opened the seats and after the next start of the machine;
+`tuiui seat start` leaves it. `ps --watch` does not carry it.
+
 **Help and mistakes.** `--help` or `-h` after any command prints how to use it
 and never runs it. In `launch`, `seat add` and `restart`, what follows the
 program or `--` belongs to that program. An unknown flag or a word too many is
@@ -638,7 +660,7 @@ Exit codes: 0 success; 1 failure (no daemon or apphost running, timeout or a
 busy pre-v3 apphost, unknown app id), with exactly one line on stderr; 2 usage
 error or a missing terminal; 6 nothing was stopped, because nobody confirmed it
 (see "Confirming a stop").
-`tuiui ps --json` prints `{"proto":N,"instance":DIR,"apps":[...]}`, where
+`tuiui ps --json` prints `{"proto":N,"instance":DIR,"seats_closed":LINE|null,"apps":[...]}`, where
 `instance` is this instance's socket directory (the same path its daemon and
 apphost carry on argv as `--instance <dir>`, and the value `tuiui --instance
 <dir> <command>` takes to reach exactly this instance). Besides the existing keys
