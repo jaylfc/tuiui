@@ -29,6 +29,11 @@ const PACE: Duration = Duration::from_millis(16);
 /// writes, and the first alone would be a torn or empty picture.
 const SETTLE: Duration = Duration::from_millis(2);
 
+/// When to look after a change that is noticed `now`.
+fn look_at(now: Instant, last_look: Option<Instant>) -> Instant {
+    last_look.map_or(now, |at| at + PACE).max(now + SETTLE)
+}
+
 /// The app table every frontend connection shares.
 pub type SharedHost = Arc<Mutex<LocalAppHost>>;
 
@@ -350,7 +355,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
 
         let now = Instant::now();
         if due.is_none() && waiter.is_set() {
-            due = Some(last_look.map_or(now, |at| at + PACE).max(now + SETTLE));
+            due = Some(look_at(now, last_look));
         }
         if due.is_some_and(|at| at <= now) || fallback <= now {
             due = None;
@@ -935,11 +940,9 @@ mod tests {
 
     #[test]
     fn an_app_removed_by_someone_else_wakes_the_connection() {
-        let (served, peer, id) = Served::ready("echo ready; exec sleep 60");
-        let mut host = lock(&served.host);
-        host.kill(id);
-        host.remove(id);
-        drop(host);
+        let (served, peer, id) = Served::ready("trap '' HUP; echo ready; exec sleep 8");
+        // Without a kill, so that only the removal can have woken it.
+        lock(&served.host).remove(id);
         peer.sees("that it is gone", |e| matches!(e, HostEvt::Gone { app, .. } if *app == id.0));
     }
 
@@ -966,6 +969,14 @@ mod tests {
         let (mut served, peer, _id) = Served::ready("echo ready; exec sleep 60");
         peer.stream.shutdown(std::net::Shutdown::Both).unwrap();
         served.threads_end();
+    }
+
+    #[test]
+    fn a_change_is_looked_at_soon_but_not_at_once() {
+        let now = Instant::now();
+        assert_eq!(look_at(now, None), now + SETTLE);
+        assert_eq!(look_at(now, now.checked_sub(PACE * 9)), now + SETTLE, "a key after a pause must not wait for a step");
+        assert_eq!(look_at(now, Some(now)), now + PACE, "a flood");
     }
 
     /// Nothing happens: no look. A flood: no more looks than frames can be shown.

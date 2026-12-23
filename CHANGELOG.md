@@ -7,13 +7,13 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Changed
-- **The app server uses far less CPU for apps that do nothing.**
-  - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed.
-  - **What:** it copies a screen only after a change in that app: output, a new size, scrolling, title, cursor or an image. `tuiui ps` no longer copies screens to learn their size.
+- **The app server rests while your apps do nothing, and passes on what they show sooner.**
+  - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A typed letter waited for the next of these steps.
+  - **What:** it sleeps until an app or you do something, then sends only the apps that changed, 2 ms after the first change and at most about 60 times a second. A key goes to the app at once. `tuiui ps` no longer copies screens to learn their size.
   - **How:** nothing to set.
   - **Upgrade:** this lives in the app server, and an update never ends your apps. A running app server of 0.3.1 or newer is replaced on its own once no app runs in it; until then it works as before. To have it at once, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.**
   - **Rollback:** reinstall the previous version; nothing is stored.
-  - **Limitations:** it still looks 60 times a second whether something changed; that look is now cheap.
+  - **Limitations:** the desktop itself still works in steps of 16 ms, so a typed letter still waits for those.
 - **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`. Limitations: the app server still looks at every app 60 times a second; that is a separate change.
 
 ### Fixed
