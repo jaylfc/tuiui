@@ -583,7 +583,9 @@ to end means no question. After a confirmed stop, `kill`, `kill-app` and `seat
 stop` wait until the processes are gone, 10 s at most, and print a line with
 `"stopped":true` for `--json`; `restart` prints what is described above. If a
 process still runs, `kill` and `kill-app` exit 1, with `--json`:
-`{"stopped":false,"reason":"still running",..}`.
+`{"stopped":false,"reason":"still running",..}`. For `kill` that also holds while
+either socket still answers (`"answering"` names whose): a server whose pid or
+start time cannot be read is in no note, so it refuses the stop.
 
 **The note of a confirmed stop.** The daemon and the apphost carry out
 `Shutdown` only if the file `stop-confirmed` in the instance directory names
