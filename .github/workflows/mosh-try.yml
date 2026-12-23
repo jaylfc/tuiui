@@ -1,0 +1,28 @@
+name: mosh-try
+on:
+  push:
+    branches: ["try/mosh-lines"]
+permissions:
+  contents: read
+jobs:
+  lines:
+    name: ${{ matrix.os }} ${{ matrix.udp }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, udp: open }
+          - { os: ubuntu-24.04, udp: DROP }
+          - { os: ubuntu-24.04, udp: REJECT }
+          - { os: macos-latest, udp: open }
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy mosh openssh-server
+      - if: runner.os == 'macOS'
+        run: brew install mosh
+      - if: matrix.udp != 'open'
+        run: sudo iptables -I INPUT -p udp --dport 60000:61000 -j ${{ matrix.udp }}
+      - run: python3 scripts/try/mosh_lines.py ${{ matrix.udp != 'open' && 'blocked' || '' }}
