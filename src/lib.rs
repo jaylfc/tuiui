@@ -11,6 +11,7 @@ pub mod sendargs;
 pub mod sendkeys;
 pub mod ptyhost;
 pub mod apphost;
+pub mod atstart;
 pub mod comeback;
 pub mod window;
 pub mod wm;

@@ -438,9 +438,14 @@ pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
         if let Some(line) = elsewhere(known, &scope).filter(|_| scope.is_default()) {
             note(&line);
         }
+        tuiui::atstart::forget(scope.dir());
         return Ok(true);
     }
     need_host()?;
+    // Only the service asks. A person who types `tuiui start` wants them open.
+    let closed = if crate::run_by_seats_unit() { tuiui::atstart::ask(&tuiui::atstart::Place::of_taos(), tuiui::atstart::LIMIT) } else { None };
+    // Held before the reason is kept or removed: a person may have opened the
+    // seats while the service waited for the answer.
     let _turn = take_turn()?;
     let pause = Duration::from_secs(tuiui::config::Config::load().seat_stagger_secs);
     let mut tried: HashSet<String> = HashSet::new();
@@ -453,6 +458,15 @@ pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
         let mut due = all.seats.into_iter().filter(|s| scope.owns(s) && s.enabled && !tried.contains(&s.name));
         Ok(due.find(|s| live_ids(&apps, &s.name).is_empty()))
     };
+    if let Some(why) = closed {
+        if next(&tried)?.is_some() {
+            note(&why);
+            tuiui::atstart::keep(scope.dir(), &why).map_err(|e| e.to_string())?;
+            let _ = crate::send_control(&tuiui::session::ClientMsg::SeatsClosed);
+        }
+        return Ok(true);
+    }
+    tuiui::atstart::forget(scope.dir());
     loop {
         if next(&tried)?.is_none() {
             return Ok(ok);

@@ -112,6 +112,9 @@ pub struct PsList {
     /// The socket dir this `ps` talks to (`$XDG_RUNTIME_DIR/tuiui-<user>`),
     /// so scripts can match an instance's processes for cleanup.
     pub instance: PathBuf,
+    /// Why the saved seats were not opened after this start of the machine
+    /// ([`crate::atstart`]), or null.
+    pub seats_closed: Option<String>,
     pub apps: Vec<PsRow>,
 }
 
@@ -420,11 +423,13 @@ mod tests {
         let doc = PsList {
             proto: 3,
             instance: PathBuf::from("/run/user/1000/tuiui-jay"),
+            seats_closed: None,
             apps: rows(&[entry(1, "sh", "", None)], |_| Seen::default()),
         };
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["proto"], 3);
         assert_eq!(v["instance"], "/run/user/1000/tuiui-jay");
         assert!(v["apps"].is_array());
+        assert!(v.as_object().unwrap().get("seats_closed").unwrap().is_null());
     }
 }

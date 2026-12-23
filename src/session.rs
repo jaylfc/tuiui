@@ -491,6 +491,9 @@ pub enum ClientMsg {
     /// it for itself; it never comes over a socket.
     #[serde(skip)]
     StopRefused(String),
+    /// The saved seats stay closed after this start of the machine; the reason
+    /// is in the instance folder ([`crate::atstart`]).
+    SeatsClosed,
     /// Restart the frontend only, keeping the apphost (and apps) alive.
     Reload,
     /// Detach the currently attached client (apps keep running). Sent on the
@@ -3330,6 +3333,12 @@ or a remote-side error — its authorized_keys was left untouched)",
                 let time = crate::poller::local_time();
                 self.tray.notify(0, said, time);
                 self.changed = true;
+            }
+            ClientMsg::SeatsClosed => {
+                if let Some(why) = crate::atstart::reason(&crate::protocol::socket_dir()) {
+                    self.tray.notify(0, why, crate::poller::local_time());
+                    self.changed = true;
+                }
             }
             // A stop with a note never gets here, see `stop_confirmed`.
             ClientMsg::Shutdown | ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
