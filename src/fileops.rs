@@ -324,8 +324,8 @@ impl SshFs {
         if let Some(p) = port.as_deref() {
             args.extend(["-p", p]);
         }
-        args.push(&self.target);
-        args.push(cmd);
+        // A target that starts with `-` is not an option.
+        args.extend(["--", &self.target, cmd]);
         let out = crate::system::run_capped("ssh", &args, secs);
         if out.is_none() {
             crate::dbg_log(&format!("sshfs {}: FAILED: {}", self.target, cmd));
