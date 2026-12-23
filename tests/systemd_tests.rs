@@ -151,6 +151,9 @@ fn an_app_server_of_0_4_1_comes_back_after_a_stop_nobody_confirmed() {
     assert!(o.status.code() == Some(1) && said.contains(tuiui::comeback::STAYS_OFF), "{o:?}");
     a.ok(&["start"]);
     assert!(a.server().is_some(), "`tuiui start` without a saved seat");
+    // Shown by the desktop, so it has found this app server: one that ends before
+    // that is not missed by it.
+    a.ok(&["launch", "--name", "seen", "sleep", "300"]);
     a.stop_unasked();
     a.until("the count did not start over", || a.server().is_some());
 
