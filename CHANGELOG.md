@@ -34,7 +34,8 @@ Upgrade notes:
 
 ### Fixed
 - **`--help` after a command no longer runs it.** `tuiui kill --help` ended the desktop with all its apps and `tuiui reload --help` reloaded it. In all earlier versions.
-- **The button `Enter` presses is the bright one** in the close, Exit, Restart and Shut Down dialogs. In the close dialog it was the darkest of the three, so another button looked selected.
+- **Restart app server in Settings → Updates asks first.** One `Enter` on that row closed every app. The dialog, which also opens after an update that needs the restart, can now be answered from the keyboard: **Keep apps** is selected, `←`/`→` or `Tab` and `Enter` choose.
+- **The button `Enter` presses is the bright one** in the close, Exit, Restart, Shut Down and app server dialogs. In the close dialog it was the darkest of the three, so another button looked selected.
 
 ## [0.4.0] - 2026-12-23
 

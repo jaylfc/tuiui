@@ -613,6 +613,9 @@ pub struct SessionCore {
     /// the user's apps) is needed for everything to work. The dialog gives
     /// them a chance to save work first.
     compat_dialog: bool,
+    /// Its "Restart app server" button is selected. Off when it opens: Enter
+    /// alone keeps the apps.
+    compat_yes: bool,
     /// Set once the user was warned (so Settings can show the restart row even
     /// after the dialog is dismissed).
     apphost_outdated: bool,
@@ -848,6 +851,7 @@ impl SessionCore {
             remote_fms: HashMap::new(),
             transfer: None,
             compat_dialog: false,
+            compat_yes: false,
             apphost_outdated: false,
             logs_win: None,
             activity_win: None,
@@ -1409,7 +1413,12 @@ impl SessionCore {
                 }
             }
             Some(crate::settings::SettingsAction::RestartApphost) => {
-                self.restart_apphost();
+                // It closes every app, so the dialog asks first.
+                if self.host_app_count() > 0 {
+                    self.open_compat_dialog();
+                } else {
+                    self.restart_apphost();
+                }
             }
             Some(crate::settings::SettingsAction::InstallUpdate) => {
                 // Remember to reopen Settings on the Updates screen after the
@@ -1446,7 +1455,7 @@ impl SessionCore {
                 "compat: apphost proto {proto} < required {min} with {} app(s) - raising safety dialog",
                 self.host_app_count()
             ));
-            self.compat_dialog = true;
+            self.open_compat_dialog();
             self.set_apphost_outdated(true);
             return;
         }
@@ -1560,12 +1569,24 @@ impl SessionCore {
     /// apphost and reload the frontend; the fresh daemon spawns a new-binary
     /// apphost.
     fn restart_apphost(&mut self) {
-        crate::dbg_log("compat: user confirmed app-server restart (apps will close)");
+        crate::dbg_log(&format!("stop: restart of the app server, confirmed on screen: all {} apps", self.host_app_count()));
         write_reopen_hint(Ui_SETTINGS_UPDATES);
         self.apphost.shutdown_host();
         self.compat_dialog = false;
         self.apphost_outdated = false;
         self.reload = true;
+    }
+
+    /// Ask whether the app server may restart, with "Keep apps" selected.
+    fn open_compat_dialog(&mut self) {
+        self.compat_dialog = true;
+        self.compat_yes = false;
+    }
+
+    /// "Keep apps": the restart stays available in Settings > Updates.
+    fn keep_apps(&mut self) {
+        crate::dbg_log("compat: user chose to keep apps for now");
+        self.compat_dialog = false;
     }
 
     /// Whether the post-update compat dialog is showing (modal).
@@ -1625,15 +1646,17 @@ impl SessionCore {
         buf.set(0, d.h - 1, b('\u{2570}'));
         buf.set(d.w - 1, d.h - 1, b('\u{256F}'));
         let n = self.host_app_count();
-        buf.write_str(2, 2, "This update needs to restart the app server.", t.text, t.window_bg);
+        buf.write_str(2, 2, "Restart the app server for this update?", t.text, t.window_bg);
         buf.write_str(2, 3, &format!("Your {n} running app(s) will CLOSE when it restarts."), t.close_fg, t.window_bg);
         buf.write_str(2, 5, "Save your work first, then restart - or keep apps", t.dim, t.window_bg);
         buf.write_str(2, 6, "running for now (restart later in Settings > Updates).", t.dim, t.window_bg);
         let (keep, restart) = compat_dialog_buttons(self.w, self.h);
         let keep_s = format!("{:^width$}", "Keep apps", width = keep.w as usize);
-        buf.write_str(keep.x - d.x, keep.y - d.y, &keep_s, t.text, t.active_bg);
+        let (keep_c, restart_c) =
+            if self.compat_yes { ((t.text, t.active_bg), t.picked_button()) } else { (t.picked_button(), (t.close_fg, t.active_bg)) };
+        buf.write_str(keep.x - d.x, keep.y - d.y, &keep_s, keep_c.0, keep_c.1);
         let restart_s = format!("{:^width$}", "Restart app server", width = restart.w as usize);
-        buf.write_str(restart.x - d.x, restart.y - d.y, &restart_s, t.close_fg, t.accent);
+        buf.write_str(restart.x - d.x, restart.y - d.y, &restart_s, restart_c.0, restart_c.1);
         vec![crate::compositor::Layer { z: 6500, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None }]
     }
 
@@ -2713,8 +2736,13 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // If the confirm-close dialog is open, handle navigation keys here
                 // BEFORE any app routing. Right/Tab -> select_next, Left/BackTab -> select_prev.
                 // Any other key is swallowed (never typed into the app while modal is open).
+                let switch = matches!(bytes.as_slice(), b"\x1b[C" | b"\x1b[D" | b"\x1b[Z" | b"\t");
+                if self.compat_dialog {
+                    self.compat_yes ^= switch;
+                    return;
+                }
                 if self.power_menu.confirm_open() {
-                    if matches!(bytes.as_slice(), b"\x1b[C" | b"\x1b[D" | b"\x1b[Z" | b"\t") {
+                    if switch {
                         self.power_menu.confirm_switch();
                     }
                     return;
@@ -3173,11 +3201,19 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::RenameCancel => {
                 self.rename = None;
             }
+            ClientMsg::ConfirmCloseYes if self.compat_dialog => {
+                if self.compat_yes {
+                    self.restart_apphost();
+                } else {
+                    self.keep_apps();
+                }
+            }
             ClientMsg::ConfirmCloseYes if self.power_menu.confirm_open() => {
                 if let Some(outcome) = self.power_menu.confirm_key() {
                     self.apply_power_outcome(outcome);
                 }
             }
+            ClientMsg::ConfirmCloseNo if self.compat_dialog => self.keep_apps(),
             ClientMsg::ConfirmCloseNo if self.power_menu.confirm_open() => self.power_menu.close(),
             ClientMsg::ConfirmCloseYes => {
                 if let Some(action) = self.confirm_close.confirm() {
@@ -4196,10 +4232,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             if restart.contains(p) {
                 self.restart_apphost();
             } else if keep.contains(p) || !compat_dialog_rect(self.w, self.h).contains(p) {
-                // "Keep apps" (or a click outside): dismiss; the restart stays
-                // available in Settings → Updates once work is saved.
-                crate::dbg_log("compat: user chose to keep apps for now");
-                self.compat_dialog = false;
+                self.keep_apps();
             }
             return;
         }
@@ -4879,8 +4912,8 @@ or a remote-side error — its authorized_keys was left untouched)",
             filemanager_context: self.filemanager_context(),
             desktop_editing: self.desktop_editing(),
             renaming: self.renaming(),
-            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open(),
-            confirm_close_nav: self.confirm_close_open() || self.power_menu.confirm_open(),
+            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
+            confirm_close_nav: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
             launch_warn: self.launch_warn_open(),
             power_editing: self.power_form_editing(),
             logs_focused: self.focused_is_logs(),
@@ -6421,6 +6454,41 @@ mod tests {
                 assert!(crate::apphost::proto::PROTO_VERSION >= crate::apphost::proto::MIN_COMPAT);
             }
         }
+    }
+
+    #[test]
+    fn restarting_the_app_server_from_settings_asks_first() {
+        let mut core = SessionCore::new(100, 30, Config::default());
+        core.apply(ClientMsg::Launch {
+            name: "work".into(),
+            command: "sleep".into(),
+            args: vec!["300".into()],
+            cwd: None,
+            maximized: false,
+            answers: Vec::new(),
+            answer_timeout: 0,
+        });
+        assert_eq!(core.host_app_count(), 1);
+        // The row in Settings, Updates: one Enter closed every app before.
+        let row = |core: &mut SessionCore| {
+            core.open_settings();
+            let s = core.focused_settings_mut().unwrap();
+            s.set_apphost_outdated(true);
+            s.select_restart_row_for_test();
+            core.apply(ClientMsg::SettingsToggle);
+        };
+        for keep in [ClientMsg::ConfirmCloseYes, ClientMsg::ConfirmCloseNo] {
+            row(&mut core);
+            assert!(core.compat_dialog_open() && !core.reload, "it asks");
+            assert!(core.frame_flags().confirm_close_nav, "the keys go to the dialog");
+            core.apply(keep);
+            assert!(!core.compat_dialog_open() && !core.reload, "Enter alone and Esc keep the apps");
+        }
+        row(&mut core);
+        core.apply(ClientMsg::Key(b"\t".to_vec()));
+        core.apply(ClientMsg::ConfirmCloseYes);
+        assert!(core.reload, "selected and confirmed");
+        core.shutdown();
     }
 
     /// A fully controllable apphost for the seat-watch unit tests: the test
