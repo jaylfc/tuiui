@@ -982,15 +982,16 @@ mod tests {
     /// Nothing happens: no look. A flood: no more looks than frames can be shown.
     #[test]
     fn looks_are_rare_when_idle_and_limited_in_a_flood() {
-        let (served, _peer, _id) = Served::ready("echo ready; sleep 1; exec yes");
+        let (served, _peer, _id) = Served::ready("echo ready; sleep 3; exec yes");
         let looks = || lock(&served.host).looks;
         let before = looks();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(looks() - before, 0, "looks while nothing happened");
-        std::thread::sleep(Duration::from_millis(1000));
-        let before = looks();
+        std::thread::sleep(Duration::from_millis(3000));
+        let (before, start) = (looks(), Instant::now());
         std::thread::sleep(Duration::from_millis(1000));
         let flood = looks() - before;
-        assert!((5..=64).contains(&flood), "{flood} looks in a second of flood");
+        let most = start.elapsed().as_millis() / PACE.as_millis() + 2;
+        assert!(flood >= 5 && u128::from(flood) <= most, "{flood} looks in a second of flood, at most {most} expected");
     }
 }
