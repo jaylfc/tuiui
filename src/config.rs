@@ -276,9 +276,9 @@ impl Config {
     pub fn path() -> Option<std::path::PathBuf> {
         // The unit tests run in one process, with the environment of whoever
         // runs them: they must not write into that person's settings.
-        if cfg!(test) {
-            return Some(std::env::temp_dir().join(format!("tuiui-unit-{}", std::process::id())).join("config.toml"));
-        }
+        #[cfg(test)]
+        return Some(unit_test_dir().join("config.toml"));
+        #[cfg(not(test))]
         config_file_path(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir())
     }
 
@@ -310,6 +310,20 @@ impl Config {
         let toml = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, toml)
     }
+}
+
+/// The settings folder of the unit tests: made by this run, for this user only.
+#[cfg(test)]
+fn unit_test_dir() -> &'static std::path::Path {
+    use std::os::unix::fs::DirBuilderExt;
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tuiui-unit-{}-{now}", std::process::id()));
+        // An error if anything is there already.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    })
 }
 
 #[cfg(test)]

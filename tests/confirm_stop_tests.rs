@@ -627,7 +627,10 @@ fn seat_stop_switches_the_seat_off_also_when_the_app_server_is_silent() {
     let e = Env::new("o");
     e.ok(&["seat", "add", "seat", "--cwd", "/", "--", "sleep", "300"]);
     let server = std::os::unix::net::UnixListener::bind(e.inst().join("apphost.sock")).unwrap();
-    std::thread::spawn(move || server.incoming().collect::<Vec<_>>());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        server.incoming().for_each(|c| held.push(c));
+    });
     let o = e.run(&["seat", "stop", "seat"]);
     assert_eq!(o.status.code(), Some(1), "{}", show(&o));
     assert!(show(&o).contains("off"), "it says what it did: {}", show(&o));

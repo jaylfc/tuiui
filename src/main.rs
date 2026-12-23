@@ -1194,29 +1194,44 @@ fn ask_stop(taken: &stopask::Taken, look: impl Fn() -> std::io::Result<Option<Pl
     Ok(Some(plan))
 }
 
-/// The app server's list for a question about all of it. `None`: neither it nor
-/// a daemon runs. A list that cannot be had is never taken for an empty one.
-fn server_plan(cmd: &'static str, args: &[String]) -> Option<Plan> {
-    let list = query_app_list();
+/// The list of the app server in `dir` for a question about all of it. `None`:
+/// neither it nor a daemon runs. A list that cannot be had is never taken for an
+/// empty one.
+fn server_plan(cmd: &'static str, args: &[String], dir: &std::path::Path) -> Option<Plan> {
+    let list = query_app_list_at(&dir.join("apphost.sock"));
     // `None`: nothing listens there.
     let behind = |path: std::path::PathBuf| -> Option<stopask::Run> {
         let pid = tuiui::peercred::peer_pid(&UnixStream::connect(path).ok()?).map(|p| p as u32);
         Some((pid, pid.and_then(tuiui::procs::proc).map(|p| p.started)))
     };
-    let daemon = behind(tuiui::protocol::daemon_ctl_path());
+    let daemon = behind(dir.join("daemon-ctl.sock"));
     let mut plan = match &list {
         Ok(l) => stop_plan(cmd, args, Ok(l), |_| true),
         Err(e) if e.no_host() && daemon.is_none() => return None,
         Err(e) => {
             let why = if e.no_host() { "no app server answers here, but the desktop runs".into() } else { e.to_string() };
             let mut plan = stop_plan(cmd, args, Err(why), |_| true);
-            plan.run = behind(tuiui::protocol::apphost_socket_path()).unwrap_or_default();
+            plan.run = behind(dir.join("apphost.sock")).unwrap_or_default();
             plan
         }
     };
     plan.server = true;
+    plan.instance = dir.display().to_string();
     plan.daemon = daemon.unwrap_or_default();
     Some(plan)
+}
+
+/// The question about the app server `of` a service. One that cannot be reached
+/// is asked about all the same: its sessions are not known, not absent.
+fn supervised_plan(cmd: &'static str, of: &tuiui::service::Supervised) -> Plan {
+    let found = server_plan(cmd, &[], &of.dir).filter(|p| of.pid.is_none() || p.run.0 == of.pid);
+    found.unwrap_or_else(|| {
+        let mut plan = stop_plan(cmd, &[], Err("the app server of the service cannot be reached".into()), |_| true);
+        plan.server = true;
+        plan.instance = of.dir.display().to_string();
+        plan.run = (of.pid, of.pid.and_then(tuiui::procs::proc).map(|p| p.started));
+        plan
+    })
 }
 
 /// `tuiui service [install|uninstall|status]`.
@@ -1232,7 +1247,7 @@ fn service(rest: &[String]) -> std::io::Result<()> {
         ["uninstall"] => ("service uninstall", false),
         _ => usage_exit(&clihelp::unexpected("service", words.first().unwrap_or(&"--confirm"))),
     };
-    ask_stop(&taken, || Ok(if tuiui::service::ends_app_server(installs) { server_plan(cmd, &[]) } else { None }))?;
+    ask_stop(&taken, || Ok(tuiui::service::ends_app_server(installs).map(|of| supervised_plan(cmd, &of))))?;
     if installs {
         tuiui::service::install(end_daemon)
     } else {
@@ -1240,14 +1255,36 @@ fn service(rest: &[String]) -> std::io::Result<()> {
     }
 }
 
-/// How long the confirmed servers may take to end. They end their apps first.
-const KILL_WAIT: Duration = Duration::from_secs(10);
+/// How long what was told to stop may take for it.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Wait until the processes of `sessions` are gone, `limit` at most. Returns
+/// those that are not, by name and pid.
+fn wait_gone(sessions: &[Session], limit: Duration) -> Vec<String> {
+    let there = |s: &&Session| match (s.pid, s.started) {
+        (Some(pid), Some(started)) => tuiui::stopnote::Run { pid, started }.still_there(),
+        // This system tells no start times: the app server has to say it.
+        _ => match query_app_list() {
+            Ok(l) => l.apps.iter().any(|a| a.app == s.id && a.alive),
+            Err(e) => !e.no_host(),
+        },
+    };
+    let end = Instant::now() + limit;
+    loop {
+        let left: Vec<String> =
+            sessions.iter().filter(there).map(|s| format!("{} (pid {})", stopask::plain(&s.name), s.pid.map_or("?".into(), |p| p.to_string()))).collect();
+        if left.is_empty() || Instant::now() >= end {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// Tell a running daemon to shut down, and stop the apphost. Done when both are gone.
 fn kill(rest: &[String]) -> std::io::Result<()> {
     let taken = take_stop("kill", rest);
     no_words("kill", &taken.rest);
-    let servers = ask_stop(&taken, || Ok(server_plan("kill", &[])))?.map_or(Vec::new(), |p| p.servers());
+    let servers = ask_stop(&taken, || Ok(server_plan("kill", &[], &socket_dir())))?.map_or(Vec::new(), |p| p.servers());
     if !servers.is_empty() {
         tuiui::stopnote::write(&socket_dir(), &servers)?;
     }
@@ -1262,7 +1299,7 @@ fn kill(rest: &[String]) -> std::io::Result<()> {
             let _ = send_and_drain(&mut s, &buf);
         }
     }
-    let end = Instant::now() + KILL_WAIT;
+    let end = Instant::now() + STOP_WAIT;
     while servers.iter().any(|s| s.still_there()) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1271,7 +1308,7 @@ fn kill(rest: &[String]) -> std::io::Result<()> {
         if taken.json {
             print_lines(&[serde_json::json!({ "stopped": false, "reason": "still running", "pids": left }).to_string()])?;
         } else {
-            eprintln!("tuiui kill: told to stop, but still running after {}s: pid {}", KILL_WAIT.as_secs(), left.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+            eprintln!("tuiui kill: told to stop, but still running after {}s: pid {}", STOP_WAIT.as_secs(), left.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
         }
         std::process::exit(1);
     }
@@ -1377,6 +1414,17 @@ fn list_error(e: ListError) -> std::io::Error {
     }
 }
 
+/// The process that listens at the other end of `s`.
+fn server_behind(s: &UnixStream) -> tuiui::pswatch::Server {
+    let pid = tuiui::peercred::peer_pid(s).map(|p| p as u32);
+    tuiui::pswatch::Server { pid, started: pid.and_then(tuiui::procs::proc).map(|p| p.started) }
+}
+
+/// The apps of this instance's app server.
+fn query_app_list() -> Result<AppList, ListError> {
+    query_app_list_at(&tuiui::protocol::apphost_socket_path())
+}
+
 /// Connect to the apphost, send one `ListApps` request, and return the
 /// resulting row set.
 ///
@@ -1385,17 +1433,15 @@ fn list_error(e: ListError) -> std::io::Error {
 /// and drains any non-AppList events that arrive between the request and
 /// reply. Bounded to a small event count so a pre-v2 apphost (which silently
 /// ignores `ListApps`) cannot hang the CLI indefinitely.
-fn query_app_list() -> Result<AppList, ListError> {
+fn query_app_list_at(path: &std::path::Path) -> Result<AppList, ListError> {
     use tuiui::apphost::proto::{send, HostEvt, HostReq};
     // The on-wire variant that introduced ListApps. Kept inline (instead of
     // imported from `PROTO_VERSION`) so the CLI's behavior against a pre-v2
     // apphost is independent of the running binary's PROTO_VERSION (which
     // changes as the apphost grows new fields).
     const LIST_APPS_MIN_PROTO: u32 = 2;
-    let path = tuiui::protocol::apphost_socket_path();
-    let s = UnixStream::connect(&path).map_err(ListError::Connect)?;
-    let pid = tuiui::peercred::peer_pid(&s).map(|p| p as u32);
-    let server = tuiui::pswatch::Server { pid, started: pid.and_then(tuiui::procs::proc).map(|p| p.started) };
+    let s = UnixStream::connect(path).map_err(ListError::Connect)?;
+    let server = server_behind(&s);
     // The apphost sends a Roster on every accepted connection before it
     // processes any commands. It is the first answer, so we can:
     //   1. Bail out cleanly against a pre-v2 apphost (one that doesn't
@@ -1976,10 +2022,18 @@ fn restart(args: &[String]) -> std::io::Result<()> {
     let mut c = HostConn::open_with(Duration::from_secs(5), ra::MIN_PROTO, ra::too_old_message)?;
     let apps = c.list_apps()?;
     let app = resolve_or_exit(&parsed.app, &apps);
-    if apps.iter().any(|a| a.app == app && a.alive) {
-        ask_stop(&taken, || one_app_plan("restart", &taken.rest, app))?;
-        // Somebody may have taken a while to answer.
+    let mut ask = apps.iter().any(|a| a.app == app && a.alive);
+    while ask {
+        let plan = ask_stop(&taken, || one_app_plan("restart", &taken.rest, app))?;
+        // Somebody may have taken a while to answer. What runs behind the new
+        // connection must be what was confirmed, or it asks again.
         c = HostConn::open_with(Duration::from_secs(5), ra::MIN_PROTO, ra::too_old_message)?;
+        let now = AppList { proto: c.proto, server: server_behind(c.r.get_ref()), apps: c.list_apps()? };
+        let now = stop_plan("restart", &taken.rest, Ok(&now), |a| a == app);
+        ask = match plan {
+            Some(p) => p.code() != now.code(),
+            None => now.sessions.is_ok_and(|s| !s.is_empty()),
+        };
     }
     match c.respawn(app, &parsed)? {
         Ok(pid) => {
@@ -2123,6 +2177,7 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         [t, more @ ..] => usage_exit(&clihelp::unexpected("kill-app", more.first().unwrap_or(t))),
     };
     let (_, apps) = fetch_app_list()?;
+    let mut confirmed: Vec<Session> = Vec::new();
     let to_kill: Vec<u64> = if target == "all" {
         // `all` is a safe-by-default cleanup: it only reaps apps that have
         // already exited (the apphost still holds the bookkeeping entry until
@@ -2139,9 +2194,8 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
             );
             std::process::exit(1);
         }
-        if apps.iter().any(|a| a.app == id && a.alive) {
-            ask_stop(&taken, || one_app_plan("kill-app", &taken.rest, id))?;
-        }
+        let look = || one_app_plan("kill-app", &taken.rest, id);
+        let mut plan = ask_stop(&taken, look)?;
         // A deliberate stop must not be restarted: disable the seat this app
         // stands for (by its launch name) BEFORE the kill, so the daemon does not
         // bring it back (tsk-cednkh). If that disable cannot be done, refuse the
@@ -2167,6 +2221,12 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
                 }
             }
         }
+        // That can take a while, and by now the app may be another process,
+        // which nobody has confirmed.
+        while look()?.map(|p| p.code()) != plan.as_ref().map(Plan::code) {
+            plan = ask_stop(&taken, look)?;
+        }
+        confirmed.extend(plan.and_then(|p| p.sessions.ok()).unwrap_or_default());
         vec![id]
     };
     if to_kill.is_empty() && !taken.json {
@@ -2187,6 +2247,15 @@ fn kill_app(args: &[String]) -> std::io::Result<()> {
         };
         bound(&s);
         send(&mut s, &HostReq::Kill { app: *id })?;
+    }
+    let left = wait_gone(&confirmed, STOP_WAIT);
+    if !left.is_empty() {
+        if taken.json {
+            println!("{}", serde_json::json!({ "stopped": false, "reason": "still running", "apps": to_kill }));
+        } else {
+            eprintln!("tuiui kill-app: told to stop, but still running after {}s: {}", STOP_WAIT.as_secs(), left.join(", "));
+        }
+        std::process::exit(1);
     }
     if taken.json {
         println!("{}", serde_json::json!({ "stopped": true, "apps": to_kill }));

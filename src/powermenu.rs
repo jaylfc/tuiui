@@ -240,14 +240,18 @@ fn form_field_rect(w: i32, h: i32, i: usize) -> Rect {
     Rect::new(f.x + 12, f.y + 2 + i as i32, f.w - 14, 1)
 }
 
+/// `(Cancel, the other)` at the two ends of the button row of dialog `d`, 10 and
+/// `yes_w` columns wide. Both get shorter where they would touch, so that a
+/// click on one is never one on the other.
+fn button_pair(d: Rect, yes_w: i32) -> (Rect, Rect) {
+    let (no_w, yes_w) = if d.w - 4 > 10 + yes_w { (10, yes_w) } else { (6, 9) };
+    let y = d.y + d.h - 2;
+    (Rect::new(d.x + 2, y, no_w, 1), Rect::new(d.x + d.w - 2 - yes_w, y, yes_w, 1))
+}
+
 /// Screen rects of the form's `(Cancel, Connect)` buttons.
 fn form_buttons(w: i32, h: i32) -> (Rect, Rect) {
-    let f = form_rect(w, h);
-    let by = f.y + f.h - 2;
-    let cancel = Rect::new(f.x + 2, by, 10, 1);
-    let connect_w = 13;
-    let connect = Rect::new(f.x + f.w - 2 - connect_w, by, connect_w, 1);
-    (cancel, connect)
+    button_pair(form_rect(w, h), 13)
 }
 
 /// The centered confirmation dialog box.
@@ -259,12 +263,7 @@ fn dialog_rect(w: i32, h: i32) -> Rect {
 
 /// Screen rects of the dialog's `(Cancel, Confirm)` buttons.
 fn dialog_buttons(w: i32, h: i32) -> (Rect, Rect) {
-    let d = dialog_rect(w, h);
-    let by = d.y + d.h - 2;
-    let cancel = Rect::new(d.x + 2, by, 10, 1);
-    let confirm_w = 14;
-    let confirm = Rect::new(d.x + d.w - 2 - confirm_w, by, confirm_w, 1);
-    (cancel, confirm)
+    button_pair(dialog_rect(w, h), 14)
 }
 
 /// The centered "forget a system" dialog — a touch taller than the power
@@ -283,12 +282,7 @@ fn forget_checkbox_rect(w: i32, h: i32) -> Rect {
 
 /// Screen rects of the forget dialog's `(Cancel, Remove)` buttons.
 fn forget_buttons(w: i32, h: i32) -> (Rect, Rect) {
-    let d = forget_dialog_rect(w, h);
-    let by = d.y + d.h - 2;
-    let cancel = Rect::new(d.x + 2, by, 10, 1);
-    let remove_w = 14;
-    let remove = Rect::new(d.x + d.w - 2 - remove_w, by, remove_w, 1);
-    (cancel, remove)
+    button_pair(forget_dialog_rect(w, h), 14)
 }
 
 /// What confirming `action` does.

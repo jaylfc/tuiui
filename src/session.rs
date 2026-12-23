@@ -1529,6 +1529,8 @@ impl SessionCore {
     pub fn set_apphost(&mut self, apphost: Box<dyn AppHost>) {
         self.apphost = apphost;
         self.apphost.wake_on_change(&self.wakers);
+        // It asked about the apps of the server that is gone.
+        self.compat_dialog = false;
         // tsk-b7wpsh review 13436 item B: `set_apphost` is only ever called to
         // swap in a replacement after an old-build app server has exited, so a
         // swap means a replacement has been performed this daemon life. Record

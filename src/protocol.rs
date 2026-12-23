@@ -222,13 +222,14 @@ pub fn socket_dir() -> PathBuf {
 /// Per-user directory that holds the daemon socket. Created mode `0700` by the
 /// daemon so other local users cannot reach the socket inside it.
 fn default_socket_dir() -> PathBuf {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let me = unsafe { libc::getuid() };
-    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let base = runtime_base(xdg.as_deref(), me, &std::env::temp_dir());
-    let user = std::env::var("USER").ok();
+    socket_dir_of(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from), &std::env::temp_dir(), std::env::var("USER").ok())
+}
+
+/// The directory of a default instance whose process has these variables.
+pub fn socket_dir_of(xdg: Option<PathBuf>, tmp: &Path, user: Option<String>) -> PathBuf {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
+    let base = runtime_base(xdg.as_deref(), uid, tmp);
     let legacy_owned = legacy_dir_owned(&base.join("tuiui-user"), uid);
     base.join(socket_dir_name(user.as_deref(), uid, legacy_owned))
 }
