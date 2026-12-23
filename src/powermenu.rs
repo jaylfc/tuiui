@@ -726,14 +726,15 @@ impl PowerMenu {
             let cb = link_checkbox_rect(w, h);
             let (mark, fg) = if l.ssh_only { ("▣", t.accent) } else { ("☐", t.text) };
             buf.write_str(cb.x - d.x, cb.y - d.y, &fit(&format!("{mark} Always use ssh (mosh shows no pictures)")), fg, t.window_bg);
+            let what = if l.ssh_only { "Pictures work, but a network drop disconnects." } else { "mosh is used when both machines have it." };
+            buf.write_str(4, 4, what, t.dim, t.window_bg);
             if !l.ssh_only {
-                buf.write_str(2, 4, &fit("  Off: mosh when both machines have it, else ssh."), t.dim, t.window_bg);
                 let i = link_install_rect(w, h);
                 buf.write_str(i.x - d.x, i.y - d.y, &fit(INSTALL_MOSH), t.accent, t.window_bg);
             }
             let (cancel, save) = link_buttons(w, h);
             buf.write_str(cancel.x - d.x, cancel.y - d.y, &format!("{:^width$}", "Cancel", width = cancel.w as usize), t.text, t.active_bg);
-            buf.write_str(save.x - d.x, save.y - d.y, &format!("{:^width$}", "Save", width = save.w as usize), t.close_fg, t.accent);
+            buf.write_str(save.x - d.x, save.y - d.y, &format!("{:^width$}", "Save", width = save.w as usize), t.desktop_bg, t.accent);
             layers.push(Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None });
         }
 
@@ -994,6 +995,10 @@ mod tests {
         assert!(!m.is_open());
     }
 
+    fn row_of(buf: &CellBuffer, y: i32) -> String {
+        (0..buf.width()).map(|x| buf.get(x, y).map_or(' ', |c| c.ch)).collect()
+    }
+
     #[test]
     fn everything_in_the_connection_dialog_fits() {
         for (w, h) in [(120, 40), (80, 24)] {
@@ -1004,12 +1009,15 @@ mod tests {
                 assert!(r.x > d.x && r.x + r.w < d.x + d.w && r.y > d.y && r.y < d.y + d.h - 1, "{r:?} in {d:?}");
                 assert!(rows[..i].iter().all(|o| o.y != r.y || o.x + o.w <= r.x), "{r:?} is free");
             }
-            let m = link_dialog(w, h, &one_system());
+            let mut m = link_dialog(w, h, &one_system());
             let layers = m.render(w, h, &one_system(), &[]);
-            let buf = &layers.last().unwrap().buf;
-            let row = |y: i32| (0..d.w).map(|x| buf.get(x, y).map_or(' ', |c| c.ch)).collect::<String>();
+            let row = |y: i32| row_of(&layers.last().unwrap().buf, y);
             assert!(row(3).contains("Always use ssh (mosh shows no pictures)"), "{}", row(3));
-            assert!(row(4).contains("else ssh.") && row(6).contains(INSTALL_MOSH), "{} {}", row(4), row(6));
+            assert!(row(4).contains("both machines have it. ") && row(6).contains(INSTALL_MOSH), "{} {}", row(4), row(6));
+            m.on_click(center(rows[0]), w, h, &one_system());
+            let layers = m.render(w, h, &one_system(), &[]);
+            let row = |y: i32| row_of(&layers.last().unwrap().buf, y);
+            assert!(row(4).contains("drop disconnects. ") && !row(6).contains("mosh"), "{} {}", row(4), row(6));
         }
     }
 
