@@ -224,7 +224,7 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                             KeyCode::Char('T') => send(&mut out_stream, &ClientMsg::ToggleAutoTile)?,
                             KeyCode::Char(c @ '1'..='9') => send(&mut out_stream, &ClientMsg::SendToCell(c as u8 - b'0'))?,
                             KeyCode::Char('q') => break,                       // detach (apps persist)
-                            KeyCode::Char('Q') => { send(&mut out_stream, &ClientMsg::Shutdown)?; break; }
+                            KeyCode::Char('Q') => send(&mut out_stream, &ClientMsg::AskShutdown)?,
                             _ => {}
                         }
                     } else if f.logs_focused {

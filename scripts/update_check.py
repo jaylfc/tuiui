@@ -38,6 +38,13 @@ def run(*a, timeout=60):
     return p
 
 
+def stop(*a):
+    """A command that ends apps: confirmed with its code where it asks (from 0.4.1)."""
+    p = run(*a)
+    code = re.search(r"--confirm ([0-9a-f]{8})", p.stderr)
+    return run(a[0], "--confirm", code[1], *a[1:]) if p.returncode == 6 and code else p
+
+
 def install(tar):
     # The way install.sh does it.
     os.makedirs(BIN, exist_ok=True)
@@ -234,7 +241,7 @@ same(before, "after the new client attached")
 check("that client detaches", c.leave(), c.code)
 
 print("== 3. the documented step: tuiui kill, then tuiui")
-p = run("kill")
+p = stop("kill")
 check("kill exits 0", p.returncode == 0, (p.stdout + p.stderr).strip())
 check("daemon and app server are gone", bool(until(lambda: not procs("--apphost") and not procs("--daemon"), 15)), f"{procs('--apphost')} {procs('--daemon')}")
 c = Term()
@@ -252,7 +259,7 @@ codes = [run("send", "stuck", "y" * 100000).returncode for _ in range(16)]
 check("send says when an app does not read", codes[0] == 0 and codes[-1] == 1, codes)
 send_reaches("reader", "not-frozen")
 ticking()
-check("kill-app ends the stuck app", run("kill-app", "stuck").returncode == 0 and bool(until(lambda: "stuck" not in pids(), 10)))
+check("kill-app ends the stuck app", stop("kill-app", "stuck").returncode == 0 and bool(until(lambda: "stuck" not in pids(), 10)))
 
 print(f"== 4. the way back: {OLD_V} in place, reload, then kill and start")
 before, host1, daemon1 = pids(), procs("--apphost"), procs("--daemon")
@@ -273,7 +280,7 @@ view_works("busy", "view-old-new")
 ticking()
 check("the attached client stays and redraws after going back", c.redraws(), c.code)
 check("that client detaches", c.alive() and c.leave(), c.code)
-check("kill exits 0", run("kill").returncode == 0)
+check("kill exits 0", stop("kill").returncode == 0)
 check("daemon and app server are gone", bool(until(lambda: not procs("--apphost") and not procs("--daemon"), 15)))
 c = Term()
 check("desktop shows", c.shows(r"\d\d:\d\d"))
@@ -281,7 +288,7 @@ check("the old app server runs again", ps()["proto"] == proto_old, ps()["proto"]
 launch("reader", "sh", "-c", READER)
 send_reaches("reader", "back-again")
 c.leave()
-run("kill")
+stop("kill")
 
 print("\nFAULTS:", len(fails), *fails, sep="\n  ")
 sys.exit(bool(fails))

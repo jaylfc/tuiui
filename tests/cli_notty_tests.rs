@@ -1,6 +1,8 @@
 //! Scriptability: no CLI subcommand may wait on a terminal or hang when run
 //! from a script (stdin = /dev/null), and bare attach modes refuse politely.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -47,7 +49,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.cmd(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.cmd(a).output().expect("run tuiui"));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }

@@ -2,6 +2,8 @@
 //! `tuiui start`. Runs the real binary; every command names its own instance
 //! directory and every shared location points inside one private root.
 
+mod common;
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,7 +51,7 @@ impl Root {
 
     /// Run a command that has to succeed; returns its trimmed stdout.
     fn ok(&self, inst: &str, args: &[&str]) -> String {
-        let o = self.run(inst, args);
+        let o = common::stop(args, |a| self.run(inst, a));
         assert!(o.status.success(), "{args:?} failed: {}", show(&o));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
@@ -127,7 +129,7 @@ impl Root {
 impl Drop for Root {
     fn drop(&mut self) {
         for inst in ["a", "b"] {
-            let _ = self.run(inst, &["kill"]);
+            let _ = common::stop(&["kill"], |a| self.run(inst, a));
         }
     }
 }
@@ -737,7 +739,7 @@ fn kill_app_refuses_when_the_seat_cannot_be_disabled() {
     let seats_dir = r.dir.join("config/tuiui");
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&seats_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let o = r.run("a", &["kill-app", "sleeper"]);
+    let o = common::stop(&["kill-app", "sleeper"], |a| r.run("a", a));
     // Restore so cleanup (and the Drop) works.
     std::fs::set_permissions(&seats_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_ne!(

@@ -1,6 +1,8 @@
 //! An app that stops reading its input must only stall itself (tsk-2dobhp).
 //! Runs the real binary against a private instance.
 
+mod common;
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -67,7 +69,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -136,7 +138,7 @@ fn an_app_that_never_reads_stalls_only_itself() {
     assert!(o.status.success(), "send to an app that reads: {o:?}");
 
     // `kill` must end the app server while the stuck app still does not read.
-    let o = env.run(&["kill"]);
+    let o = common::stop(&["kill"], |a| env.run(a));
     assert!(o.status.success(), "kill: {o:?}");
     // SAFETY: signal 0 only asks whether the process exists.
     poll("the app server to exit", || (unsafe { libc::kill(server, 0) } != 0).then_some(()));

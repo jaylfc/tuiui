@@ -69,6 +69,8 @@ pub mod pswatch;
 pub mod target;
 pub mod capture;
 pub mod launchargs;
+pub mod clihelp;
+pub mod stopask;
 pub mod restartargs;
 pub mod seats;
 pub mod seatwatch;
