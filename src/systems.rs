@@ -139,8 +139,8 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The command run on the other machine: end what a dead mosh client left, guard against a missing
-/// terminfo entry for the local terminal (e.g. `xterm-ghostty` on a stock
+/// The command run on the other machine: end what a dead mosh client left,
+/// guard against a missing terminfo entry for the local terminal (e.g. `xterm-ghostty` on a stock
 /// Ubuntu — ncurses apps would die with "cannot find terminfo entry"), extend
 /// PATH to the places the installer puts the binary, carry the per-system
 /// theme, and start tuiui. The setup flow also installs the real terminfo

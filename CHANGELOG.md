@@ -27,6 +27,14 @@ carry user-visible feature work and the occasional breaking config change.
   - **Limitations:** Linux and macOS. An installer may add a line to your shell's startup file, as it does when you run it by hand. `install` does not update an app that is already there. On macOS `sudo` is kept away by a stand-in that comes first on the search path, not by the system as on Linux.
   - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version; installed apps stay.
 - **Seven more coding agents in the store:** Grok Build (xAI), Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot. Antigravity can now be installed from the store too.
+- **Switching to another machine uses mosh when both machines have it.**
+  - **Why:** an ssh session hangs or ends when you close the lid or change the network, and on a slow line every key waits for the other machine. mosh keeps the session and shows your typing at once.
+  - **How:** nothing to set. Choose a machine under **host name ▾ → Systems** as before. tuiui uses mosh if version 1.4 or newer is on both machines, your locale is UTF-8, and a trial of 4 seconds at most shows that its packets (UDP ports 60000 to 61000) arrive. Otherwise it uses ssh, as until now, and says in one line why. tuiui does not bring mosh along; install it with your package manager.
+  - **Pictures:** mosh does not pass them on, so with mosh on both machines **a remote desktop shows none any more**. To get them back, add `ssh_only = true` to that machine in `~/.config/tuiui/systems.toml`; it then always uses ssh.
+  - **Passwords:** ssh asks once for each switch, as before. All steps share one connection, whose socket is in a folder only you can open and is removed at the end.
+  - **A machine that died** while connected with mosh leaves its session on the other side. The next switch there ends it, once nothing has come from it for a minute.
+  - **Limitations:** with mosh on both machines but its ports blocked, a switch takes about 4 seconds longer; `ssh_only = true` saves them. There is no switch for `ssh_only` in the menu yet.
+  - **Upgrade:** `tuiui reload` after the update, on the machine you sit at. The other machine needs no update. **Rollback:** reinstall the previous version; it ignores `ssh_only`.
 
 ### Changed
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**
