@@ -80,6 +80,29 @@ impl Env {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
+    /// The processes behind the desktop's control socket and the app server's.
+    fn servers(&self) -> [Option<i32>; 2] {
+        ["daemon-ctl.sock", "apphost.sock"].map(|sock| {
+            let s = std::os::unix::net::UnixStream::connect(self.inst().join(sock)).ok()?;
+            tuiui::peercred::peer_pid(&s)
+        })
+    }
+
+    /// `"Shutdown"` as an old copy or another program sends it, without asking.
+    /// Returns once the other side has read it and hung up, or after a second.
+    fn raw_stop(&self, sock: &str) {
+        let mut s = std::os::unix::net::UnixStream::connect(self.inst().join(sock)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        s.write_all(b"\"Shutdown\"\n").unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = s.read_to_end(&mut Vec::new());
+    }
+
+    /// Write `text` as the note that says a stop was confirmed.
+    fn note(&self, text: &str) {
+        std::fs::write(self.inst().join("stop-confirmed"), text).unwrap();
+    }
+
     fn launch(&self, name: &str) -> u64 {
         let v: Value = serde_json::from_str(&self.ok(&["launch", "--json", "--name", name, "sleep", "300"])).unwrap();
         // The desktop writes the name down just after the start.
@@ -161,10 +184,21 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        let servers = self.servers();
         let _ = common::stop(&["kill"], |a| self.run(a));
         std::thread::sleep(Duration::from_millis(300));
+        // A guard that refuses too much must not leave them behind.
+        for pid in servers.into_iter().flatten().filter(|p| ours(*p, &self.inst())) {
+            // SAFETY: a plain signal to a process that names our own instance.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Whether `pid` still is a server of the instance `inst`.
+fn ours(pid: i32, inst: &Path) -> bool {
+    tuiui::procs::argv(pid as u32).iter().any(|a| Path::new(a) == inst)
 }
 
 fn show(o: &Output) -> String {
@@ -184,14 +218,8 @@ fn each_leaves_the_app(tag: &str, lines: &[Vec<&str>], code: i32, says: &str) {
     e.ok(&["start"]);
     e.ok(&["seat", "add", "keep", "--cwd", "/", "--", "sleep", "300"]);
     e.ok(&["seat", "start", "keep"]);
-    // The processes behind both sockets: a reload replaces the first.
-    let servers = |e: &Env| {
-        ["daemon-ctl.sock", "apphost.sock"].map(|sock| {
-            let s = std::os::unix::net::UnixStream::connect(e.inst().join(sock)).ok()?;
-            tuiui::peercred::peer_pid(&s)
-        })
-    };
-    let mut before = (e.live(), servers(&e));
+    // A reload replaces the first server.
+    let mut before = (e.live(), e.servers());
     assert!(before.0.len() == 1 && before.1.iter().all(Option::is_some), "{before:?}");
     let mut faults = Vec::new();
     for line in lines {
@@ -203,12 +231,12 @@ fn each_leaves_the_app(tag: &str, lines: &[Vec<&str>], code: i32, says: &str) {
         if matches!(line[0], "kill" | "kill-app" | "reload" | "restart" | "seat" | "service") {
             std::thread::sleep(Duration::from_millis(150));
         }
-        let now = (e.live(), servers(&e));
+        let now = (e.live(), e.servers());
         if now != before {
             faults.push(format!("{line:?} CHANGED WHAT RUNS: {before:?} -> {now:?}"));
             e.run(&["start"]);
             e.run(&["seat", "start", "keep"]);
-            before = (e.live(), servers(&e));
+            before = (e.live(), e.servers());
         }
     }
     let seats: Value = serde_json::from_str(&e.ok(&["seat", "list", "--json"])).unwrap();
@@ -381,6 +409,111 @@ fn a_silent_app_server_is_not_taken_for_an_empty_one() {
     let o = e.confirm(&["kill"], &o);
     assert!(o.status.success(), "{}", show(&o));
     assert!(held.join().unwrap().len() == 3, "the confirmed kill reached it");
+}
+
+/// A copy from before the question, or any other program: it sends the stop,
+/// but nobody has confirmed it.
+#[test]
+fn a_stop_that_nobody_confirmed_ends_nothing() {
+    let e = Env::new("u");
+    e.ok(&["start"]);
+    e.launch("one");
+    let before = (e.live(), e.servers());
+    let me = format!("pid {} (", std::process::id());
+    let mut faults = Vec::new();
+    for (n, sock) in ["daemon-ctl.sock", "daemon.sock", "apphost.sock"].iter().enumerate() {
+        e.raw_stop(sock);
+        std::thread::sleep(Duration::from_millis(700));
+        let now = (e.live(), e.servers());
+        if now != before {
+            faults.push(format!("{sock} CHANGED WHAT RUNS: {before:?} -> {now:?}"));
+            break;
+        }
+        // The main socket opens the dialog, as for `Ctrl+Q`: nothing to log.
+        let said = e.log().lines().filter(|l| l.contains("without a confirmation") && l.contains(&me)).count();
+        if said != [1, 1, 2][n] {
+            faults.push(format!("{sock}: {said} lines name the sender: {}", e.log()));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+/// The note names the processes it is for, and is good for a minute.
+#[test]
+fn only_a_fresh_note_for_this_very_process_counts() {
+    let e = Env::new("n");
+    e.ok(&["start"]);
+    e.launch("one");
+    let before = (e.live(), e.servers());
+    let run = |i: usize| {
+        let pid = before.1[i].unwrap() as u32;
+        (pid, tuiui::procs::proc(pid).unwrap().started)
+    };
+    let (d, a) = (run(0), run(1));
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let text = |time: u64, of: &[(u32, u64)]| {
+        let of: Vec<Value> = of.iter().map(|(pid, started)| serde_json::json!({"pid": pid, "started": started})).collect();
+        serde_json::json!({"time": time, "processes": of}).to_string()
+    };
+    let good = text(now(), &[d, a]);
+    for (why, note) in [
+        ("another process", text(now(), &[(std::process::id(), 1)])),
+        ("the pid of today, the start of another", text(now(), &[(d.0, d.1 + 1), (a.0, a.1 + 1)])),
+        ("too old", text(now() - 61, &[d, a])),
+        ("from tomorrow", text(now() + 86_400, &[d, a])),
+        ("half written", good[..good.len() - 3].to_string()),
+        ("empty", String::new()),
+    ] {
+        e.note(&note);
+        e.raw_stop("daemon-ctl.sock");
+        e.raw_stop("apphost.sock");
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!((e.live(), e.servers()), before, "{why}");
+    }
+    e.note(&text(now(), &[d, a]));
+    e.raw_stop("daemon-ctl.sock");
+    e.until("the confirmed stop did not end them", || e.servers() == [None, None]);
+}
+
+/// The stop is there before the desktop has its app server.
+#[test]
+fn a_stop_during_the_start_needs_a_confirmation_too() {
+    let e = Env::new("b");
+    // It takes the connection and says nothing, so the start has to wait.
+    let silent = std::os::unix::net::UnixListener::bind(e.inst().join("apphost.sock")).unwrap();
+    std::thread::scope(|s| {
+        let start = s.spawn(|| e.run(&["start"]));
+        e.until("no desktop process", || e.servers()[0].is_some());
+        let daemon = e.servers()[0];
+        e.raw_stop("daemon-ctl.sock");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(e.servers()[0], daemon, "it was stopped while starting");
+        let _ = start.join();
+    });
+    drop(silent);
+}
+
+#[test]
+fn a_confirmed_kill_is_done_when_it_returns() {
+    let e = Env::new("r");
+    e.ok(&["start"]);
+    e.launch("one");
+    let o = e.refused(&["kill"]);
+    assert!(!e.inst().join("stop-confirmed").exists(), "a question writes no note");
+
+    // The question was about that desktop process, too.
+    e.ok(&["reload"]);
+    let before = (e.live(), e.servers());
+    let late = e.confirm(&["kill"], &o);
+    assert_eq!(late.status.code(), Some(EXIT_ASK), "another desktop process: {}", show(&late));
+    assert_eq!((e.live(), e.servers()), before);
+
+    let done = e.confirm(&["kill", "--json"], &late);
+    assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "{\"stopped\":true}", "{}", show(&done));
+    let left: Vec<i32> = before.1.into_iter().flatten().filter(|p| ours(*p, &e.inst())).collect();
+    assert!(left.is_empty(), "it said stopped, but {left:?} still run");
+    let mode = std::fs::metadata(e.inst().join("stop-confirmed")).expect("no note").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// Whether these tests run inside a tuiui app: then nobody is asked `[y/N]`.
