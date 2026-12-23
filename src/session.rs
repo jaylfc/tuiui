@@ -284,6 +284,14 @@ pub enum ClientMsg {
     SnapFocused(SnapZone),
     /// Tile all windows into the configured grid (one-shot).
     TileAll,
+    /// The client got through to a saved system with mosh, after the person
+    /// asked for it there: it is no longer kept on ssh.
+    MoshWorks {
+        name: String,
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+    },
     /// Toggle auto-tile mode.
     ToggleAutoTile,
     /// Send the focused window to grid cell N (1-based, row-major).
@@ -2336,6 +2344,18 @@ impl SessionCore {
         self.power_menu.form_open()
     }
 
+    /// Keep whether a saved system is always connected to with ssh.
+    /// Two of them can have the same name.
+    fn set_ssh_only(&mut self, (name, host, port): (&str, &str, Option<u16>), ssh_only: bool) {
+        let is_it = |s: &&mut crate::systems::RemoteSystem| s.name == name && s.host == host && s.port == port;
+        let Some(system) = self.systems.iter_mut().find(is_it).filter(|s| s.ssh_only != ssh_only) else { return };
+        system.ssh_only = ssh_only;
+        crate::dbg_log(&format!("systems: '{name}' ({host}) ssh_only={ssh_only}"));
+        if let Err(e) = crate::systems::save(&self.systems) {
+            crate::dbg_log(&format!("systems: save failed: {e}"));
+        }
+    }
+
     /// Carry out a confirmed power-menu outcome (button click or form submit).
     fn apply_power_outcome(&mut self, outcome: PowerOutcome) {
         match outcome {
@@ -2345,6 +2365,7 @@ impl SessionCore {
                 crate::dbg_log(&format!("stop: the desktop's Shut Down dialog, confirmed on screen: the app server and {} apps", self.apphost.list().len()));
                 self.shutdown = true;
             }
+            PowerOutcome::SshOnly { name, host, port, ssh_only } => self.set_ssh_only((&name, &host, port), ssh_only),
             PowerOutcome::Switch(spec) => {
                 crate::dbg_log(&format!("systems: switch to '{}' ({})", spec.name, spec.host));
                 self.switch_to = Some(spec);
@@ -2806,6 +2827,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     self.sync_app_size(id);
                 }
             }
+            ClientMsg::MoshWorks { name, host, port } => self.set_ssh_only((&name, &host, port), false),
             ClientMsg::TileAll => {
                 let grid = self.grid();
                 self.wm.tile_all(grid, self.cfg.tile_gap);

@@ -143,7 +143,7 @@ mod tests {
     use crate::systems::RemoteSystem;
 
     fn sys() -> Vec<RemoteSystem> {
-        vec![RemoteSystem { name: "ubuntu".into(), host: "me@10.0.0.7".into(), port: Some(2222), theme: None }]
+        vec![RemoteSystem { name: "ubuntu".into(), host: "me@10.0.0.7".into(), port: Some(2222), theme: None, ssh_only: false }]
     }
 
     #[test]

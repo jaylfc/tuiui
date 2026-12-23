@@ -44,6 +44,7 @@ pub mod openwith;
 pub mod fileops;
 pub mod filemanager;
 pub mod desktop;
+pub mod mosh;
 pub mod mouse;
 pub mod gpm;
 pub mod badge;

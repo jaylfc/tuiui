@@ -6,6 +6,19 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Breaking
+- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`).
+
+### Added
+- **Switching to another machine uses mosh when both machines have it.**
+  - **Why:** an ssh session hangs or ends when you close the lid or change the network, and on a slow line every key waits for the other machine. mosh keeps the session and shows your typing at once.
+  - **How:** nothing to set. Choose a machine under **host name ▾ → Systems** as before. tuiui uses mosh if version 1.4 or newer is on both machines, your locale is UTF-8, and a trial of 4 seconds at most shows that its packets (UDP ports 60000 to 61000) arrive. Otherwise it uses ssh, as until now, and says in one line why. tuiui does not bring mosh along.
+  - **Installing mosh:** if one of the two machines has none, tuiui offers to install it with apt, dnf or pacman, or else with Homebrew. It names the machine with its address, shows the exact command and runs it only after your `y`, in your terminal, so `sudo` asks you there. A `y` typed before the question does not count. After an `n` it uses ssh and does not ask again for that machine; the **⚙** next to it has **Install mosh and connect…** if you change your mind. On a machine kept on ssh, that setting goes only once mosh has worked there.
+  - **Passwords:** ssh asks once for each switch, as before. All steps share one connection, whose socket is in a folder only you can open and is removed at the end.
+  - **A machine that died** while connected with mosh leaves its session on the other side. The next switch there ends it, once nothing has come from it for a minute.
+  - **Limitations:** if the other machine goes away for good, mosh keeps waiting and shows `Last contact … [To quit: Ctrl-^ .]`; `Ctrl+^`, then `.`, brings you back to your own desktop. With mosh on both machines but its ports blocked, a switch takes about 4 seconds longer; **Always use ssh** saves them. A mosh older than 1.4 is not replaced, and none is offered where the packages of the system only have an older one (Ubuntu 22.04, for example); the switch uses ssh and says so.
+  - **Upgrade:** `tuiui reload` after the update, on the machine you sit at. The other machine needs no update. **Rollback:** reinstall the previous version. It ignores `ssh_only`, and drops it from the file when you add or remove a machine.
+
 ## [0.4.1] - 2026-12-23
 
 `tuiui kill --help` ended every running app instead of printing its help. Now help never runs a command, a mistyped command does nothing, and every command that would end a running app asks first, in words an agent can read too.
