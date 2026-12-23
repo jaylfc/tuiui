@@ -3731,6 +3731,8 @@ or a remote-side error — its authorized_keys was left untouched)",
                 }
                 (None, None) => continue, // handled by the non-cross path
             }
+            // The last two are the places; neither is an option.
+            args.insert(args.len() - 2, "--".into());
             cmds.push(args);
         }
         f.set_status(format!("transferring {} item(s) in the background (scp)…", cmds.len()));
