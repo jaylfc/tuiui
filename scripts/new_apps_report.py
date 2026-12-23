@@ -3,8 +3,8 @@
 and write a Markdown report of apps that are new in awesome-tuis.
 
 Usage: python3 scripts/new_apps_report.py <out.md>
-Prints the number of new apps to stdout. Used by the catalog-check GitHub Action
-to decide whether to open/update an alert issue.
+Prints the number of new apps to stdout. Used by the catalog-check GitHub Action,
+which puts the report into the summary of its run.
 """
 import json
 import subprocess
