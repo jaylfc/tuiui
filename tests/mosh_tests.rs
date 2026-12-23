@@ -43,9 +43,19 @@ impl Drop for Dir {
     }
 }
 
-fn utf8() {
+/// A UTF-8 terminal, and a sudo that refuses before the real one on the PATH:
+/// if the code under test ever forgets [`Programs::sh`], nothing is installed.
+fn setting() {
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| std::env::set_var("LC_ALL", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" }));
+    ONCE.call_once(|| {
+        std::env::set_var("LC_ALL", if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" });
+        let bin = Dir(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("no-sudo-{}", std::process::id())));
+        bin.script("sudo", "echo 'no sudo in a test' >&2; exit 1\n");
+        let path = format!("{}:{}", bin.0.display(), std::env::var("PATH").unwrap());
+        std::env::set_var("PATH", path);
+        // Needed until the last test ends.
+        std::mem::forget(bin);
+    });
 }
 
 fn spec(ssh_only: bool) -> SwitchSpec {
@@ -109,7 +119,7 @@ fn this_machine(d: &Dir, lines: &str, installs: &str) -> String {
 /// answers the look with `there`, and a mosh of `version` whose trial does
 /// `trial`. Returns what the person read and what was started, in order.
 fn run(d: &Dir, spec: &SwitchSpec, open: &str, there: &str, version: Option<&str>, trial: &str) -> (Vec<String>, Vec<String>, Option<i32>) {
-    utf8();
+    setting();
     let log = d.path("log");
     // `-S <socket>` comes first on every line that shares.
     let ssh = d.script(
@@ -286,7 +296,7 @@ impl Person for Printed {
 /// person who switches as often as it has specs; `installs` is what the
 /// installation there does. Returns the person and what ran.
 fn offered(name: &str, specs: &[SwitchSpec], answers: &[(&'static str, bool)], offers: &str, installs: &str) -> (Somebody, Vec<String>) {
-    utf8();
+    setting();
     let d = Dir::new(name);
     let (log, there) = (d.path("log"), d.path("installed"));
     let ssh = d.script(
@@ -344,7 +354,7 @@ fn without_an_answer_or_after_a_failure_it_is_ssh_and_nothing_is_kept() {
 
 #[test]
 fn a_no_for_this_machine_counts_wherever_the_person_goes() {
-    utf8();
+    setting();
     let d = Dir::new("here");
     let programs = Programs { ssh: d.script("ssh", "exit 0\n"), mosh: d.path("none"), sh: this_machine(&d, APT, "true"), not_wanted: Some(d.0.join("not-wanted")) };
     let mut person = Somebody { answers: vec![(HERE, false); 2], ..Default::default() };
@@ -361,7 +371,7 @@ const APT: &str = "user=1000\nsudo=yes\napt-get=/usr/bin/apt-get\noffers=1.4.0-1
 
 #[test]
 fn a_yes_for_this_machine_installs_it_here_and_uses_it() {
-    utf8();
+    setting();
     let d = Dir::new("yeshere");
     let mosh = d.path("mosh");
     // The installation brings a mosh.
@@ -378,7 +388,7 @@ fn a_yes_for_this_machine_installs_it_here_and_uses_it() {
 /// It is there, so no offer, whatever went wrong.
 #[test]
 fn a_mosh_here_that_fails_is_not_called_missing() {
-    utf8();
+    setting();
     for (name, text, mode) in [("exits", "exit 1\n", 0o755), ("hangs", "exec sleep 60\n", 0o755), ("cannot", "exit 0\n", 0o644)] {
         let d = Dir::new(name);
         let mosh = d.script("mosh", text);
@@ -450,7 +460,8 @@ fn asks_in_a_terminal() {
         return;
     }
     println!("READY");
-    std::thread::sleep(Duration::from_millis(700));
+    let typed = std::env::var("TUIUI_TEST_ASK").unwrap();
+    assert!(wait(20, || Path::new(&typed).exists()));
     println!("ANSWER {:?}", AtTerminal { uses_mosh: |_| {} }.agrees("Sure?"));
 }
 
@@ -460,7 +471,8 @@ fn only_an_answer_after_the_question_counts() {
     let pty = native_pty_system().openpty(PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
     let mut c = CommandBuilder::new(std::env::current_exe().unwrap());
     c.args(["--ignored", "--exact", "asks_in_a_terminal", "--nocapture"]);
-    c.env("TUIUI_TEST_ASK", "1");
+    let d = Dir::new("ask");
+    c.env("TUIUI_TEST_ASK", d.path("typed"));
     c.env("HOME", std::env::temp_dir());
     let mut child = pty.slave.spawn_command(c).unwrap();
     drop(pty.slave);
@@ -486,8 +498,10 @@ fn only_an_answer_after_the_question_counts() {
     };
     until("READY");
     std::io::Write::write_all(&mut keys, b"y\n").unwrap();
+    // The terminal shows it, so it waits there to be read.
+    until("y\r\n");
+    fs::write(d.path("typed"), "").unwrap();
     until("Sure? [y/n]");
-    std::thread::sleep(Duration::from_millis(300));
     std::io::Write::write_all(&mut keys, b"n\n").unwrap();
     let all = until("ANSWER ");
     let all = if all.contains("ANSWER Some(") { all } else { until("ANSWER Some(") };
@@ -512,7 +526,7 @@ fn the_real_programs() {
         eprintln!("skipped: set TUIUI_TEST_MOSH=1");
         return;
     }
-    utf8();
+    setting();
     let d = Dir::new("real");
     let p = |n: &str| d.path(n);
     for k in ["host", "me"] {
