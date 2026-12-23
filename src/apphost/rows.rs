@@ -184,7 +184,16 @@ mod tests {
         other.set(0, 1, Cell { ch: 'x', ..Default::default() });
         let good = Rows::between(Some(&picture), &other, 1);
         let full = Rows::between(None, &other, 1);
+        // Right in themselves, but for a picture of another size.
+        let of_size = |w, h| {
+            let old = CellBuffer::new(w, h);
+            let mut new = old.clone();
+            new.set(0, 0, Cell { ch: 'x', ..Default::default() });
+            Rows::between(Some(&old), &new, 1)
+        };
         let bad = [
+            of_size(2, 2),
+            of_size(3, 1),
             Rows { w: 4, ..good.clone() },
             Rows { h: 1, ..good.clone() },
             Rows { w: -1, h: -1, ..full.clone() },

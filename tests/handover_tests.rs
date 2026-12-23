@@ -129,7 +129,7 @@ fn picture(cols: i32, rows: i32) -> HostEvt {
     HostEvt::Frame {
         app: 1, grid, placements: vec![], images: vec![], alive: true,
         mouse: Default::default(), bells: 0, clip: None, title: None,
-        cursor: None, bracketed_paste: false, scroll_offset: 0,
+        cursor: None, bracketed_paste: false, scroll_offset: 0, rows: None,
     }
 }
 
