@@ -5845,9 +5845,11 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 }
 
-/// A character that no shell gives a meaning inside an absolute path.
+/// A character that no shell gives a meaning inside an absolute path. `[` and
+/// `]` can at most name another file, and scp 8.7 to 8.9 does not find such a
+/// name over SFTP.
 fn plain_in_shell(c: char) -> bool {
-    c.is_alphanumeric() || "/._-+,@%=:~#".contains(c)
+    c.is_alphanumeric() || "/._-+,@%=:~#[]".contains(c)
 }
 
 /// The arguments of the `scp` that copies `p` into the folder `cwd`. Each side
@@ -6296,13 +6298,13 @@ mod tests {
         let sftp = |s: &FmBackend, d: &FmBackend, p: &str, cwd: &str| {
             scp_args(s.as_ref(), d.as_ref(), p.as_ref(), cwd.as_ref()).unwrap().contains(&"-s".to_string())
         };
-        for bad in ["/a/$(id)", "/a/`id`", "/a/x;id", "/a/x|id", "/a/x&id", "/a/a b", "/a/it's", "/a/x\nid", "/a/[1]", "/a/x>y", "/a/\\x", "/a/\"x", "/a/*", "/a/{a,b}", "/a/!x"] {
+        for bad in ["/a/$(id)", "/a/`id`", "/a/x;id", "/a/x|id", "/a/x&id", "/a/a b", "/a/it's", "/a/x\nid", "/a/[1] $(id)", "/a/x>y", "/a/\\x", "/a/\"x", "/a/*", "/a/{a,b}", "/a/!x"] {
             assert!(sftp(&box_, &here, bad, "/b"), "{bad:?} read there");
             assert!(sftp(&here, &box_, "/b", bad), "{bad:?} written there");
             assert!(sftp(&nas, &box_, bad, "/b") && sftp(&nas, &box_, "/b", bad), "{bad:?} between two machines");
             assert!(!sftp(&here, &box_, bad, "/b") && !sftp(&box_, &here, "/b", bad), "{bad:?} is on this side only");
         }
-        for plain in ["/home/pi/My-file_1.2+3.tar.gz", "/a/Übung/日本", "/a/f~", "/a/C#/x=1,2@3%:"] {
+        for plain in ["/home/pi/My-file_1.2+3.tar.gz", "/a/Übung/日本", "/a/f~", "/a/C#/x=1,2@3%:", "/a/x[1].png"] {
             assert!(!sftp(&box_, &here, plain, plain) && !sftp(&here, &box_, plain, plain), "{plain}");
         }
         let args = scp_args(box_.as_ref(), None, "/a/a b".as_ref(), "/c".as_ref()).unwrap();

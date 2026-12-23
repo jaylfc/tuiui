@@ -33,9 +33,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ### Fixed
 - **The file manager copies files with special characters in their name between machines, also with an older `scp`.**
-  - **What was wrong:** `scp` before OpenSSH 9.0 (Ubuntu 22.04 and older, for example) passes the path on the other machine through the shell there. Names with spaces, quotes, brackets and the like did not arrive.
+  - **What was wrong:** `scp` before OpenSSH 9.0 (Ubuntu 22.04 and older, for example) passes the path on the other machine through the shell there. Names with spaces, quotes, parentheses and the like did not arrive.
   - **Now:** such paths are copied over SFTP, which takes them as they are. Paths with plain names are copied as before. Nothing to set.
-  - **Limitations:** needs OpenSSH 8.7 or newer on this machine and SFTP on the other one (the default of its ssh server). With an older `scp` such a file is not copied, and `~/tuiui-debug.log` says that `scp` failed. A name with a backslash cannot be copied from another machine.
+  - **Limitations:** needs OpenSSH 8.7 or newer on this machine and SFTP on the other one (the default of its ssh server). With an older `scp` such a file is not copied, and `~/tuiui-debug.log` says that `scp` failed. A name with a backslash cannot be copied from another machine, nor, with OpenSSH 8.7 to 8.9 here, one that has square brackets and one of the other special characters.
   - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
   - **What was wrong:** the launcher and the store looked only in the folders of `$PATH` and in `~/.local/bin`. opencode, Grok and Amp install into folders of their own and could be missing after the install. Kilo Code and the editor `kilo`, or the two different programs called `grok`, were listed for one another.
