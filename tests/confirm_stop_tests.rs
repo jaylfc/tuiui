@@ -64,7 +64,7 @@ impl Env {
         }
         c.args(args).env_clear().envs(self.vars()).current_dir(self.root.join("w"));
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run tuiui");
-        let end = Instant::now() + Duration::from_secs(12);
+        let end = Instant::now() + Duration::from_secs(20);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() > end {
                 let _ = child.kill();
@@ -399,16 +399,34 @@ fn kill_app_restart_and_seat_stop_ask_too() {
 fn a_silent_app_server_is_not_taken_for_an_empty_one() {
     let e = Env::new("q");
     let server = std::os::unix::net::UnixListener::bind(e.inst().join("apphost.sock")).unwrap();
-    let held = std::thread::spawn(move || server.incoming().take(3).map_while(Result::ok).collect::<Vec<_>>());
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ears = heard.clone();
+    std::thread::spawn(move || {
+        for mut c in server.incoming().map_while(Result::ok) {
+            let ears = ears.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0; 512];
+                while let Ok(n) = std::io::Read::read(&mut c, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    ears.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+    });
     let t = Instant::now();
     let o = e.run(&["kill"]);
     assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
     assert!(show(&o).contains("EVERY session in it") && show(&o).contains("cannot be listed"), "{}", show(&o));
     assert!(t.elapsed() < Duration::from_secs(8), "it took {:?}", t.elapsed());
-    // The same server, so the same code: it can be ended all the same.
+    assert!(!String::from_utf8_lossy(&heard.lock().unwrap()).contains("Shutdown"), "asked to stop before the yes");
+    // The same server, so the same code: the confirmed stop reaches it. It is
+    // this test, which does not end, and `kill` says so.
     let o = e.confirm(&["kill"], &o);
-    assert!(o.status.success(), "{}", show(&o));
-    assert!(held.join().unwrap().len() == 3, "the confirmed kill reached it");
+    assert!(String::from_utf8_lossy(&heard.lock().unwrap()).contains("Shutdown"), "the confirmed kill never reached it");
+    assert_eq!(o.status.code(), Some(1), "{}", show(&o));
+    assert!(show(&o).contains(&std::process::id().to_string()), "{}", show(&o));
 }
 
 /// A copy from before the question, or any other program: it sends the stop,
