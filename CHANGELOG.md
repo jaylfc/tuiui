@@ -7,6 +7,8 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Breaking
+- **A `tuiui` from before this version can no longer stop a running desktop.** Its `kill` sends the stop, but the desktop and the app server stay, and that older copy still reports success. So does any program that writes `"Shutdown"` to a tuiui socket itself.
+  - **What to do:** update every copy (`command -v -a tuiui` lists them) and use `tuiui kill` of this version, which asks and then confirms the stop to the running processes. Your own programs run `tuiui kill --json`, then `tuiui kill --confirm CODE`.
 - **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`, then run `tuiui reload`).
 
 ### Added
@@ -21,6 +23,13 @@ carry user-visible feature work and the occasional breaking config change.
 - **45 more apps in the store.** Newly listed in awesome-tuis, each with a recipe that brings what it needs. Among them the coding agents AgenC Core, Keen Code and SynapsCLI, the file managers elio and FileView, and Mole, sabiql, sshs, lfk, linear-tui and xleak. Find them in the store by name or category.
 
 ### Changed
+- **A stop that nobody confirmed ends nothing, whoever sends it.**
+  - **Why:** since 0.4.1 the commands ask first, but an older copy of tuiui or another program could still send the stop itself, and every app ended.
+  - **What:** the desktop and the app server end only for a stop that was confirmed for exactly these two processes within the last minute. Otherwise everything keeps running, and a notice and the log name the process that asked.
+  - **How:** nothing to set. `tuiui kill`, the **Shutdown** entry in the host-name menu and `Ctrl+Space` then `Q` work as before, with their question.
+  - **Upgrade:** `tuiui reload` protects the desktop. The app server is protected once it is of this version; tuiui starts that one by itself as soon as no app is running. **Rollback:** reinstall the previous version and `tuiui reload`.
+  - **Limitations:** it guards against mistakes. A program that may write to your files, or `kill PID`, can still end tuiui.
+- **`tuiui kill` and `kill-app` say "stopped" only when it is true.** They wait until the processes are gone, 10 seconds at most. If something still runs then, they name it and exit with 1; with `--json` the answer is `"stopped":false,"reason":"still running"`.
 - **A typed letter shows up sooner, and the desktop rests while nothing happens.**
   - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
   - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings, such as a new file in the desktop folder.
@@ -40,6 +49,12 @@ carry user-visible feature work and the occasional breaking config change.
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ### Fixed
+- **Only what you confirmed is stopped.** If a seat or an app became another process between the question and your yes, `seat stop`, `kill-app` and `restart` ended the new one unasked. Now they ask again and show it.
+- **`tuiui service uninstall` asks about the app server that the service really runs,** also when it was installed from a shell with another `XDG_RUNTIME_DIR`. If that one cannot be reached, it asks and says so.
+- **`tuiui seat stop` switches the seat off even if the app server does not answer.** Since 0.4.1 it only reported the error, and the seat opened again at the next start. It still reports the error, with exit code 1, and says what it did.
+- **The question "Restart the app server?" closes by itself when the app server has been replaced meanwhile.** Its apps were no longer the ones in the question.
+- **In a very narrow window, under 30 columns, Cancel and the button beside it no longer overlap** in the Shut Down, Remove and Add Remote dialogs, where a click on Cancel could confirm.
+- **`tuiui send APP -h` shows the help since 0.4.1,** as every other command does. To type `-h` into an app: `tuiui send APP -- -h`. (This was missing from the notes of 0.4.1.)
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
   - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
