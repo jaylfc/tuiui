@@ -458,8 +458,11 @@ pub enum ClientMsg {
     LaunchWarnYes,
     /// Dismiss the launch-warning dialog (Esc / n) without launching.
     LaunchWarnNo,
-    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill`.
+    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill`,
+    /// after it has asked.
     Shutdown,
+    /// Open the "Shut down tuiui?" dialog (`Ctrl+Space` then `Q`).
+    AskShutdown,
     /// Restart the frontend only, keeping the apphost (and apps) alive.
     Reload,
     /// Detach the currently attached client (apps keep running). Sent on the
@@ -522,6 +525,15 @@ pub enum ClientMsg {
 }
 
 impl ClientMsg {
+    /// Whether this ends running apps, or answers "yes" to a question on screen
+    /// about it. `tuiui msg` does not pass these on.
+    pub fn ends_apps(&self) -> bool {
+        matches!(
+            self,
+            ClientMsg::Shutdown | ClientMsg::ConfirmCloseYes | ClientMsg::ActivityKill | ClientMsg::ActivityConfirmKill
+        )
+    }
+
     /// What the debug log says about this message: its name, and content only
     /// for the variants listed here. A new variant logs its name alone, until
     /// someone decides that its content is never typed text, an argument or
@@ -2305,7 +2317,10 @@ impl SessionCore {
         match outcome {
             PowerOutcome::Detach => self.quit = true,
             PowerOutcome::Reload => self.reload = true,
-            PowerOutcome::Shutdown => self.shutdown = true,
+            PowerOutcome::Shutdown => {
+                crate::dbg_log(&format!("stop: the desktop's Shut Down dialog, confirmed on screen: the app server and {} apps", self.apphost.list().len()));
+                self.shutdown = true;
+            }
             PowerOutcome::Switch(spec) => {
                 crate::dbg_log(&format!("systems: switch to '{}' ({})", spec.name, spec.host));
                 self.switch_to = Some(spec);
@@ -2945,6 +2960,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
                         if self.disable_seat_for_app(app_id) {
+                            self.log_stop(AppId(app_id), "the Activity Monitor");
                             self.apphost.kill(AppId(app_id));
                         }
                     }
@@ -2954,6 +2970,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
                         if self.disable_seat_for_app(app_id) {
+                            self.log_stop(AppId(app_id), "the Activity Monitor");
                             self.apphost.kill(AppId(app_id));
                         }
                     }
@@ -3150,6 +3167,12 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::RenameCancel => {
                 self.rename = None;
             }
+            ClientMsg::ConfirmCloseYes if self.power_menu.confirm_open() => {
+                if let Some(outcome) = self.power_menu.confirm_key() {
+                    self.apply_power_outcome(outcome);
+                }
+            }
+            ClientMsg::ConfirmCloseNo if self.power_menu.confirm_open() => self.power_menu.close(),
             ClientMsg::ConfirmCloseYes => {
                 if let Some(action) = self.confirm_close.confirm() {
                     match action {
@@ -3173,6 +3196,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             ClientMsg::LaunchWarnNo => self.launch_warn.cancel(),
             ClientMsg::Shutdown => self.shutdown = true,
+            ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
             ClientMsg::Reload => self.reload = true,
             ClientMsg::DetachClient => {
                 self.quit = true;
@@ -4586,6 +4610,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     }
                 }
                 if let Some(app_id) = activity_kill {
+                    self.log_stop(AppId(app_id), "the Activity Monitor");
                     self.apphost.kill(AppId(app_id));
                 }
                 if store_activate {
@@ -4703,6 +4728,16 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
+    /// The log line of an app a person ends on screen. One that has ended
+    /// already is only cleared away, which is no stop.
+    fn log_stop(&self, aid: AppId, by: &str) {
+        if self.apphost.is_alive(aid) {
+            let cmd = self.apphost.launch_cmd(aid).map(|(c, _)| c).unwrap_or_default();
+            let cmd = crate::stopask::plain(cmd.rsplit('/').next().unwrap_or(&cmd));
+            crate::dbg_log(&format!("stop: {by}, confirmed on screen: app {} ({cmd})", aid.0));
+        }
+    }
+
     /// Detach from an app window: minimize it, the app keeps running. Not a
     /// close, so it is logged separately and never touches the close log.
     fn detach(&mut self, id: WindowId) {
@@ -4738,6 +4773,9 @@ or a remote-side error — its authorized_keys was left untouched)",
         if let Some(WinContent::App(aid)) = self.contents.remove(&id) {
             // An app server that is only out of reach keeps its apps.
             if cause != CloseCause::AppServerLost {
+                if matches!(cause, CloseCause::ConfirmClick | CloseCause::ConfirmKey) {
+                    self.log_stop(aid, "the close dialog");
+                }
                 self.apphost.kill(aid);
                 self.apphost.remove(aid);
             }
@@ -4835,8 +4873,8 @@ or a remote-side error — its authorized_keys was left untouched)",
             filemanager_context: self.filemanager_context(),
             desktop_editing: self.desktop_editing(),
             renaming: self.renaming(),
-            confirm_close: self.confirm_close_open(),
-            confirm_close_nav: self.confirm_close_open(),
+            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open(),
+            confirm_close_nav: self.confirm_close_open() || self.power_menu.confirm_open(),
             launch_warn: self.launch_warn_open(),
             power_editing: self.power_form_editing(),
             logs_focused: self.focused_is_logs(),

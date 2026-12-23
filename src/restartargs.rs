@@ -1,7 +1,7 @@
 //! Argument parsing and output text for `tuiui restart`, kept pure so it can
 //! be tested without an apphost.
 
-pub const USAGE: &str = "usage: tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]";
+pub const USAGE: &str = "usage: tuiui restart [--confirm CODE] <app> [--cwd DIR] [--json] [-- <cmd> [args...]]";
 
 /// The apphost protocol that introduced `Respawn`.
 pub const MIN_PROTO: u32 = 7;
@@ -40,7 +40,7 @@ pub fn parse(args: &[String]) -> Result<RestartArgs, String> {
                 }
                 break;
             }
-            v if v.starts_with("--") => return Err(format!("unknown option {v}\n{USAGE}")),
+            v if v.starts_with('-') => return Err(format!("unknown option {v}\n{USAGE}")),
             v => {
                 if app.is_some() {
                     return Err(format!("only one app target allowed\n{USAGE}"));
