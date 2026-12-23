@@ -6,6 +6,14 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Fixed
+- **`tuiui store` is stricter as root and about files in its way.**
+  - **As root without `--allow-root`** it no longer starts an installed agent to ask for its version: `list` leaves the version out, as does `install` for an app that is already there.
+  - **A file that cannot run, or a link to nowhere,** in the place where an installer puts its program now also stops the install, instead of being written over. A dead link that the same app left behind does not.
+- **An app server that you stop at the very moment tuiui connects to it stays stopped.** Before, tuiui could start it again within those few milliseconds.
+- **New service files are read by systemd also if it is busy at first.** tuiui asked once, after the files were written, and never again; now it asks up to three times, and `~/tuiui-debug.log` says so if all of them failed.
+- **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
+
 ### Added
 - **`tuiui store list` and `tuiui store install <id>`: the store for scripts and other programs.** Why: a program that starts coding agents on your machines, such as taOS, had no way to see which ones are there or to install a missing one. For 14 coding agents: Claude Code, Codex, opencode, Hermes, Kilo Code, Antigravity, Amp, Grok Build, Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot.
   - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.

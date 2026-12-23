@@ -1258,7 +1258,10 @@ pub fn refresh(files: &Files, running: &Path, run: &mut dyn FnMut(&[&str]) -> bo
             &mut out,
         );
         if out.iter().any(|o| matches!(o.action, Action::Updated | Action::Created)) {
-            run(&["daemon-reload"]);
+            // The files are right now, so no later start would ask again.
+            if !(0..3).any(|_| run(&["daemon-reload"])) {
+                crate::dbg_log("service: systemd did not read the new units, `systemctl --user daemon-reload` failed 3 times");
+            }
             let enabled = dir.join("default.target.wants").join(SYSTEMD_UNIT).exists();
             if created && enabled && !run(&["enable", SYSTEMD_SEATS_UNIT]) {
                 // Left in place it would read as disabled by the user for good.

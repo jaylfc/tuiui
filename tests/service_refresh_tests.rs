@@ -287,7 +287,7 @@ fn a_seats_unit_that_cannot_be_enabled_is_taken_away_again() {
     d.write(APP, &systemd_unit(d.exe(), &plain_env()));
     d.enable(APP);
     let (out, calls) = d.run(&d.units(), false);
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls, ["daemon-reload", "daemon-reload", "daemon-reload", &format!("enable {SEATS}")]);
     assert!(matches!(out.as_slice(), [o] if matches!(o.action, Action::Failed(_))), "{out:?}");
     assert!(!d.path(SEATS).exists(), "so the next start tries again");
 }

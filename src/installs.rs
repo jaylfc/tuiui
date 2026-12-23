@@ -103,13 +103,14 @@ impl Install {
         self.find_in(&search_dirs(), home().as_deref())
     }
 
-    /// Another program that the installer would replace: one it writes over in
-    /// its own folders or in `~/.local/bin`, and that no app of the list owns.
+    /// Another program that the installer would replace: anything it writes over
+    /// in its own folders or in `~/.local/bin`, also a file that cannot run or a
+    /// link to nowhere, and that no app of the list owns.
     pub fn in_the_way(&self, home: &Path) -> Option<PathBuf> {
         let dirs = self.dirs.iter().map(String::as_str).chain([".local/bin"]);
         let names = || self.programs.iter().chain(&self.replaces);
         dirs.flat_map(|d| names().map(move |n| home.join(d).join(n)))
-            .find(|p| is_program(p) && !all().iter().any(|a| a.proves(p)))
+            .find(|p| std::fs::symlink_metadata(p).is_ok() && !all().iter().any(|a| a.proves(p)))
     }
 
     /// Look for it in `dirs`, then in its own folders below `home`. The first
@@ -129,7 +130,10 @@ impl Install {
     }
 
     fn proves(&self, path: &Path) -> bool {
-        let Ok(real) = std::fs::canonicalize(path) else { return false };
+        // Of a link to nowhere, what is left of an app that was removed, the
+        // place it names.
+        let place = || Some(path.parent()?.join(std::fs::read_link(path).ok()?));
+        let Some(real) = std::fs::canonicalize(path).ok().or_else(place) else { return false };
         let name = real.to_string_lossy();
         self.proof.iter().any(|p| name.contains(p.as_str())) || self.starts.as_ref().is_some_and(|s| script_has(&real, s))
     }
@@ -245,6 +249,15 @@ mod tests {
         let real = d.program(".local/share/cursor-agent/versions/1/cursor-agent");
         d.link(&real, ".local/bin/agent");
         assert_eq!(grok.in_the_way(&d.0), None);
+        // A link to nowhere: left by one of the two it may go, else not.
+        std::fs::remove_file(&real).unwrap();
+        assert_eq!(grok.in_the_way(&d.0), None);
+        std::fs::remove_file(&agent).unwrap();
+        d.link(Path::new("../elsewhere/agent"), ".local/bin/agent");
+        assert_eq!(grok.in_the_way(&d.0), Some(agent.clone()));
+        std::fs::remove_file(&agent).unwrap();
+        std::fs::write(&agent, "notes").unwrap();
+        assert_eq!(grok.in_the_way(&d.0), Some(agent), "a file that cannot run");
     }
 
     #[test]
