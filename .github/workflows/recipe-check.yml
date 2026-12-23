@@ -53,7 +53,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Install every changed app
         env:
-          BASE: 4c755f99b00076f51bcc16ffb46dd6bfbd6b7365
+          BASE: 4b09b765484b296ac6217327e4d3d6aef34a541d
           SHARD: ${{ matrix.shard }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
