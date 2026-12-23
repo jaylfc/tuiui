@@ -13,6 +13,7 @@ could not be installed.
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -44,6 +45,20 @@ def programs(name):
     return {str(p): p.stat().st_mtime for p in (d / name for d in dirs) if p.is_file() and os.access(p, os.X_OK)}
 
 
+def loads(path):
+    """Whether the system can start it, all its libraries included. What the
+    program itself answers does not matter: many know no --version."""
+    with subprocess.Popen([path, "--version"], cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True) as p:
+        try:
+            out, _ = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, _ = p.communicate()
+    bad = re.search(r".*(error while loading shared libraries|Library not loaded|version `GLIBC|symbol lookup error|Symbol not found).*", out)
+    return bad and bad[0]
+
+
 def check(install, name):
     """Whether it is fine, what to say, and the end of the output."""
     before = programs(name)
@@ -60,7 +75,11 @@ def check(install, name):
     after = programs(name)
     new = [path for path, when in after.items() if before.get(path) != when]
     if new:
-        return True, f"`{new[0]}`", out
+        try:
+            bad = loads(new[0])
+        except OSError as e:
+            bad = str(e)
+        return not bad, f"`{new[0]}`" + (f" does not start: {bad}" if bad else ""), out
     return False, f"no new program `{name}`" + (f" (it was there before: {[*after][0]})" if after else ""), out
 
 

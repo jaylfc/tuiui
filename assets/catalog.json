@@ -4006,7 +4006,7 @@
   "bin": "ekphos",
   "category": "Productivity",
   "description": "A fast, lightweight, markdown research tool written in rust",
-  "homepage": "https://github.com/hanebox/ekphos"
+  "homepage": "https://github.com/nostacks/ekphos"
  },
  {
   "name": "elia",

@@ -34,6 +34,11 @@ EXCLUDE_APPS = {
     "catenavetus",       # has no command to start
 }
 
+# The list names a fork, the store installs the original.
+HOMEPAGES = {
+    "ekphos": "https://github.com/nostacks/ekphos",
+}
+
 # Binary names that differ from the project name (improves detection).
 BIN_OVERRIDES = {
     "bottom": "btm",
@@ -108,7 +113,7 @@ def main() -> int:
             "bin": guess_bin(name),
             "category": {"AI Agents": "AI"}.get(category, category),
             "description": m.group(3).strip(),
-            "homepage": m.group(2).strip(),
+            "homepage": HOMEPAGES.get(name.lower(), m.group(2).strip()),
         })
 
     apps.sort(key=lambda a: (a["category"].lower(), a["name"].lower()))

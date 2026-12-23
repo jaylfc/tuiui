@@ -1349,7 +1349,7 @@
   "verified": true
  },
  "blinkenlights": {
-  "install": "m=make; if [ \"$(uname)\" = Darwin ]; then brew install make && m=gmake; fi; cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/jart/blink . && ./configure && \"$m\" -j4 && \"$m\" install PREFIX=\"$HOME/.local\"",
+  "install": "m=make; if [ \"$(uname)\" = Darwin ]; then m=gmake; command -v gmake >/dev/null || brew install make || { echo \"blink needs GNU make: install Homebrew from https://brew.sh, then try again\"; exit 1; }; fi; cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/jart/blink . && ./configure && \"$m\" -j4 && \"$m\" install PREFIX=\"$HOME/.local\"",
   "method": "source",
   "os": [
    "macos",
