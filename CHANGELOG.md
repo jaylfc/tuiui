@@ -29,6 +29,12 @@ carry user-visible feature work and the occasional breaking config change.
 - **Seven more coding agents in the store:** Grok Build (xAI), Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot. Antigravity can now be installed from the store too.
 
 ### Changed
+- **A typed letter shows up sooner, and the desktop rests while nothing happens.**
+  - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
+  - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings, such as a new file in the desktop folder.
+  - **How:** nothing to set.
+  - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
+  - **Limitations:** the program in your terminal still looks for keys and pictures in steps of up to 16 ms. While no terminal is attached nothing changes.
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**
   - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A typed letter waited for the next of these steps.
   - **What:** it sleeps until an app or you do something, then sends only the apps that changed, once they have been silent for 2 ms, or for 8 ms while a larger part of a screen is being drawn, and after 16 ms at the latest; at most about 60 times a second. So a page that an app draws in several steps is shown whole in most cases. A key goes to the app at once. `tuiui ps` no longer copies screens to learn their size.

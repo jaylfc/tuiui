@@ -8,6 +8,7 @@
 //! `attach --takeover` sends `ClientMsg::DetachClient` (the attached client
 //! gets a normal detach) and connects once the daemon is free.
 
+use crate::apphost::wake::{Waiter, Wakers};
 use crate::apphost::AppHost;
 use crate::compositor::Compositor;
 use crate::config::Config;
@@ -59,13 +60,16 @@ pub fn run() -> std::io::Result<()> {
     // Whether a desktop client is attached right now (answered on the control
     // socket so a second `tuiui attach` can refuse / take over instead of hanging).
     let attached = Arc::new(AtomicBool::new(false));
+    // Wakes the loop of an attached desktop when something happens.
+    let wakers = Wakers::default();
     let ctl_listener = RebindListener::bind(&ctl_path, "daemon control").ok();
     if let Some(ctl_listener) = ctl_listener.clone() {
         ctl_listener.watch();
         let ctl_flag = Arc::clone(&ctl);
         let queue = Arc::clone(&ctl_queue);
         let attached = Arc::clone(&attached);
-        std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached));
+        let wakers = wakers.clone();
+        std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached, wakers));
     }
 
     // An update may have changed what `service install` writes. The service only
@@ -101,6 +105,7 @@ pub fn run() -> std::io::Result<()> {
     }
     let Some((apphost, replaced_at_startup)) = started? else { return Ok(()) };
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
+    core.wake_on_change(wakers.clone());
     // tsk-b7wpsh review 13436 item B: the first replacement can also happen in
     // `ensure_apphost()` above. Record it so a replacement that STILL reports
     // another build does not start the replace loop.
@@ -114,7 +119,7 @@ pub fn run() -> std::io::Result<()> {
     // Start the background system poller and feed its shared snapshot to the
     // session so the menubar tray reflects live host state. Keep `_poller` bound
     // for the daemon's lifetime so its thread is not detached/dropped.
-    let _poller = crate::poller::SystemPoller::start();
+    let _poller = crate::poller::SystemPoller::start(wakers.clone());
     core.attach_tray_state(_poller.state());
     // Rebuild windows for any apps the apphost already owns (reload / crash
     // recovery). Only auto-launch the configured apps on a truly fresh start.
@@ -244,7 +249,7 @@ pub fn run() -> std::io::Result<()> {
             // not bounce the client that is attaching now.
             core.clear_quit();
             attached.store(true, Ordering::SeqCst);
-            serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue);
+            serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue, &wakers);
             attached.store(false, Ordering::SeqCst);
             // A CLI that saw us attached skipped its wake poke; apply anything
             // it queued now rather than waiting for the next connection.
@@ -592,12 +597,52 @@ fn socket_accepts(path: &std::path::Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-/// Shortest time between two frames.
+/// Shortest time between two frames that were sent.
 const TICK: Duration = Duration::from_millis(16);
+
+/// Shortest time after a look that found nothing to send. Short, because the
+/// answer of an app often follows a key by a few milliseconds.
+const TICK_NO_NEWS: Duration = Duration::from_millis(4);
+
+/// Without any event the loop looks this often, for what only time brings: a
+/// seat's restart, a new file on the desktop, the next app server.
+const LOOK_AT_LEAST: Duration = Duration::from_millis(250);
 
 /// An attached desktop is drawn at least this often, for the few things that
 /// only time changes: a notice that ends, the ages in the activity monitor.
 const REDRAW_AT_LEAST: Duration = Duration::from_secs(1);
+
+/// Pass on what the client sends, and wake the loop for each message and for the end.
+fn read_client(stream: UnixStream, tx: mpsc::Sender<ClientMsg>, waiter: &Waiter) {
+    let mut r = BufReader::new(stream);
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        match crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE) {
+            Ok(0) => break, // EOF == detached
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    crate::dbg_log(&format!(
+                        "daemon: client sent a line over the {} byte limit; closing that connection",
+                        crate::protocol::MAX_CLIENT_LINE
+                    ));
+                }
+                break;
+            }
+            Ok(_) => {
+                if let Ok(msg) = serde_json::from_slice::<ClientMsg>(line.trim_ascii()) {
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                    waiter.set(0);
+                }
+            }
+        }
+    }
+    // First the end of the channel, then the wake, or the loop finds it empty.
+    drop(tx);
+    waiter.set(0);
+}
 
 /// Serve one attached client until it detaches (socket closes) or asks to detach.
 fn serve_client(
@@ -606,38 +651,16 @@ fn serve_client(
     stream: UnixStream,
     ctl: &Arc<AtomicU8>,
     ctl_queue: &CtlQueue,
+    wakers: &Wakers,
 ) {
     let Ok(reader_stream) = stream.try_clone() else { return };
     let mut writer = stream;
+    let waiter = wakers.register();
 
     // Read client messages on a thread; the main loop drains them and ticks.
     let (tx, rx) = mpsc::channel::<ClientMsg>();
-    std::thread::spawn(move || {
-        let mut r = BufReader::new(reader_stream);
-        let mut line: Vec<u8> = Vec::new();
-        loop {
-            line.clear();
-            match crate::protocol::read_line_capped(&mut r, &mut line, crate::protocol::MAX_CLIENT_LINE) {
-                Ok(0) => break, // EOF == detached
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::InvalidData {
-                        crate::dbg_log(&format!(
-                            "daemon: client sent a line over the {} byte limit; closing that connection",
-                            crate::protocol::MAX_CLIENT_LINE
-                        ));
-                    }
-                    break;
-                }
-                Ok(_) => {
-                    if let Ok(msg) = serde_json::from_slice::<ClientMsg>(line.trim_ascii()) {
-                        if tx.send(msg).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let wake = Arc::clone(&waiter);
+    std::thread::spawn(move || read_client(reader_stream, tx, &wake));
 
     // Force a full repaint for the freshly attached client.
     comp.resize(comp.width(), comp.height());
@@ -650,10 +673,14 @@ fn serve_client(
     // longer knows about, so only a full re-baseline is trustworthy.
     let mut clear_pending = true;
     let mut drawn: Option<Instant> = None;
+    // No look at the apps and no frame before this moment.
+    let mut rest_until = Instant::now();
     let mut sent: Option<(Option<crate::geometry::Point>, crate::protocol::Flags, Vec<crate::protocol::ImagePlacement>)> = None;
 
     loop {
-        // Apply all pending input.
+        // Before looking: what comes during the look sets it again.
+        waiter.clear();
+        // Apply all pending input, also while the loop rests between two frames.
         loop {
             match rx.try_recv() {
                 Ok(ClientMsg::Resize { w, h }) => {
@@ -673,6 +700,11 @@ fn serve_client(
         apply_ctl(ctl, ctl_queue, core);
         if core.shutdown_requested() {
             return;
+        }
+
+        if Instant::now() < rest_until {
+            waiter.wait_until(rest_until);
+            continue;
         }
 
         // Before the pumps: an app event that lands while they run must still
@@ -700,7 +732,7 @@ fn serve_client(
         let due = drawn.is_none_or(|t| t.elapsed() >= REDRAW_AT_LEAST);
         // `|`, not `||`: the change must be taken either way.
         if !(core.take_changed() | sources | clear_pending | leaving | due) {
-            std::thread::sleep(TICK);
+            waiter.wait_until(Instant::now() + LOOK_AT_LEAST);
             continue;
         }
         drawn = Some(Instant::now());
@@ -760,7 +792,9 @@ fn serve_client(
         if core.reload_requested() {
             return; // reload flag delivered; daemon will restart, apphost untouched
         }
-        std::thread::sleep(TICK);
+        // A host that does not count its changes looks changed every time.
+        let rest = if news || core.apphost_mut().change_count().is_none() { TICK } else { TICK_NO_NEWS };
+        rest_until = Instant::now() + rest;
     }
 }
 
@@ -794,7 +828,7 @@ fn apply_ctl(ctl: &Arc<AtomicU8>, queue: &CtlQueue, core: &mut SessionCore) -> b
 /// Accept control connections for the daemon's lifetime, flipping the shared flag
 /// on `Shutdown` / `Reload`. Each connection is one short-lived message from the
 /// `tuiui kill` / `tuiui reload` CLI.
-fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>) {
+fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>, wakers: Wakers) {
     while let Some(stream) = listener.accept(|| true) {
         if !crate::peercred::check_or_log(&stream, "daemon control") {
             continue;
@@ -826,6 +860,69 @@ fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue,
                 }
                 Err(_) => {}
             }
+            wakers.wake_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wait for the wake itself, not for a moment, so a slow machine cannot fail it.
+    fn woken(waiter: &crate::apphost::wake::Waiter) -> bool {
+        waiter.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        waiter.is_set()
+    }
+
+    #[test]
+    fn a_message_of_the_client_and_its_end_wake_the_loop() {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        let waiter = Wakers::default().register();
+        waiter.clear();
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::clone(&waiter);
+        std::thread::spawn(move || read_client(daemon, tx, &wake));
+
+        let mut line = serde_json::to_vec(&ClientMsg::Key(b"a".to_vec())).unwrap();
+        line.push(b'\n');
+        client.write_all(&line).unwrap();
+        assert!(woken(&waiter), "a message");
+        assert!(rx.try_recv().is_ok(), "woken before the message was there");
+
+        waiter.clear();
+        drop(client);
+        assert!(woken(&waiter), "the end");
+        assert_eq!(rx.try_recv().err(), Some(mpsc::TryRecvError::Disconnected), "woken before the end was there");
+    }
+
+    /// The `tuiui` command does not poke the loop while a client is attached.
+    #[test]
+    fn a_control_message_wakes_the_loop() {
+        let dir = std::env::temp_dir().join(format!("tuiui-ctl-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.sock");
+        let listener = RebindListener::bind(&path, "test").unwrap();
+        let (ctl, queue, wakers) = (Arc::new(AtomicU8::new(CTL_NONE)), CtlQueue::default(), Wakers::default());
+        let waiter = wakers.register();
+        {
+            let (listener, ctl, queue) = (listener.clone(), ctl.clone(), queue.clone());
+            std::thread::spawn(move || serve_control(&listener, ctl, queue, Default::default(), wakers));
+        }
+        let send = |msg: &ClientMsg| {
+            let mut line = serde_json::to_vec(msg).unwrap();
+            line.push(b'\n');
+            UnixStream::connect(&path).unwrap().write_all(&line).unwrap();
+        };
+        waiter.clear();
+        send(&ClientMsg::OpenSettings);
+        assert!(woken(&waiter), "a queued message");
+        assert_eq!(queue.lock().unwrap().len(), 1, "woken before the message was there");
+        waiter.clear();
+        send(&ClientMsg::Reload);
+        assert!(woken(&waiter), "a reload");
+        assert_eq!(ctl.load(Ordering::SeqCst), CTL_RELOAD, "woken before the flag was there");
+        listener.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

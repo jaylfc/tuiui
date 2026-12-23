@@ -681,6 +681,8 @@ pub struct SessionCore {
     launch_warn: LaunchWarn,
     /// Shared host-state snapshot refreshed by the daemon's `SystemPoller`.
     tray_state: std::sync::Arc<std::sync::RwLock<crate::system::SystemState>>,
+    /// Wakes the loop that draws this session, for what happens on other threads.
+    wakers: crate::apphost::wake::Wakers,
     /// Something in here changed since the last [`take_changed`](Self::take_changed).
     changed: bool,
     /// What the host and the tray looked like at the last
@@ -900,6 +902,7 @@ impl SessionCore {
             quiet_apply: false,
             replace_state: None,
             replace_job: None,
+            wakers: Default::default(),
             replace_owed: false,
             lost: None,
             launch_queue: LaunchQueue::default(),
@@ -1047,8 +1050,10 @@ impl SessionCore {
             lost.tried = true;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let wakers = self.wakers.clone();
         std::thread::spawn(move || {
             let _ = tx.send(work());
+            wakers.wake_all();
         });
         self.replace_job = Some(rx);
     }
@@ -1487,6 +1492,7 @@ impl SessionCore {
     /// `restore_windows_from_host` if anything is still listed.
     pub fn set_apphost(&mut self, apphost: Box<dyn AppHost>) {
         self.apphost = apphost;
+        self.apphost.wake_on_change(&self.wakers);
         // tsk-b7wpsh review 13436 item B: `set_apphost` is only ever called to
         // swap in a replacement after an old-build app server has exited, so a
         // swap means a replacement has been performed this daemon life. Record
@@ -2215,6 +2221,14 @@ impl SessionCore {
         state: std::sync::Arc<std::sync::RwLock<crate::system::SystemState>>,
     ) {
         self.tray_state = state;
+    }
+
+    /// Wake these threads when something for this session happens on another one:
+    /// an app shows something, a thumbnail or the next app server is ready.
+    pub fn wake_on_change(&mut self, wakers: crate::apphost::wake::Wakers) {
+        self.apphost.wake_on_change(&wakers);
+        self.thumb_loader.wake_on_finish(&wakers);
+        self.wakers = wakers;
     }
 
     /// Whether an app or the tray changed since the last call. Ask before
@@ -7898,6 +7912,9 @@ mod tests {
         fn build_version(&self) -> Option<String> {
             self.inner.lock().unwrap().build.clone()
         }
+        fn wake_on_change(&mut self, wakers: &crate::apphost::wake::Wakers) {
+            wakers.wake_all();
+        }
     }
 
     /// tsk-b7wpsh review item 1 (RED on 8f22ffc): swapping the app server must
@@ -8056,6 +8073,25 @@ mod tests {
             core.poll_replacement();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// The desktop loop sleeps meanwhile: the finished job wakes it, and the
+    /// next app server is told whom to wake.
+    #[test]
+    fn a_finished_replacement_wakes_the_desktop_and_so_does_the_next_app_server() {
+        let mut core = SessionCore::with_apphost(100, 30, Config::default(), Box::new(ReplaceTestHost::new(None, 11)));
+        let wakers = crate::apphost::wake::Wakers::default();
+        let waiter = wakers.register();
+        core.wake_on_change(wakers);
+        let tx = swap(&mut core);
+        waiter.clear();
+        tx.send(new_server()).unwrap_or_else(|_| panic!("the worker is gone"));
+        waiter.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        assert!(waiter.is_set(), "the finished job");
+        waiter.clear();
+        core.poll_replacement();
+        assert!(!core.replacement_running(), "woken before the result was there");
+        assert!(waiter.is_set(), "the next app server was not told whom to wake");
     }
 
     fn new_server() -> Replaced {

@@ -3,6 +3,7 @@
 //! the last frame each app pushed.
 
 use crate::apphost::proto::{recv, send, HostEvt, HostReq, InputOutcome};
+use crate::apphost::wake::Wakers;
 use crate::apphost::{AppHost, AppId};
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
@@ -11,7 +12,7 @@ use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -99,6 +100,8 @@ pub struct RemoteAppHost {
     /// or a read fails: nobody will answer a request any more.
     connected: Arc<AtomicBool>,
     by_service: bool,
+    /// Who the reader loop wakes, once somebody asked for it.
+    wakers: Arc<OnceLock<Wakers>>,
 }
 
 impl RemoteAppHost {
@@ -113,6 +116,7 @@ impl RemoteAppHost {
         let pending_replace: PendingReplace = Arc::new(Mutex::new(HashMap::new()));
         let inflight: Inflight = Arc::new(Mutex::new(HashMap::new()));
         let connected = Arc::new(AtomicBool::new(true));
+        let wakers: Arc<OnceLock<Wakers>> = Arc::default();
 
         // The server sends Roster first; read it synchronously so the frontend
         // can rebuild windows immediately after connect. A peer that does not
@@ -134,9 +138,12 @@ impl RemoteAppHost {
             let pending_replace = pending_replace.clone();
             let inflight = inflight.clone();
             let connected = connected.clone();
-            std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected));
+            let wakers = wakers.clone();
+            std::thread::spawn(move || {
+                reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected, &wakers);
+            });
         }
-        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service })
+        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, wakers })
     }
 
     /// Tell the apphost process to exit (full shutdown). Best-effort.
@@ -159,16 +166,24 @@ fn reader_loop_buffered(
     pending_replace: PendingReplace,
     inflight: Inflight,
     connected: Arc<AtomicBool>,
+    wakers: &OnceLock<Wakers>,
 ) {
+    let wake = || {
+        if let Some(w) = wakers.get() {
+            w.wake_all();
+        }
+    };
     while let Ok(Some(evt)) = recv::<HostEvt, _>(&mut r) {
         apply_evt(evt, &cache, &pending, &pending_replace, &inflight);
         cache.lock().unwrap().changes += 1;
+        wake();
     }
     // Our connection is closed. Mark it before dropping the reply channels, so
     // a request made right now cannot wait for an answer that never comes.
     connected.store(false, Ordering::SeqCst);
     pending_replace.lock().unwrap().clear();
     pending.lock().unwrap().clear();
+    wake();
 }
 
 fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending_replace: &PendingReplace, inflight: &Inflight) {
@@ -369,6 +384,12 @@ impl AppHost for RemoteAppHost {
         Some(self.cache.lock().unwrap().changes)
     }
 
+    fn wake_on_change(&mut self, wakers: &Wakers) {
+        let _ = self.wakers.set(wakers.clone());
+        // For what came before anybody could be woken.
+        wakers.wake_all();
+    }
+
     fn proto_version(&self) -> u32 {
         self.cache.lock().unwrap().proto
     }
@@ -509,6 +530,50 @@ impl AppHost for RemoteAppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wait for the wake itself, not for a moment, so a slow machine cannot fail it.
+    fn woken(waiter: &crate::apphost::wake::Waiter) -> bool {
+        waiter.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        waiter.is_set()
+    }
+
+    /// The desktop loop sleeps, so each event of the app server and the end of
+    /// the connection have to wake it.
+    #[test]
+    fn each_event_and_the_lost_connection_wake_the_desktop() {
+        let dir = std::env::temp_dir().join(format!("tuiui-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (go, step) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut s = listener.accept().unwrap().0;
+            send(&mut s, &HostEvt::Roster { apps: vec![], proto: 12, build: None }).unwrap();
+            step.recv().unwrap();
+            send(&mut s, &HostEvt::SpawnFailed { req_id: 77, error: "x".into() }).unwrap();
+            step.recv().unwrap();
+        });
+        let wakers = Wakers::default();
+        let waiter = wakers.register();
+        waiter.clear();
+        let mut host = RemoteAppHost::connect(&path).unwrap();
+        host.wake_on_change(&wakers);
+        assert!(waiter.is_set(), "what came before anybody could be woken");
+
+        waiter.clear();
+        let before = host.change_count();
+        go.send(()).unwrap();
+        assert!(woken(&waiter), "an event of the app server");
+        assert_ne!(host.change_count(), before, "woken before the event was there");
+
+        waiter.clear();
+        go.send(()).unwrap();
+        assert!(woken(&waiter), "the lost connection");
+        assert!(host.connection_lost(), "woken before the end was there");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::apphost::AppHost;
 
     #[test]

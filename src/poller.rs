@@ -3,6 +3,7 @@
 //! (WiFi/volume/Bluetooth) refresh ~every three seconds. All shell-outs are
 //! timeout-guarded, so the poller can never hang the desktop.
 
+use crate::apphost::wake::Wakers;
 use crate::system::{backend, BatteryInfo, ClockInfo, SystemState};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -15,10 +16,11 @@ pub struct SystemPoller {
 impl SystemPoller {
     /// Spawn the poller thread and return a handle whose `state()` is updated in
     /// place. The thread runs for the lifetime of the process (daemon).
-    pub fn start() -> Self {
+    /// It wakes `wakers` when something in the snapshot changed.
+    pub fn start(wakers: Wakers) -> Self {
         let state = Arc::new(RwLock::new(SystemState::default()));
         let worker = state.clone();
-        std::thread::spawn(move || run(worker));
+        std::thread::spawn(move || run(worker, wakers));
         SystemPoller { state }
     }
 
@@ -28,7 +30,20 @@ impl SystemPoller {
     }
 }
 
-fn run(state: Arc<RwLock<SystemState>>) {
+/// Change the shared snapshot, and wake the desktop only if that made a difference.
+fn update(state: &RwLock<SystemState>, wakers: &Wakers, change: impl FnOnce(&mut SystemState)) {
+    let changed = {
+        let Ok(mut s) = state.write() else { return };
+        let before = s.clone();
+        change(&mut s);
+        *s != before
+    };
+    if changed {
+        wakers.wake_all();
+    }
+}
+
+fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers) {
     let backend = backend();
     let mut sys = sysinfo::System::new_all();
     let mut last_slow = Instant::now()
@@ -40,13 +55,14 @@ fn run(state: Arc<RwLock<SystemState>>) {
     // never delay the clock/CPU updates.
     {
         let state = state.clone();
+        let wakers = wakers.clone();
         std::thread::spawn(move || loop {
             let online = probe_remotes();
             let events = read_khal_events();
-            if let Ok(mut s) = state.write() {
+            update(&state, &wakers, |s| {
                 s.remotes_online = online;
                 s.events = events;
-            }
+            });
             std::thread::sleep(Duration::from_secs(20));
         });
     }
@@ -68,7 +84,7 @@ fn run(state: Arc<RwLock<SystemState>>) {
             None
         };
 
-        if let Ok(mut s) = state.write() {
+        update(&state, &wakers, |s| {
             s.clock = clock;
             s.cpu_pct = cpu_pct;
             s.mem.used = used;
@@ -81,7 +97,7 @@ fn run(state: Arc<RwLock<SystemState>>) {
                 s.known_networks = r.known_networks;
                 s.caps = caps;
             }
-        }
+        });
 
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -233,6 +249,17 @@ fn parse_pmset_batt(out: &str) -> Option<BatteryInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_different_snapshot_wakes_the_desktop() {
+        let (state, wakers) = (RwLock::new(SystemState::default()), Wakers::default());
+        let waiter = wakers.register();
+        waiter.clear();
+        update(&state, &wakers, |s| s.cpu_pct = 0.0);
+        assert!(!waiter.is_set(), "nothing changed");
+        update(&state, &wakers, |s| s.cpu_pct = 12.0);
+        assert!(waiter.is_set(), "a new number");
+    }
 
     #[test]
     fn pmset_output_parses_pct_and_charging() {

@@ -217,6 +217,15 @@ fn idle_daemon_and_apphost_never_pin_a_core() {
     );
 }
 
+/// How often the main thread of `pid`, the desktop loop, has gone to sleep.
+/// It counts turns of the loop, so a slow machine does not change it.
+#[cfg(target_os = "linux")]
+fn times_slept(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/status")).expect("the daemon runs");
+    let line = status.lines().find_map(|l| l.strip_prefix("voluntary_ctxt_switches:")).expect("a count");
+    line.trim().parse().unwrap()
+}
+
 /// A desktop client without a terminal: keeps the screen the daemon sent.
 struct Client {
     sock: std::os::unix::net::UnixStream,
@@ -305,7 +314,11 @@ fn an_idle_attached_desktop_sends_few_frames_and_no_stale_picture() {
     });
     c.wait_for("echo");
     c.frames(Duration::from_secs(2));
+    #[cfg(target_os = "linux")]
+    let slept = times_slept(servers.daemon.id());
     let idle = c.frames(Duration::from_secs(4));
+    #[cfg(target_os = "linux")]
+    let slept = times_slept(servers.daemon.id()) - slept;
 
     // Typed after a quiet spell, so the loop is not drawing anyway.
     c.send(&ClientMsg::Key(b"marmalade".to_vec()));
@@ -332,4 +345,89 @@ fn an_idle_attached_desktop_sends_few_frames_and_no_stale_picture() {
     drop(servers);
     let _ = std::fs::remove_dir_all(&r.dir);
     assert!(idle <= 40, "{idle} frames in 4 s to a client of an idle desktop; the tray needs about 4");
+    // About 250 when it looked every 16 ms, about 25 now that it is woken.
+    #[cfg(target_os = "linux")]
+    println!("the desktop loop woke up {slept} times in 4 s");
+    #[cfg(target_os = "linux")]
+    assert!(slept <= 100, "the desktop loop woke up {slept} times in 4 s although nothing happened");
+}
+
+/// How long each of `keys` letters takes from the client, or from a `tuiui`
+/// command on the control socket, to the picture with it. In milliseconds, sorted.
+fn key_to_picture(tag: &str, keys: usize, by_command: bool) -> Vec<f64> {
+    let r = Root::new(tag);
+    let apphost = r.cmd(&["--apphost"]).spawn().expect("spawn apphost");
+    wait_socket(r.inst().join("apphost.sock"), 8);
+    let daemon = r.cmd(&["--daemon"]).spawn().expect("spawn daemon");
+    wait_socket(r.inst().join("daemon-ctl.sock"), 8);
+    let servers = Servers { apphost, daemon };
+    let mut c = Client::attach(&r, 100, 30);
+    c.send(&ClientMsg::Launch {
+        name: "echo".into(),
+        command: "cat".into(),
+        args: vec![],
+        cwd: None,
+        maximized: false,
+        answers: vec![],
+        answer_timeout: 0,
+    });
+    c.wait_for("echo");
+    c.frames(Duration::from_secs(1));
+    let mut times: Vec<f64> = (0..keys)
+        .map(|i| {
+            if i % 20 == 0 {
+                c.send(&ClientMsg::Key(b"\r".to_vec()));
+                // The app repeats the line.
+                c.frames(Duration::from_millis(300));
+            }
+            // Different gaps, so that the keys do not fall in step with a clock.
+            c.frames(Duration::from_millis(40 + i as u64 * 7 % 23));
+            // Every line begins with another letter: when lines that look the same
+            // scroll, the picture does not change.
+            let key = b'A' + ((i + i / 20 * 7) % 26) as u8;
+            let msg = ClientMsg::Key(vec![key]);
+            let t = Instant::now();
+            if by_command {
+                let mut line = serde_json::to_vec(&msg).unwrap();
+                line.push(b'\n');
+                let mut ctl = std::os::unix::net::UnixStream::connect(r.inst().join("daemon-ctl.sock")).unwrap();
+                std::io::Write::write_all(&mut ctl, &line).unwrap();
+            } else {
+                c.send(&msg);
+            }
+            // The letter in a changed cell, not on the screen: it may be there already.
+            loop {
+                assert!(t.elapsed() < Duration::from_secs(5), "the letter never came");
+                let line = c.lines.recv_timeout(Duration::from_secs(5)).expect("a picture");
+                let f: FrameMsg = serde_json::from_slice(&line).expect("a frame");
+                if f.changes.iter().any(|c| c.cell.ch == key as char) {
+                    break;
+                }
+            }
+            t.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    drop(servers);
+    let _ = std::fs::remove_dir_all(&r.dir);
+    times
+}
+
+/// The desktop loop sleeps up to 250 ms. A key, its echo and a command have to
+/// wake it: without one of these wakes most keys take about that long.
+#[test]
+fn a_key_a_command_and_the_echo_do_not_wait_for_the_next_look() {
+    for by_command in [false, true] {
+        let times = key_to_picture(if by_command { "kc" } else { "kk" }, 15, by_command);
+        assert!(times[7] < 100.0, "by command: {by_command}, median {:.0} ms: {times:.0?}", times[7]);
+    }
+}
+
+/// A measurement, not a check:
+/// `cargo test --release --test idle_guard_tests measure -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn measure_key_to_picture() {
+    let t = key_to_picture("kp", 200, false);
+    println!("key to picture, {} keys: median {:.1} ms, p99 {:.1} ms, worst {:.1} ms", t.len(), t[100], t[198], t[199]);
 }
