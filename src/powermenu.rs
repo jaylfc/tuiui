@@ -66,6 +66,8 @@ pub enum PowerOutcome {
     /// machine's SSH key from that system's remote `authorized_keys` (best-effort
     /// — the inverse of the key copy that adding it performed).
     Forget { name: String, revoke: Option<RemoteSystem> },
+    /// Keep whether a saved system is always connected to with ssh.
+    SshOnly { name: String, host: String, port: Option<u16>, ssh_only: bool },
 }
 
 /// Result of routing a click into an open power menu. While the menu is open it
@@ -100,6 +102,13 @@ struct ForgetConfirm {
     revoke: bool,
 }
 
+/// The "how to connect" dialog of a saved system.
+struct LinkDialog {
+    sys: RemoteSystem,
+    /// The checkbox; `sys` keeps what is saved.
+    ssh_only: bool,
+}
+
 impl AddForm {
     /// Build the system + setup password from the form, if it is valid (the SSH
     /// target is the only required field; the name defaults to the host).
@@ -117,7 +126,7 @@ impl AddForm {
         let theme = (self.theme_idx > 0).then(|| theme_choices()[self.theme_idx].to_string());
         let password = (!self.password.is_empty()).then(|| self.password.clone());
         Some(PowerOutcome::AddAndConnect {
-            system: RemoteSystem { name, host, port, theme },
+            system: RemoteSystem { name, host, port, theme, ssh_only: false },
             password,
         })
     }
@@ -129,8 +138,13 @@ impl AddForm {
 pub struct PowerMenu {
     open: bool,
     confirm: Option<PowerAction>,
+    /// The confirm dialog's action button is selected. Off when it opens: Enter
+    /// alone changes nothing.
+    confirm_yes: bool,
     /// The "forget this system?" dialog (with the optional key-revoke toggle).
     forget: Option<ForgetConfirm>,
+    /// The "how to connect to this system" dialog.
+    link: Option<LinkDialog>,
     systems_open: bool,
     form: Option<AddForm>,
 }
@@ -176,6 +190,41 @@ fn systems_row_rect(w: i32, n_systems: usize, i: usize) -> Rect {
 fn forget_rect(w: i32, n_systems: usize, i: usize) -> Rect {
     let r = systems_row_rect(w, n_systems, i);
     Rect::new(r.x + r.w - 2, r.y, 2, 1)
+}
+
+/// The ⚙ (how to connect) hot-zone, left of the ✕.
+fn link_rect(w: i32, n_systems: usize, i: usize) -> Rect {
+    let x = forget_rect(w, n_systems, i);
+    Rect::new(x.x - 2, x.y, 2, 1)
+}
+
+/// The centered "how to connect" dialog.
+fn link_dialog_rect(w: i32, h: i32) -> Rect {
+    let box_w = 56.min((w - 2).max(24));
+    let box_h = 10.min(h.max(8));
+    Rect::new((w - box_w) / 2, ((h - box_h) / 2).max(0), box_w, box_h)
+}
+
+/// The clickable `[ ] Always use ssh` row.
+fn link_checkbox_rect(w: i32, h: i32) -> Rect {
+    let d = link_dialog_rect(w, h);
+    Rect::new(d.x + 2, d.y + 3, d.w - 4, 1)
+}
+
+/// The clickable "Install mosh and connect" row, if there is one free above the
+/// buttons.
+fn link_install_rect(w: i32, h: i32) -> Option<Rect> {
+    let d = link_dialog_rect(w, h);
+    (d.h > 8).then(|| Rect::new(d.x + 2, d.y + 6, INSTALL_MOSH.chars().count() as i32, 1))
+}
+
+const INSTALL_MOSH: &str = "Install mosh and connect…";
+
+/// Screen rects of that dialog's `(Cancel, Save)` buttons.
+fn link_buttons(w: i32, h: i32) -> (Rect, Rect) {
+    let d = link_dialog_rect(w, h);
+    let by = d.y + d.h - 2;
+    (Rect::new(d.x + 2, by, 10, 1), Rect::new(d.x + d.w - 12, by, 10, 1))
 }
 
 /// The centered Add Remote form box.
@@ -242,6 +291,15 @@ fn forget_buttons(w: i32, h: i32) -> (Rect, Rect) {
     (cancel, remove)
 }
 
+/// What confirming `action` does.
+fn outcome(action: PowerAction) -> PowerOutcome {
+    match action {
+        PowerAction::Exit => PowerOutcome::Detach,
+        PowerAction::Restart => PowerOutcome::Reload,
+        PowerAction::Shutdown => PowerOutcome::Shutdown,
+    }
+}
+
 impl PowerMenu {
     pub fn new() -> Self {
         Self::default()
@@ -250,7 +308,30 @@ impl PowerMenu {
     /// Whether the menu is showing anything (dropdown, submenu, form, or confirm
     /// dialog). When true the menu is modal and the session routes clicks to it.
     pub fn is_open(&self) -> bool {
-        self.open || self.confirm.is_some() || self.forget.is_some() || self.form.is_some()
+        self.open || self.confirm.is_some() || self.forget.is_some() || self.link.is_some() || self.form.is_some()
+    }
+
+    /// Whether one of the Exit / Restart / Shut Down dialogs is showing.
+    pub fn confirm_open(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// Show the Shut Down dialog, with Cancel selected.
+    pub fn ask_shutdown(&mut self) {
+        self.close();
+        self.confirm = Some(PowerAction::Shutdown);
+    }
+
+    /// Select the dialog's other button.
+    pub fn confirm_switch(&mut self) {
+        self.confirm_yes = !self.confirm_yes;
+    }
+
+    /// Enter in the dialog: carry out the selected button and close it.
+    pub fn confirm_key(&mut self) -> Option<PowerOutcome> {
+        let action = self.confirm.filter(|_| self.confirm_yes);
+        self.close();
+        action.map(outcome)
     }
 
     /// Whether the Add Remote form is open (the client forwards typed chars).
@@ -271,7 +352,9 @@ impl PowerMenu {
     pub fn close(&mut self) {
         self.open = false;
         self.confirm = None;
+        self.confirm_yes = false;
         self.forget = None;
+        self.link = None;
         self.systems_open = false;
         self.form = None;
     }
@@ -413,20 +496,42 @@ impl PowerMenu {
             return PowerClick::Consumed;
         }
 
+        // So is the one about how to connect.
+        if let Some(l) = self.link.as_mut() {
+            let (cancel, save) = link_buttons(w, h);
+            if link_checkbox_rect(w, h).contains(p) {
+                l.ssh_only = !l.ssh_only;
+                return PowerClick::Consumed;
+            }
+            if !l.ssh_only && link_install_rect(w, h).is_some_and(|r| r.contains(p)) {
+                let spec = SwitchSpec { ssh_only: false, offer_mosh: true, ..SwitchSpec::connect(&l.sys) };
+                self.close();
+                return PowerClick::Act(PowerOutcome::Switch(spec));
+            }
+            let saved = save.contains(p).then(|| PowerOutcome::SshOnly { name: l.sys.name.clone(), host: l.sys.host.clone(), port: l.sys.port, ssh_only: l.ssh_only });
+            if saved.is_some() || cancel.contains(p) {
+                self.link = None;
+                self.open = true;
+                self.systems_open = true;
+                return saved.map_or(PowerClick::Consumed, PowerClick::Act);
+            }
+            if !link_dialog_rect(w, h).contains(p) {
+                self.close();
+            }
+            return PowerClick::Consumed;
+        }
+
         // The confirm dialog is modal on top of the dropdown.
         if let Some(action) = self.confirm {
             let (cancel, confirm) = dialog_buttons(w, h);
             if confirm.contains(p) {
                 self.close();
-                return match action {
-                    PowerAction::Exit => PowerClick::Act(PowerOutcome::Detach),
-                    PowerAction::Restart => PowerClick::Act(PowerOutcome::Reload),
-                    PowerAction::Shutdown => PowerClick::Act(PowerOutcome::Shutdown),
-                };
+                return PowerClick::Act(outcome(action));
             }
             if cancel.contains(p) {
                 // Back to the dropdown so the user can pick again.
                 self.confirm = None;
+                self.confirm_yes = false;
                 self.open = true;
                 return PowerClick::Consumed;
             }
@@ -451,6 +556,12 @@ impl PowerMenu {
                     // The ✕ no longer removes instantly: open a confirm with the
                     // optional "also revoke my key on the remote" toggle.
                     self.forget = Some(ForgetConfirm { sys: sys.clone(), revoke: false });
+                    self.open = false;
+                    self.systems_open = false;
+                    return PowerClick::Consumed;
+                }
+                if link_rect(w, n, row).contains(p) {
+                    self.link = Some(LinkDialog { sys: sys.clone(), ssh_only: sys.ssh_only });
                     self.open = false;
                     self.systems_open = false;
                     return PowerClick::Consumed;
@@ -545,9 +656,10 @@ impl PowerMenu {
                 let theme_tag = sys.theme.as_deref().map(|th| format!("  {th}")).unwrap_or_default();
                 let label: String = format!("{}{}", sys.name, theme_tag)
                     .chars()
-                    .take((s.w - 7) as usize)
+                    .take((s.w - 10) as usize)
                     .collect();
                 buf.write_str(4, y, &label, t.text, t.window_bg);
+                buf.write_str(s.w - 5, y, "⚙", t.dim, t.window_bg);
                 buf.write_str(s.w - 3, y, "✕", t.close_fg, t.window_bg);
             }
             buf.write_str(1, 2 + n as i32, " + Add Remote…", t.accent, t.window_bg);
@@ -633,9 +745,31 @@ impl PowerMenu {
             // Buttons (local coords; pad the labels to fill their hit rects).
             let (cancel, confirm) = dialog_buttons(w, h);
             let cancel_s = format!("{:^width$}", "Cancel", width = cancel.w as usize);
-            buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, t.text, t.active_bg);
+            let picked = t.picked_button();
+            let (cancel_c, confirm_c) = if self.confirm_yes { ((t.text, t.active_bg), picked) } else { (picked, (t.close_fg, t.active_bg)) };
+            buf.write_str(cancel.x - d.x, cancel.y - d.y, &cancel_s, cancel_c.0, cancel_c.1);
             let confirm_s = format!("{:^width$}", confirm_label, width = confirm.w as usize);
-            buf.write_str(confirm.x - d.x, confirm.y - d.y, &confirm_s, t.close_fg, t.accent);
+            buf.write_str(confirm.x - d.x, confirm.y - d.y, &confirm_s, confirm_c.0, confirm_c.1);
+            layers.push(Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None });
+        }
+
+        if let Some(l) = &self.link {
+            let d = link_dialog_rect(w, h);
+            let mut buf = CellBuffer::new(d.w, d.h);
+            fill_dialog(&mut buf, d.w, d.h);
+            let fit = |s: &str| -> String { s.chars().take((d.w - 4) as usize).collect() };
+            buf.write_str(2, 2, &fit(&format!("Connecting to “{}”", l.sys.name)), t.text, t.window_bg);
+            let cb = link_checkbox_rect(w, h);
+            let (mark, fg) = if l.ssh_only { ("▣", t.accent) } else { ("☐", t.text) };
+            buf.write_str(cb.x - d.x, cb.y - d.y, &fit(&format!("{mark} Always use ssh (mosh shows no pictures)")), fg, t.window_bg);
+            let what = if l.ssh_only { "Pictures work, but a network drop disconnects." } else { "mosh is used when both machines have it." };
+            buf.write_str(2, 4, &fit(&format!("  {what}")), t.dim, t.window_bg);
+            if let Some(i) = link_install_rect(w, h).filter(|_| !l.ssh_only) {
+                buf.write_str(i.x - d.x, i.y - d.y, &fit(INSTALL_MOSH), t.accent, t.window_bg);
+            }
+            let (cancel, save) = link_buttons(w, h);
+            buf.write_str(cancel.x - d.x, cancel.y - d.y, &format!("{:^width$}", "Cancel", width = cancel.w as usize), t.text, t.active_bg);
+            buf.write_str(save.x - d.x, save.y - d.y, &format!("{:^width$}", "Save", width = save.w as usize), t.desktop_bg, t.accent);
             layers.push(Layer { z: 6000, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None });
         }
 
@@ -687,6 +821,16 @@ impl PowerMenu {
     }
 }
 
+/// Fill a buffer with an empty dialog: background, title bar and border.
+fn fill_dialog(buf: &mut CellBuffer, w: i32, h: i32) {
+    let t = crate::theme::current();
+    fill_panel(buf, w, h);
+    for x in 0..w {
+        buf.set(x, 0, Cell { ch: ' ', fg: t.title_fg, bg: t.title_focus, attrs: Default::default() });
+    }
+    buf.write_str(2, 0, " tuiui ", t.title_fg, t.title_focus);
+}
+
 /// Fill a buffer with the window background and a rounded border.
 fn fill_panel(buf: &mut CellBuffer, w: i32, h: i32) {
     let t = crate::theme::current();
@@ -719,7 +863,7 @@ mod tests {
     }
 
     fn one_system() -> Vec<RemoteSystem> {
-        vec![RemoteSystem { name: "pi".into(), host: "pi@10.0.0.2".into(), port: None, theme: Some("nord".into()) }]
+        vec![RemoteSystem { name: "pi".into(), host: "pi@10.0.0.2".into(), port: None, theme: Some("nord".into()), ssh_only: false }]
     }
 
     #[test]
@@ -754,6 +898,46 @@ mod tests {
         m.on_click(center(item_rect(w, 2)), w, h, &s); // Shutdown is item 2
         let (_, confirm) = dialog_buttons(w, h);
         assert_eq!(m.on_click(center(confirm), w, h, &s), PowerClick::Act(PowerOutcome::Shutdown));
+    }
+
+    #[test]
+    fn the_shutdown_question_starts_on_cancel() {
+        let mut m = PowerMenu::new();
+        m.ask_shutdown();
+        assert!(m.is_open() && m.confirm_open());
+        assert_eq!(m.confirm_key(), None, "Enter alone keeps everything running");
+        assert!(!m.is_open());
+        m.ask_shutdown();
+        m.confirm_switch();
+        assert_eq!(m.confirm_key(), Some(PowerOutcome::Shutdown));
+        m.ask_shutdown();
+        m.confirm_switch();
+        m.close();
+        m.ask_shutdown();
+        assert_eq!(m.confirm_key(), None, "Cancel is selected again the next time");
+    }
+
+    #[test]
+    fn the_button_enter_presses_stands_out_most() {
+        let light = |c: crate::cell::Rgba| c.r as i32 * 3 + c.g as i32 * 6 + c.b as i32;
+        for name in crate::theme::PRESETS {
+            let t = crate::theme::Theme::named(name);
+            let bright = light(t.picked_button().1) - light(t.window_bg);
+            let other = light(t.active_bg) - light(t.window_bg);
+            assert!(bright > other * 3 / 2, "{name}: selected {bright}, not selected {other}");
+        }
+        let (w, h) = (120, 40);
+        let mut m = PowerMenu::new();
+        m.ask_shutdown();
+        for shut_down in [false, true] {
+            let layers = m.render(w, h, &[], &[]);
+            let l = layers.last().unwrap();
+            let (cancel, confirm) = dialog_buttons(w, h);
+            let bg = |r: Rect| l.buf.get(r.x - l.origin.x + 3, r.y - l.origin.y).unwrap().bg;
+            let lit = crate::theme::current().picked_button().1;
+            assert_eq!((bg(cancel) == lit, bg(confirm) == lit), (!shut_down, shut_down));
+            m.confirm_switch();
+        }
     }
 
     #[test]
@@ -843,6 +1027,93 @@ mod tests {
             "revoke is opt-in: off by default"
         );
         assert!(!m.is_open());
+    }
+
+    /// The dialog behind the ⚙ of the one saved system.
+    fn link_dialog(w: i32, h: i32, s: &[RemoteSystem]) -> PowerMenu {
+        let mut m = PowerMenu::new();
+        m.toggle();
+        m.on_click(center(item_rect(w, SYSTEMS_ROW)), w, h, s);
+        assert_eq!(m.on_click(center(link_rect(w, 1, 1)), w, h, s), PowerClick::Consumed);
+        assert!(m.is_open() && m.link.is_some());
+        m
+    }
+
+    #[test]
+    fn the_gear_keeps_ssh_for_a_system_only_on_save() {
+        let (w, h) = (120, 40);
+        let s = one_system();
+        let (cancel, save) = link_buttons(w, h);
+        let mut m = link_dialog(w, h, &s);
+        m.on_click(center(link_checkbox_rect(w, h)), w, h, &s);
+        assert_eq!(m.on_click(center(save), w, h, &s), PowerClick::Act(PowerOutcome::SshOnly { name: "pi".into(), host: "pi@10.0.0.2".into(), port: None, ssh_only: true }));
+        assert!(m.systems_open && m.link.is_none(), "back in the list");
+        let mut m = link_dialog(w, h, &s);
+        m.on_click(center(link_checkbox_rect(w, h)), w, h, &s);
+        assert_eq!(m.on_click(center(cancel), w, h, &s), PowerClick::Consumed);
+        assert!(m.systems_open && m.link.is_none());
+    }
+
+    #[test]
+    fn the_gear_offers_to_install_mosh_unless_ssh_is_chosen() {
+        let (w, h) = (120, 40);
+        let mut s = one_system();
+        s[0].ssh_only = true;
+        let mut m = link_dialog(w, h, &s);
+        let install = center(link_install_rect(w, h).unwrap());
+        assert_eq!(m.on_click(install, w, h, &s), PowerClick::Consumed, "not shown while ssh is chosen");
+        m.on_click(center(link_checkbox_rect(w, h)), w, h, &s);
+        match m.on_click(install, w, h, &s) {
+            PowerClick::Act(PowerOutcome::Switch(spec)) => assert!(spec.offer_mosh && !spec.ssh_only && spec.host == "pi@10.0.0.2"),
+            other => panic!("expected a switch, got {other:?}"),
+        }
+        assert!(!m.is_open());
+    }
+
+    #[test]
+    fn cancel_in_the_connection_dialog_never_connects_on_a_low_screen() {
+        let s = one_system();
+        for h in [8, 9, 10] {
+            let mut m = link_dialog(80, h, &s);
+            let layers = m.render(80, h, &s, &[]);
+            let (d, buf) = (link_dialog_rect(80, h), &layers.last().unwrap().buf);
+            let (x, y) = (0..buf.height()).find_map(|y| row_of(buf, y).find("Cancel").map(|b| (row_of(buf, y)[..b].chars().count() as i32, y))).unwrap();
+            assert_eq!(m.on_click(Point::new(d.x + x, d.y + y), 80, h, &s), PowerClick::Consumed, "{h} rows");
+            assert!(m.systems_open && m.link.is_none(), "{h} rows: back in the list");
+        }
+    }
+
+    fn row_of(buf: &CellBuffer, y: i32) -> String {
+        (0..buf.width()).map(|x| buf.get(x, y).map_or(' ', |c| c.ch)).collect()
+    }
+
+    #[test]
+    fn everything_in_the_connection_dialog_fits() {
+        // On a narrow screen the lines are cut, never the frame.
+        let m = link_dialog(40, 24, &one_system());
+        let layers = m.render(40, 24, &one_system(), &[]);
+        let buf = &layers.last().unwrap().buf;
+        for y in 1..buf.height() - 1 {
+            assert!(row_of(buf, y).ends_with('│'), "{}", row_of(buf, y));
+        }
+        for (w, h) in [(120, 40), (80, 24), (80, 9)] {
+            let d = link_dialog_rect(w, h);
+            let (cancel, save) = link_buttons(w, h);
+            let rows = [link_checkbox_rect(w, h), link_install_rect(w, h).unwrap(), cancel, save];
+            for (i, r) in rows.iter().enumerate() {
+                assert!(r.x > d.x && r.x + r.w < d.x + d.w && r.y > d.y && r.y < d.y + d.h - 1, "{r:?} in {d:?}");
+                assert!(rows[..i].iter().all(|o| o.y != r.y || o.x + o.w <= r.x), "{r:?} is free");
+            }
+            let mut m = link_dialog(w, h, &one_system());
+            let layers = m.render(w, h, &one_system(), &[]);
+            let row = |y: i32| row_of(&layers.last().unwrap().buf, y);
+            assert!(row(3).contains("Always use ssh (mosh shows no pictures)"), "{}", row(3));
+            assert!(row(4).contains("both machines have it. ") && row(6).contains(INSTALL_MOSH), "{} {}", row(4), row(6));
+            m.on_click(center(rows[0]), w, h, &one_system());
+            let layers = m.render(w, h, &one_system(), &[]);
+            let row = |y: i32| row_of(&layers.last().unwrap().buf, y);
+            assert!(row(4).contains("drop disconnects. ") && !row(6).contains("mosh"), "{} {}", row(4), row(6));
+        }
     }
 
     #[test]

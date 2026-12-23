@@ -6,6 +6,96 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Breaking
+- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`, then run `tuiui reload`).
+
+### Added
+- **Switching to another machine uses mosh when both machines have it.**
+  - **Why:** an ssh session hangs or ends when you close the lid or change the network, and on a slow line every key waits for the other machine. mosh keeps the session and shows your typing at once.
+  - **How:** nothing to set. Choose a machine under **host name ▾ → Systems** as before. tuiui uses mosh if version 1.4 or newer is on both machines, your locale is UTF-8, and a trial of 4 seconds at most shows that its packets (UDP ports 60000 to 61000) arrive. Otherwise it uses ssh, as until now, and says in one line why. tuiui does not bring mosh along.
+  - **Installing mosh:** if one of the two machines has none, tuiui offers to install it with apt, dnf or pacman, or else with Homebrew. It names the machine with its address, shows the exact command and runs it only after your `y`, in your terminal, so `sudo` asks you there. A `y` typed before the question does not count. After an `n` it uses ssh and does not ask again for that machine; the **⚙** next to it has **Install mosh and connect…** if you change your mind (clear **Always use ssh** there first, if it is set). On a machine kept on ssh, that setting goes only once mosh has worked there.
+  - **Passwords:** ssh asks once for each switch, as before. All steps share one connection, whose socket is in a folder only you can open and is removed at the end.
+  - **A machine that died** while connected with mosh leaves its session on the other side. It does not end by itself for a week. A switch there ends it if nothing has come from it for a minute; a switch before that says so, and the next one ends it.
+  - **Limitations:** if the other machine goes away for good, mosh keeps waiting and shows `Last contact … [To quit: Ctrl-^ .]`; `Ctrl+^`, then `.`, brings you back to your own desktop. With mosh on both machines but its ports blocked, a switch takes about 4 seconds longer; **Always use ssh** saves them. A mosh older than 1.4 is not replaced; the switch uses ssh and says so. Where the packages of the system only have an older one (Ubuntu 22.04, for example), only Homebrew is offered, if it is there and you are not root.
+  - **Upgrade:** `tuiui reload` after the update, on the machine you sit at. The other machine needs no update. **Rollback:** reinstall the previous version. It ignores `ssh_only`, and drops it from the file when you add or remove a machine.
+- **45 more apps in the store.** Newly listed in awesome-tuis, each with a recipe that brings what it needs. Among them the coding agents AgenC Core, Keen Code and SynapsCLI, the file managers elio and FileView, and Mole, sabiql, sshs, lfk, linear-tui and xleak. Find them in the store by name or category.
+
+### Changed
+- **A typed letter shows up sooner, and the desktop rests while nothing happens.**
+  - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
+  - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings, such as a new file in the desktop folder.
+  - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
+  - **Limitations:** the program in your terminal still looks for keys and pictures in steps of up to 16 ms. While no terminal is attached nothing changes.
+- **The menu bar starts far fewer programs, and none while no terminal is attached.**
+  - **Why:** the clock started the program `date` three times a second, and the numbers for the network, the volume and Bluetooth were asked for all day, also when nobody was looking.
+  - **What:** the clock asks only when a new minute begins. While no terminal is attached the menu bar asks for nothing; when you attach, the time is right at once and the rest follows within a moment.
+  - **Limitations:** another time zone shows with the next minute, not the next second. For about a second after you attach, the processor number is the average of the time you were away. While a terminal is attached, the network, volume and Bluetooth tools still run every three seconds, and on macOS the battery is asked for every second.
+- **The app server sends only the rows of a screen that changed.**
+  - **Why:** for each typed letter it sent the whole screen to the desktop, about 150 bytes for every cell: 1.5 MB for a window of 200 x 50. On a small machine that took longer than everything else.
+  - **What:** only rows that differ are sent, and neighbouring cells that look the same share one description. If a message is lost, the desktop asks for the whole screen again.
+  - **Upgrade:** it needs the new app server. After an update tuiui starts the new one by itself as soon as no app is running; until then everything works as before, at the old speed. **Rollback:** reinstall the previous version and `tuiui reload`; old and new versions understand each other. Nothing is stored.
+  - **Limitations:** `tuiui view` still gets whole screens, and so does your terminal's side of the desktop its cells one by one.
+
+### Removed
+- **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
+
+### Fixed
+- **Store apps that could not be installed, or did not start afterwards, work again.**
+  - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
+  - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
+  - **pipx:** 46 apps are installed with it. On a machine with Python but without pipx they failed with `pipx: command not found`; now the store offers to install pipx first, as it does for Rust or Go.
+  - **Not offered for Windows any more:** dbee, DOOM-ASCII, lazytrivy, valveFM and vv.
+  - **Linux only now:** dvtm and vv, which do not build on macOS at present.
+  - **macOS only now:** lazytrivy and valveFM, whose packages do not install or start on a plain Linux.
+  - **Upgrade:** `tuiui reload` after the update. An app you already installed stays as it is. **Rollback:** reinstall the previous version, installed apps stay.
+- **Hermes is recognised as the version of today starts itself.** Why: `tuiui ps --watch --json` said that no coding tool runs in such an app, because Hermes now begins as a Python command text and shows its screen with Node.js. What: that Node.js program, `hermes-agent/ui-tui/dist/entry.js` in any folder, now counts as `hermes`; other files in a folder called `hermes-agent` do not. Nothing to set, for scripts and other programs that read this list. Upgrade: update tuiui; the command itself does the recognising, so running apps and the desktop need no restart. Rollback: reinstall the previous version, nothing is stored.
+- **The debug log (`~/tuiui-debug.log`) loses no lines and does not mix them.** Why: the desktop and the app server write to the same file, each line in several pieces, so two lines could end up in one. And two kinds of log were emptied at the next start, because they looked like a log of a version before 0.3.3: one with a line break in an app's name followed by digits, and one that the update window had created itself, with the record of that update. What: each line is written in one piece, line breaks in it are shown as `\n`, and the update window starts a new log the way tuiui does. A log of a version before 0.3.3 is still emptied once. Nothing to set. **Upgrade:** `tuiui reload` after the update; an app server that keeps running writes its lines the old way until it is replaced. **Rollback:** reinstall the previous version.
+
+## [0.4.1] - 2026-12-23
+
+`tuiui kill --help` ended every running app instead of printing its help. Now help never runs a command, a mistyped command does nothing, and every command that would end a running app asks first, in words an agent can read too.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running, and the app server does not have to be restarted.
+- **Until you have updated,** do not run `tuiui kill --help` or `tuiui reload --help`: 0.4.0 and older carry the command out. `tuiui --help` is safe.
+- **If a script or an agent of yours ends apps,** read "Breaking" below.
+- Roll back by reinstalling 0.4.0 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.4.0 cannot read. The commands act without a question again then.
+- **Tested for this release:** the automatic tests on Linux and macOS, among them every command with `--help`, with an unknown flag and with a word too many, next to a running app that had to stay. **Known gap:** `tuiui service uninstall` asks about the app server of the folder your shell uses (`XDG_RUNTIME_DIR`). If the service was installed with another one, it ends that app server without a question. **Not tested:** `tuiui service uninstall` with a really installed service, and the question on screen in every terminal program.
+
+### Breaking
+- **Scripts have to confirm a stop.** `tuiui kill`, `kill-app`, `restart` and `seat stop` no longer end a running app at once when nobody can be asked: without a terminal, or inside a tuiui window. Nothing is stopped then and the exit code is 6. The same goes for `tuiui service uninstall`, and on macOS `tuiui service install`, when that would end the app server.
+  - **What to do:** ask first with `--json`, look at `sessions`, then pass on the code: `code=$(tuiui kill-app work --json | jq -r '.confirm // empty')`, then `[ -z "$code" ] || tuiui kill-app --confirm "$code" work`. An empty code means that nothing was running. `--confirm` goes right after the command. The code fits only the sessions that were listed, so it cannot be written into a script once and for all.
+  - **No question** where nothing would end: `kill-app`, `restart` or `seat stop` when that app does not run, `kill-app all` (it only clears away apps that have ended), `tuiui reload`. `tuiui kill` also asks when no app runs, because it ends the app server.
+- **Unknown flags and extra words are refused** with exit code 2, by every command. Many ignored them before, so `tuiui reload now` reloaded.
+- **`tuiui msg` no longer passes on** `Shutdown`, `ConfirmCloseYes`, `ActivityKill` and `ActivityConfirmKill`, which end apps or answer a question on somebody's screen. Use `tuiui kill` or `tuiui kill-app`.
+
+### Added
+- **A question before apps end, for people and for agents.** Why: an agent that only wanted to read the help ended its own session and everybody else's.
+  - **In a terminal** you see the sessions that would end and answer `y`. `Enter` alone keeps everything running.
+  - **An agent or a script** gets the same as text (or JSON with `--json`): that nothing was stopped, the name and state of each session that would end, whether it runs inside one of them itself, and the exact command that confirms it. If a session starts or ends in between, that command is refused and the new list shown.
+  - **`Ctrl+Space` then `Q`** opens the Shut Down dialog instead of ending everything at one key. **Cancel** is selected; `←`/`→` or `Tab` and `Enter` choose. The dialogs of the host-name menu (Exit, Restart, Shut Down) can be answered from the keyboard the same way.
+- **Help for every command:** `tuiui <command> --help` (or `-h`) prints how to use it, `tuiui --help` lists them all. What follows `--` or the program of `tuiui launch` still belongs to that program: `tuiui launch htop --help` opens htop's help.
+- **One line in `~/tuiui-debug.log` for every stop:** which command, from which process or app, which apps, and how it was confirmed. Stops on screen (the close dialog, the Activity Monitor, Shut Down) are logged too.
+
+### Fixed
+- **`--help` after a command no longer runs it.** `tuiui kill --help` ended the desktop with all its apps and `tuiui reload --help` reloaded it. In all earlier versions.
+- **Restart app server in Settings → Updates asks first.** One `Enter` on that row closed every app. The dialog, which also opens after an update that needs the restart, can now be answered from the keyboard: **Keep apps** is selected, `←`/`→` or `Tab` and `Enter` choose.
+- **The button `Enter` presses is the bright one** in the close, Exit, Restart, Shut Down and app server dialogs. In the close dialog it was the darkest of the three, so another button looked selected.
+
+## [0.4.0] - 2026-12-23
+
+The store can be used from scripts and other programs, tuiui does far less while nothing happens and shows what you type sooner, and it recovers by itself when its app server ends. It also refuses a saved machine whose address `ssh` would read as an option, and brings store recipes up to date.
+
+Upgrade notes:
+- Update from **Settings → Updates** (or re-run `install.sh`), then `tuiui reload`. Your apps keep running.
+- **The app server you are running keeps its older code** as long as apps run in it, and nobody has to end a session for this update. Until it is replaced, typing is not faster yet and the app server uses as much CPU as before; the rest of this release works with it.
+  - **Started by 0.3.1 or newer:** it is replaced on its own once no app is running.
+  - **Started by 0.3.0 or older:** it is never replaced on its own. When it suits you, save your work, run `tuiui kill`, then `tuiui`. **This closes every running app.** Settings → Updates shows whether yours is still on an older version.
+- Roll back by reinstalling 0.3.3 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.3.3 cannot read, and apps installed from the store stay.
+- **If you opened a file in a file manager window of another machine before:** check the file with the same path on this machine. Such a window opened the file of this machine, not the one of the other, so an edit may have changed yours. Now it refuses and says so; copy the file here first.
+- **Measured on one Linux machine,** the time from a key to its picture with `cat`: 44 ms before and 26 ms now in the middle, and 66 ms before and 35 ms now for the slowest in a hundred. On a busy machine it is slower: 48 before and 28 now, 80 before and 54 now.
+- **Tested for this release:** the automatic tests on Linux and macOS, and an update from 0.3.3 with running apps and back again on both. With the installed service, an update from 0.2.19 and from 0.3.3 on Debian 13 and Ubuntu 24.04 (systemd 257 and 255), also after a reboot. Copying special file names with the `scp` of OpenSSH 8.9 to 10.5; the one of 8.2 refuses them, as described below. `tuiui store install` really installed all 14 agents on Linux (x86_64 and arm64) and on an Apple-silicon Mac, without administrator rights. The store recipes that changed were really installed on Linux (x86_64) and an Apple-silicon Mac, tui-shop and wb on Linux only and valveFM on the Mac only, as they are offered; bluetuith, SuperChat and BrogueCE also on Linux arm64. **Not tested:** the other store recipes, the files of bluetuith and SuperChat for an Intel Mac and for 32-bit systems, the file manager by hand against a second machine, copying with the `scp` of OpenSSH 8.7 and 8.8, a second machine whose login shell is zsh or tcsh, an agent after signing in to it, a whole install as root, an Intel Mac beyond building it, CPU use on macOS and on small boards such as a Raspberry Pi, a run of several days, and the update button in Settings.
+
 ### Security
 - **Store recipes use the current address of each project.**
   - **What was wrong:** the recipes of bluetuith, BrogueCE, endcord, pass-cli, RadioGoGo, Slack-term, SuperChat, tui-shop and wb named an account the project has since left. The addresses of damon and valveFM were gone.
@@ -14,14 +104,18 @@ carry user-visible feature work and the occasional breaking config change.
   - **Checked downloads:** bluetuith (0.2.7) and SuperChat (0.6.1) are installed in this one version, and only if the downloaded file has the SHA-256 checksum the recipe names. BrogueCE says which packages are missing instead of ending in a compiler error.
   - **What to do:** nothing for apps you have installed; they stay. endcord no longer shows up in the launcher by itself: install donacord from the store. valveFM can be installed on macOS only. A newer bluetuith or SuperChat comes with a later version of tuiui.
   - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
-- **A saved machine whose address starts with `-` is refused.** `ssh` read such an address as an option, and an option can start a program on your own machine. It could only get there through `~/.config/tuiui/systems.toml` or the "Add Remote" form. Now the form does not accept it, switching to it says so, and the file manager's `ssh` and `scp` no longer take it for an option. No real machine name starts with `-`, so nothing else changes. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
+- **Three holes closed in how tuiui talks to your other machines.** They are in every version from 0.2.0 to 0.3.3. Nothing opens by itself: for the first two you have to open, copy or change something with a name that somebody else chose, for the third switch to or browse a machine whose address somebody else wrote. **What to do:** update; that fixes all three. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstalling an older version brings them back.
+  - **Copying files between machines.** With an `scp` older than OpenSSH 9.0 on this machine, a file or folder name on the other machine could contain a command, and copying it in the file manager ran that command there, with your account on that machine. Now such paths go over SFTP, where no shell reads them.
+  - **Browsing a machine whose login shell is fish.** A name with a backslash and a quote could run a command there when you opened a folder with that name, or renamed, moved or deleted a file or folder with it, in the file manager. Now a path with a backslash is refused with a message.
+  - **A saved machine whose address starts with `-`.** `ssh` read it as an option, and an option can start a program on your own machine. It could only get there through `~/.config/tuiui/systems.toml` or the "Add Remote" form. Now the form does not accept it, switching to it says so, and the file manager's `ssh` and `scp` no longer take it for an option. No real machine name starts with `-`, so nothing else changes.
+- **Copying brings only the file you chose.** `scp` read a name with `*`, `?` or square brackets on the other machine as a pattern, brought other files too, and could overwrite files of those names in the folder you copied into.
 
 ### Added
 - **`tuiui store list` and `tuiui store install <id>`: the store for scripts and other programs.** Why: a program that starts coding agents on your machines, such as taOS, had no way to see which ones are there or to install a missing one. For 14 coding agents: Claude Code, Codex, opencode, Hermes, Kilo Code, Antigravity, Amp, Grok Build, Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot.
   - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.
   - **What an install may do:** it runs the vendor's own installer, with your rights only. It cannot ask questions, gets no `sudo`, does not see the caller's other environment variables, ends after 15 minutes at the latest, and ends when the caller goes away. Only the ids of the built-in list are accepted, never a command.
   - **As root it refuses,** also under `sudo`. `--allow-root` allows it, for a machine or container whose only user is root: the installer then runs as root, and the two protections (no `sudo`, and on Linux no way to more rights) do nothing. Without it, tuiui does not start an installed agent as root to ask for its version either: `list` leaves the version out, as does `install` for an app that is already there.
-  - **It does not replace another program:** if the installer may write over one that is not a listed app, in its own folder or in `~/.local/bin`, the install is refused and names it. The same goes for a file there that cannot run, and for a link to nowhere, unless this app left it behind.
+  - **It does not replace another program:** if the installer may write over one that is not a listed app, in its own folder or in `~/.local/bin`, the install is refused and names it. The same goes for a file there that cannot run, and for a link to nowhere, unless an app of the list left it behind.
   - **The folder you stand in decides nothing:** empty and relative entries of `$PATH` are ignored when looking for these apps and when installing.
   - **npm packages** go to npm's own folder if you may write to it, else to `~/.local`, so a Node.js that came with the system needs no root.
   - **Limitations:** Linux and macOS. An installer may add a line to your shell's startup file, as it does when you run it by hand. `install` does not update an app that is already there. On macOS `sudo` is kept away by a stand-in that comes first on the search path, not by the system as on Linux.
@@ -29,24 +123,6 @@ carry user-visible feature work and the occasional breaking config change.
 - **Seven more coding agents in the store:** Grok Build (xAI), Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot. Antigravity can now be installed from the store too.
 
 ### Changed
-- **A typed letter shows up sooner, and the desktop rests while nothing happens.**
-  - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
-  - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings, such as a new file in the desktop folder.
-  - **How:** nothing to set.
-  - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
-  - **Limitations:** the program in your terminal still looks for keys and pictures in steps of up to 16 ms. While no terminal is attached nothing changes.
-- **The menu bar starts far fewer programs, and none while no terminal is attached.**
-  - **Why:** the clock started the program `date` three times a second, and the numbers for the network, the volume and Bluetooth were asked for all day, also when nobody was looking.
-  - **What:** the clock asks only when a new minute begins. While no terminal is attached the menu bar asks for nothing; when you attach, the time is right at once and the rest follows within a moment.
-  - **How:** nothing to set.
-  - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
-  - **Limitations:** another time zone shows with the next minute, not the next second. For about a second after you attach, the processor number is the average of the time you were away. While a terminal is attached, the network, volume and Bluetooth tools still run every three seconds, and on macOS the battery is asked for every second.
-- **The app server sends only the rows of a screen that changed.**
-  - **Why:** for each typed letter it sent the whole screen to the desktop, about 150 bytes for every cell: 1.5 MB for a window of 200 x 50. On a small machine that took longer than everything else.
-  - **What:** only rows that differ are sent, and neighbouring cells that look the same share one description. If a message is lost, the desktop asks for the whole screen again.
-  - **How:** nothing to set.
-  - **Upgrade:** it needs the new app server. After an update tuiui starts the new one by itself as soon as no app is running; until then everything works as before, at the old speed. **Rollback:** reinstall the previous version and `tuiui reload`; old and new versions understand each other. Nothing is stored.
-  - **Limitations:** `tuiui view` still gets whole screens, and so does your terminal's side of the desktop its cells one by one.
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**
   - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A typed letter waited for the next of these steps.
   - **What:** it sleeps until an app or you do something, then sends only the apps that changed, once they have been silent for 2 ms, or for 8 ms while a larger part of a screen is being drawn, and after 16 ms at the latest; at most about 60 times a second. So a page that an app draws in several steps is shown whole in most cases. A key goes to the app at once. `tuiui ps` no longer copies screens to learn their size.
@@ -68,7 +144,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **Limitations:** needs OpenSSH 8.7 or newer on this machine and SFTP on the other one (the default of its ssh server). With an older `scp` such a file is not copied, nor is anything into a folder with square brackets in its name on the other machine, and `~/tuiui-debug.log` says that `scp` failed. Files with square brackets and otherwise plain names are copied with an older `scp` too.
   - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **The file manager says why something failed.** When a new folder, renaming, pasting or deleting did not work, the reason was cleared from the status line before it could be read. Now it stays until the next action. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
-- **The file manager refuses names with a backslash on another machine.** Not every login shell there reads such a name the same way. Opening, renaming, moving, deleting or copying one within that machine, or typing one as a new name, now says so in the status line and does nothing. Copying such a file to or from this machine works, with OpenSSH 8.7 or newer here. **What to do:** rename it in a terminal on that machine. Files on this machine are not affected. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
+- **The file manager refuses names with a backslash on another machine.** Not every login shell there reads such a name the same way. Opening a folder with such a name, or renaming, moving, deleting or copying a file or folder with one within that machine, or typing one as a new name, now says so in the status line and does nothing. Copying such a file to or from this machine works, with OpenSSH 8.7 or newer here. **What to do:** rename it in a terminal on that machine. Files on this machine are not affected. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
 - **New service files are read by systemd also if it is busy at first.** tuiui asked once, after the files were written, and never again; now it asks up to three times, and `~/tuiui-debug.log` says so if all of them failed. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
   - **What was wrong:** the launcher and the store looked only in the folders of `$PATH` and in `~/.local/bin`. opencode, Grok and Amp install into folders of their own and could be missing after the install. Kilo Code and the editor `kilo`, or the two different programs called `grok`, were listed for one another.

@@ -1,6 +1,8 @@
 //! Two moments a command used to miss: the change from one daemon to the next
 //! during `tuiui reload`, and the one picture a quiet app sends a new viewer.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -43,7 +45,7 @@ struct Next(PathBuf);
 impl Drop for Next {
     fn drop(&mut self) {
         for instance in ["next", "now"] {
-            let _ = tuiui(&self.0, instance, &["kill"]);
+            let _ = common::stop(&["kill"], |a| tuiui(&self.0, instance, a));
         }
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.0);
@@ -116,7 +118,7 @@ fn reload_fails_when_no_next_daemon_comes_up() {
         false
     });
     let o = tuiui(&dir, "now", &["reload"]);
-    let _ = tuiui(&dir, "now", &["kill"]);
+    let _ = common::stop(&["kill"], |a| tuiui(&dir, "now", a));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(o.status.code(), Some(1), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("the daemon is down after the reload"), "{o:?}");

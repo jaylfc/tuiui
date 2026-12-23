@@ -61,6 +61,7 @@ pub fn parse_args(args: &[String]) -> Result<ViewOpts, String> {
             "--force-resize" => resize = ResizeMode::Force,
             "--read-only" => read_only = true,
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
+            s if app.is_some() => return Err(format!("unexpected argument '{s}'")),
             s => app = Some(s.to_string()),
         }
     }

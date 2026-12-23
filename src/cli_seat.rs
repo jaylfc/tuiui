@@ -9,11 +9,7 @@ use std::time::{Duration, Instant};
 use tuiui::apphost::AppListEntry;
 use tuiui::seats::{parse_add, Scope, Seat, Seats, Store, ADD_USAGE};
 
-const USAGE: &str = "usage: tuiui seat add <name> [--cwd DIR] [--max] [--answer 'TEXT=KEYS'] [--answer-timeout SECS] -- <command> [args...]
-       tuiui seat list [--json]
-       tuiui seat remove <name>
-       tuiui seat start <name>|--all
-       tuiui seat stop <name>|--all";
+const USAGE: &str = tuiui::clihelp::SEAT_USAGE;
 
 /// How long to wait for the app server before the first seat. At boot it can
 /// take a while.
@@ -55,7 +51,7 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
         "list" => list(rest),
         "remove" => remove(rest),
         "start" => which(rest).and_then(start),
-        "stop" => which(rest).and_then(stop),
+        "stop" => stop(rest),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -276,19 +272,32 @@ fn remove(args: &[String]) -> Outcome {
     }))
 }
 
-fn stop(which: Which) -> Outcome {
+/// The names `which` stands for in `all`.
+fn names_of(which: &Which, all: &Seats, scope: &Scope) -> Result<Vec<String>, Failure> {
+    match which {
+        Which::One(n) if all.find(scope, n).is_none() => Err(unknown(n)),
+        Which::One(n) => Ok(vec![n.clone()]),
+        Which::All => Ok(all.seats.iter().filter(|s| scope.owns(s)).map(|s| s.name.clone()).collect()),
+    }
+}
+
+fn stop(args: &[String]) -> Outcome {
+    let taken = tuiui::stopask::take(args).map_err(usage)?;
+    let which = which(&taken.rest)?;
     let scope = Scope::current();
     let store = Store::open()?;
+    let asked = names_of(&which, &store.load()?, &scope)?;
+    // Before anything is saved: a "no" leaves the seats as they are.
+    crate::ask_stop(&taken, || crate::seats_plan(&taken.rest, |apps| asked.iter().flat_map(|n| live_ids(apps, n)).collect()))
+        .map_err(|e| Failure(1, e.to_string()))?;
     let names = {
         // Saved as stopped before anything is killed: a starter running at the
         // same time must not bring it straight back.
         let _lock = store.lock()?;
         let mut all = store.load()?;
-        let names: Vec<String> = match which {
-            Which::One(n) if all.find(&scope, &n).is_none() => return Err(unknown(&n)),
-            Which::One(n) => vec![n],
-            Which::All => all.seats.iter().filter(|s| scope.owns(s)).map(|s| s.name.clone()).collect(),
-        };
+        let names = names_of(&which, &all, &scope)?;
+        // A seat added since was in no question.
+        let names: Vec<String> = names.into_iter().filter(|n| asked.contains(n)).collect();
         let mut changed = false;
         for s in all.seats.iter_mut().filter(|s| scope.owns(s) && names.contains(&s.name)) {
             changed |= std::mem::replace(&mut s.enabled, false);
@@ -318,6 +327,9 @@ fn stop(which: Which) -> Outcome {
             return Err(Failure(1, format!("still running after {}s: {}", STOP_WAIT.as_secs(), rest.join(", "))));
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if taken.json {
+        return Ok(Some(serde_json::json!({ "stopped": true, "seats": names }).to_string()));
     }
     Ok(Some(match names.as_slice() {
         [] => "(no saved seats)".into(),

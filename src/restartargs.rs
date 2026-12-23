@@ -1,7 +1,7 @@
 //! Argument parsing and output text for `tuiui restart`, kept pure so it can
 //! be tested without an apphost.
 
-pub const USAGE: &str = "usage: tuiui restart <app> [--cwd DIR] [--json] [-- <cmd> [args...]]";
+pub const USAGE: &str = "usage: tuiui restart [--confirm CODE] <app> [--cwd DIR] [--json] [-- <cmd> [args...]]";
 
 /// The apphost protocol that introduced `Respawn`.
 pub const MIN_PROTO: u32 = 7;
@@ -40,7 +40,7 @@ pub fn parse(args: &[String]) -> Result<RestartArgs, String> {
                 }
                 break;
             }
-            v if v.starts_with("--") => return Err(format!("unknown option {v}\n{USAGE}")),
+            v if v.starts_with('-') => return Err(format!("unknown option {v}\n{USAGE}")),
             v => {
                 if app.is_some() {
                     return Err(format!("only one app target allowed\n{USAGE}"));
@@ -69,6 +69,6 @@ pub fn json_line(app: u64, pid: Option<u32>) -> String {
 pub fn too_old_message(proto: u32) -> String {
     format!(
         "tuiui: the running app server is too old for restart (proto {proto}, needs {MIN_PROTO}). \
-         It updates the next time the app server starts, for example after tuiui kill (this closes all apps)."
+         It updates the next time the app server starts, for example after `tuiui kill`, which closes ALL apps and asks first."
     )
 }

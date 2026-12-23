@@ -87,6 +87,11 @@ impl Settings {
         self.apphost_outdated = outdated;
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_restart_row_for_test(&mut self) {
+        (self.section, self.sel) = (2, 3);
+    }
+
     /// Whether the "Restart app server" row is showing.
     #[cfg(test)]
     pub fn apphost_outdated(&self) -> bool {

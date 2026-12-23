@@ -1,6 +1,8 @@
 //! `tuiui ps --watch --json` against the real binary: a private instance,
 //! stand-in tools typed into a real shell. The daemon is killed in `Drop`.
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -93,7 +95,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.cmd(&["kill"]).output();
+        let _ = common::stop(&["kill"], |a| self.cmd(a).output().expect("run tuiui"));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -217,12 +219,12 @@ fn apps_and_the_app_server_leave_with_a_line() {
     assert_eq!(row["id"].to_string(), app, "listed before ready");
     s.until("ready", |v| v["event"] == "ready");
 
-    assert!(e.cmd(&["kill-app", &app]).output().unwrap().status.success());
+    assert!(common::stop(&["kill-app", &app], |a| e.cmd(a).output().unwrap()).status.success());
     let gone = s.until("gone", |v| v["event"] == "gone");
     assert_eq!((&gone["id"], &gone["pid"], &gone["started"]), (&row["id"], &row["pid"], &row["started"]));
 
     // Another desktop start does not end it; the app server's end does.
-    assert!(e.cmd(&["kill"]).output().unwrap().status.success());
+    assert!(common::stop(&["kill"], |a| e.cmd(a).output().unwrap()).status.success());
     s.until("server_gone", |v| v["event"] == "server_gone");
     assert_eq!(s.child.wait().unwrap().code(), Some(5));
 
@@ -278,7 +280,7 @@ fn a_reader_that_stops_holds_up_only_itself() {
     assert!(child.try_wait().unwrap().is_none(), "it waits for its reader");
     let list = e.json(&["ps", "--json"]);
     assert_eq!(list["apps"].as_array().unwrap().len(), 9, "others are served");
-    assert!(e.cmd(&["kill-app", &app]).output().unwrap().status.success());
+    assert!(common::stop(&["kill-app", &app], |a| e.cmd(a).output().unwrap()).status.success());
 
     // The app server is slow just as the reader is back.
     let silent = Silent::new(&serde_json::json!({ "server": { "pid": server_pid(&e) } }));
