@@ -123,6 +123,27 @@ pub fn save(systems: &[RemoteSystem]) -> std::io::Result<()> {
     std::fs::write(path, toml)
 }
 
+/// Change whether one of `systems` is always connected to with ssh, and `save`
+/// them. `None`: nothing to change. After an error it is as before, so that the
+/// menu shows what a restart will find, and the same choice can be saved again.
+pub fn set_ssh_only(
+    systems: &mut [RemoteSystem],
+    (name, host, port): (&str, &str, Option<u16>),
+    ssh_only: bool,
+    save: impl FnOnce(&[RemoteSystem]) -> std::io::Result<()>,
+) -> Option<std::io::Result<()>> {
+    let at = systems.iter().position(|s| s.name == name && s.host == host && s.port == port)?;
+    if systems[at].ssh_only == ssh_only {
+        return None;
+    }
+    systems[at].ssh_only = ssh_only;
+    let saved = save(systems);
+    if saved.is_err() {
+        systems[at].ssh_only = !ssh_only;
+    }
+    Some(saved)
+}
+
 /// Split a `user@host:port` target into (`user@host`, port). A suffix that is
 /// not a valid port stays part of the host.
 pub fn parse_target(s: &str) -> (String, Option<u16>) {
@@ -335,6 +356,21 @@ mod tests {
         assert_eq!(parse_target("pi@10.0.0.2:2222"), ("pi@10.0.0.2".into(), Some(2222)));
         assert_eq!(parse_target("pi@10.0.0.2"), ("pi@10.0.0.2".into(), None));
         assert_eq!(parse_target("host:notaport"), ("host:notaport".into(), None));
+    }
+
+    #[test]
+    fn a_choice_that_could_not_be_saved_can_be_saved_again() {
+        let one = |port| RemoteSystem { name: "pi".into(), host: "me@pi".into(), port, theme: None, ssh_only: false };
+        let mut all = vec![one(None), one(Some(2222))];
+        let who = ("pi", "me@pi", Some(2222));
+        let full = set_ssh_only(&mut all, who, true, |_| Err(std::io::Error::other("disk full")));
+        assert!(matches!(full, Some(Err(_))));
+        assert!(!all[1].ssh_only, "the menu shows what is in the file");
+        let mut kept = Vec::new();
+        assert!(matches!(set_ssh_only(&mut all, who, true, |s| { kept = s.to_vec(); Ok(()) }), Some(Ok(()))));
+        assert_eq!((kept[0].ssh_only, kept[1].ssh_only), (false, true));
+        assert!(set_ssh_only(&mut all, who, true, |_| panic!("nothing to save")).is_none());
+        assert!(set_ssh_only(&mut all, ("pi", "me@pi", Some(1)), true, |_| panic!("no such machine")).is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Breaking
-- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`).
+- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`, then run `tuiui reload`).
 
 ### Added
 - **Switching to another machine uses mosh when both machines have it.**
@@ -27,6 +27,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
   - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
+  - **pipx:** 46 apps are installed with it. On a machine with Python but without pipx they failed with `pipx: command not found`; now the store offers to install pipx first, as it does for Rust or Go.
   - **Not offered for Windows any more:** dbee, DOOM-ASCII, lazytrivy, valveFM and vv.
   - **Linux only now:** dvtm and vv, which do not build on macOS at present.
   - **macOS only now:** lazytrivy and valveFM, whose packages do not install or start on a plain Linux.

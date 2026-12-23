@@ -327,8 +327,9 @@ def ask_repos(app, recipe, names, said):
             else:
                 now = said[n]["nameWithOwner"]
                 if now.split("/")[0].lower() != n.split("/")[0]:
-                    # The store names the account a project belongs to today.
-                    yield (BROKEN if where == "recipe" else DOUBT, f"the {where} names {m}, which belongs to {now} now")
+                    # GitHub leads on to the new account, so it still installs
+                    # until somebody takes the old name.
+                    yield (DOUBT, f"the {where} names {m}, which belongs to {now} now")
                 if said[n]["isArchived"]:
                     yield (DOUBT, f"{m} is archived, last change {said[n]['pushedAt'][:10]}")
 

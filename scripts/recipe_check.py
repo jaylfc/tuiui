@@ -55,7 +55,7 @@ def loads(path):
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             out, _ = p.communicate()
-    bad = re.search(r".*(error while loading shared libraries|Library not loaded|env: .*No such file|not installed|bad interpreter|version `GLIBC|symbol lookup error|Symbol not found).*", out)
+    bad = re.search(r".*(error while loading shared libraries|Library not loaded|env: .*No such file|not installed|bad interpreter|version `GLIBC|symbol lookup error|Symbol not found|ModuleNotFoundError|ImportError|Cannot find module).*", out)
     if bad:
         return bad[0]
     # 126 and 127: the system or the start script found nothing to run.

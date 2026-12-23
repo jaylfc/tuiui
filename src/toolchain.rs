@@ -12,6 +12,8 @@ pub enum Toolchain {
     Cargo,
     Node,
     Python,
+    /// Its own program: Python does not bring it.
+    Pipx,
     Brew,
 }
 
@@ -23,7 +25,8 @@ impl Toolchain {
             "go" => Some(Toolchain::Go),
             "cargo" | "rust" => Some(Toolchain::Cargo),
             "npm" | "node" | "yarn" => Some(Toolchain::Node),
-            "pip" | "pipx" | "python" => Some(Toolchain::Python),
+            "pip" | "python" => Some(Toolchain::Python),
+            "pipx" => Some(Toolchain::Pipx),
             "brew" => Some(Toolchain::Brew),
             _ => None,
         }
@@ -36,6 +39,7 @@ impl Toolchain {
             Toolchain::Cargo => "cargo",
             Toolchain::Node => "npm",
             Toolchain::Python => "python3",
+            Toolchain::Pipx => "pipx",
             Toolchain::Brew => "brew",
         }
     }
@@ -47,6 +51,7 @@ impl Toolchain {
             Toolchain::Cargo => "Rust (cargo)",
             Toolchain::Node => "Node.js (npm)",
             Toolchain::Python => "Python 3 (pip)",
+            Toolchain::Pipx => "pipx",
             Toolchain::Brew => "Homebrew",
         }
     }
@@ -78,6 +83,12 @@ impl Toolchain {
 || ( command -v apt-get >/dev/null 2>&1 && sudo apt-get install -y python3 python3-pip ) \
 || ( command -v dnf >/dev/null 2>&1 && sudo dnf install -y python3 python3-pip ) \
 || ( command -v pacman >/dev/null 2>&1 && sudo pacman -S --noconfirm python python-pip )"
+            }
+            Toolchain::Pipx => {
+                "( command -v brew >/dev/null 2>&1 && brew install pipx ) \
+|| ( command -v apt-get >/dev/null 2>&1 && sudo apt-get install -y pipx ) \
+|| ( command -v dnf >/dev/null 2>&1 && sudo dnf install -y pipx ) \
+|| ( command -v pacman >/dev/null 2>&1 && sudo pacman -S --noconfirm python-pipx )"
             }
             // Homebrew's official bootstrap (interactive; may prompt for sudo).
             Toolchain::Brew => {
@@ -125,6 +136,8 @@ mod tests {
         assert_eq!(Toolchain::for_method("npm"), Some(Toolchain::Node));
         assert_eq!(Toolchain::for_method("pip"), Some(Toolchain::Python));
         assert_eq!(Toolchain::for_method("brew"), Some(Toolchain::Brew));
+        // Python alone has no `pipx`.
+        assert_eq!(Toolchain::for_method("pipx").map(Toolchain::probe_bin), Some("pipx"));
         // No single toolchain to bootstrap for these.
         assert_eq!(Toolchain::for_method("source"), None);
         assert_eq!(Toolchain::for_method("binary"), None);

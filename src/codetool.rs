@@ -10,13 +10,14 @@ use crate::procs::Proc;
 
 /// Tool name, the program names it runs under, and where its script lies when
 /// that script has a general name: npm packages, and install folders with their
-/// parent, so that a source folder of the same name does not count.
+/// parent, so that a source folder of the same name does not count. One that
+/// ends in `.js` is the script itself.
 const TOOLS: &[(&str, &[&str], &[&str])] = &[
     ("claude", &["claude"], &["node_modules/@anthropic-ai/claude-code"]),
     ("kilo", &["kilo", "kilocode"], &["node_modules/@kilocode/cli"]),
     ("grok", &["grok"], &["node_modules/@xai-official/grok"]),
     ("antigravity", &["agy"], &[]),
-    ("hermes", &["hermes", "hermes-agent"], &["hermes-agent/ui-tui/dist"]),
+    ("hermes", &["hermes", "hermes-agent"], &["hermes-agent/ui-tui/dist/entry.js"]),
     ("codex", &["codex"], &["node_modules/@openai/codex"]),
     // Cursor also installs itself as `agent`, too general a name on its own.
     ("cursor", &["cursor-agent"], &["cursor-agent/versions"]),
@@ -50,7 +51,7 @@ fn by_name(name: &str) -> Option<&'static str> {
 }
 
 fn by_folder(path: &str) -> Option<&'static str> {
-    TOOLS.iter().find(|(_, _, dirs)| dirs.iter().any(|d| path.contains(&format!("/{d}/")))).map(|t| t.0)
+    TOOLS.iter().find(|(_, _, dirs)| dirs.iter().any(|d| if d.ends_with(".js") { path.ends_with(&format!("/{d}")) } else { path.contains(&format!("/{d}/")) })).map(|t| t.0)
 }
 
 /// The tool a command line runs, if it is a known one. A tool's name as a
@@ -199,6 +200,7 @@ mod tests {
             ("node /home/u/src/cursor-agent/index.js", None),
             ("node /home/u/src/hermes-agent/scripts/build.js", None),
             ("node --expose-gc /home/u/src/hermes-agent/ui-tui/build.js", None),
+            ("node /home/u/.hermes/hermes-agent/ui-tui/dist/maintenance.js", None),
             ("node --expose-gc /home/u/src/other/ui-tui/dist/entry.js", None),
             ("agent", None),
             ("cmd", None),

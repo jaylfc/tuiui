@@ -166,16 +166,18 @@ fn find(name: &str, path: Option<std::ffi::OsString>, dirs: &[&str]) -> Option<S
 }
 
 /// Whether mosh can run on this machine, and how it is called.
-fn here(p: &Programs) -> Result<String, Why> {
+fn here(p: &Programs, utf8: bool) -> Result<String, Why> {
+    // First: without it an installation would not help.
+    if !utf8 {
+        return Err(Why::NoUtf8);
+    }
     let mosh = find(&p.mosh, std::env::var_os("PATH"), &BREW).ok_or(Why::NotHere)?;
     // It is there, so whatever went wrong, installing it is not the answer.
     let said = crate::system::run_capped(&mosh, &["--version"], 5).ok_or(Why::NoAnswerHere)?;
     match Version::parse(&said) {
-        Some(v) if v >= OLDEST => {}
-        _ => return Err(Why::OldHere),
+        Some(v) if v >= OLDEST => Ok(mosh),
+        _ => Err(Why::OldHere),
     }
-    let var = |k| std::env::var(k).ok();
-    if is_utf8(var("LC_ALL"), var("LC_CTYPE"), var("LANG")) { Ok(mosh) } else { Err(Why::NoUtf8) }
 }
 
 /// The first of the three that is set decides, as in the C library.
@@ -415,7 +417,7 @@ impl<'a> Shared<'a> {
         let mut args = self.args(&Self::OVER_IT);
         args.extend([self.spec.host.clone(), format!("sh -c {}", sh_quote(script))]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::system::run_capped(self.ssh, &args, LOOK.as_secs())
+        crate::system::run_capped_lossy(self.ssh, &args, LOOK.as_secs())
     }
 
     /// mosh over this connection, running `command` there.
@@ -602,12 +604,14 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
     if spec.ssh_only || !crate::systems::is_target(&spec.host) {
         return plain_ssh();
     }
-    let mut on_this = here(p);
+    let var = |k| std::env::var(k).ok();
+    let utf8 = is_utf8(var("LC_ALL"), var("LC_CTYPE"), var("LANG"));
+    let mut on_this = here(p, utf8);
     if on_this == Err(Why::NotHere) {
-        let said = crate::system::run_capped(&p.sh, &["-c", LOOK_SCRIPT], 10);
+        let said = crate::system::run_capped_lossy(&p.sh, &["-c", LOOK_SCRIPT], 10);
         let command = said.ok_or(NoWay::Unknown).and_then(|said| install_command(&said));
         match offer(spec, p, person, (HERE, HERE), None, command, |c| Command::new(&p.sh).arg("-c").arg(c).status()) {
-            Offered::Installed => on_this = here(p),
+            Offered::Installed => on_this = here(p, utf8),
             Offered::TooOld => on_this = Err(Why::OldOfferHere),
             Offered::Not => {}
         }
@@ -684,6 +688,22 @@ echo \"$PPID\" $(LC_ALL=C ps -o lstart= -p \"$PPID\") > \"{SERVER_FILE}\"; fi; "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Or an installation is offered that does not help.
+    #[test]
+    fn a_terminal_without_utf8_is_seen_before_a_missing_mosh() {
+        let p = Programs { ssh: "/none/ssh".into(), mosh: "/none/mosh".into(), sh: "/none/sh".into(), not_wanted: None };
+        assert_eq!(here(&p, false), Err(Why::NoUtf8));
+        assert_eq!(here(&p, true), Err(Why::NotHere));
+    }
+
+    #[test]
+    fn a_greeting_in_another_encoding_does_not_hide_the_answer() {
+        let said = "printf 'Gr\\374\\337e\\n@@tuiui\\nmosh=/usr/bin/mosh-server\\nmosh-server (mosh 1.4.0) [build x]\\n@@end\\n'";
+        assert_eq!(crate::system::run_capped("sh", &["-c", said], 10), None, "not UTF-8");
+        let said = crate::system::run_capped_lossy("sh", &["-c", said], 10).unwrap();
+        assert_eq!(there(&said).as_deref(), Ok("/usr/bin/mosh-server"));
+    }
 
     #[test]
     fn a_mosh_that_is_not_on_the_path_is_found() {
