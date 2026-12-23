@@ -37,6 +37,17 @@ use std::collections::HashMap;
 /// promptly.
 const REPLACE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What to do about an app server that is gone.
+#[derive(Debug, PartialEq)]
+pub enum NextServer {
+    /// Nothing yet.
+    Wait,
+    /// Use the one that is listening. Do not start one.
+    Connect,
+    /// Start one if none is listening.
+    Start,
+}
+
 /// How a replacement of the app server ended.
 pub enum Replaced {
     /// The old server is busy or alive: keep it.
@@ -1089,25 +1100,26 @@ impl SessionCore {
         self.changed = true;
     }
 
-    /// Whether to connect to the next app server now, and start one if need be.
-    /// `answers` says whether one is listening already. In place of one that the
+    /// Whether to go on to the next app server now. `answers` says whether one is
+    /// listening already. In place of one that the
     /// service ran, none is started just like that: the service does it after a
     /// crash, and a stop on purpose must hold until somebody opens an app.
-    pub fn next_server_due(&mut self, answers: impl FnOnce() -> bool) -> bool {
+    pub fn next_server_due(&mut self, answers: impl FnOnce() -> bool) -> NextServer {
         let rested = self.replace_backoff_elapsed();
         let wanted = !self.launch_queue.is_empty();
-        let Some(lost) = &mut self.lost else { return rested };
+        let start_if = |due| if due { NextServer::Start } else { NextServer::Wait };
+        let Some(lost) = &mut self.lost else { return start_if(rested) };
         if lost.tried && !rested {
-            return false;
+            return NextServer::Wait;
         }
         if wanted || (rested && !lost.by_service) {
-            return true;
+            return NextServer::Start;
         }
         if lost.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
-            return false;
+            return NextServer::Wait;
         }
         lost.looked = Some(std::time::Instant::now());
-        answers()
+        if answers() { NextServer::Connect } else { NextServer::Wait }
     }
 
     /// The next app server is up: open the saved seats again that ran in the
@@ -3712,26 +3724,8 @@ or a remote-side error — its authorized_keys was left untouched)",
         // Build one scp invocation per path; remote↔remote uses scp -3 (via us).
         let mut cmds: Vec<Vec<String>> = Vec::new();
         for p in &paths {
-            let mut args: Vec<String> = vec!["-r".into()];
-            match (&source, &dest_backend) {
-                (Some((st, sp)), None) => {
-                    if let Some(port) = sp { args.extend(["-P".into(), port.to_string()]); }
-                    args.push(format!("{}:{}", st, p.display()));
-                    args.push(format!("{}/", cwd.display()));
-                }
-                (None, Some((dt, dp))) => {
-                    if let Some(port) = dp { args.extend(["-P".into(), port.to_string()]); }
-                    args.push(p.display().to_string());
-                    args.push(format!("{}:{}/", dt, cwd.display()));
-                }
-                (Some((st, _)), Some((dt, _))) => {
-                    args.insert(0, "-3".into());
-                    args.push(format!("{}:{}", st, p.display()));
-                    args.push(format!("{}:{}/", dt, cwd.display()));
-                }
-                (None, None) => continue, // handled by the non-cross path
-            }
-            cmds.push(args);
+            // `None` is handled by the non-cross path.
+            cmds.extend(scp_args(source.as_ref(), dest_backend.as_ref(), p, &cwd));
         }
         f.set_status(format!("transferring {} item(s) in the background (scp)…", cmds.len()));
         crate::dbg_log(&format!("scp transfer: {} item(s) → {}", cmds.len(), cwd.display()));
@@ -5863,6 +5857,35 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 }
 
+/// The arguments of the `scp` that copies `p` into the folder `cwd`. Each side
+/// is a target with its port, or `None` for this machine; `None` if both are.
+fn scp_args(
+    source: Option<&(String, Option<u16>)>,
+    dest: Option<&(String, Option<u16>)>,
+    p: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Option<Vec<String>> {
+    let mut args: Vec<String> = vec!["-r".into()];
+    let (from, to) = match (source, dest) {
+        (Some((st, sp)), None) => {
+            if let Some(port) = sp { args.extend(["-P".into(), port.to_string()]); }
+            (format!("{}:{}", st, p.display()), format!("{}/", cwd.display()))
+        }
+        (None, Some((dt, dp))) => {
+            if let Some(port) = dp { args.extend(["-P".into(), port.to_string()]); }
+            (p.display().to_string(), format!("{}:{}/", dt, cwd.display()))
+        }
+        (Some((st, _)), Some((dt, _))) => {
+            args.insert(0, "-3".into());
+            (format!("{}:{}", st, p.display()), format!("{}:{}/", dt, cwd.display()))
+        }
+        (None, None) => return None,
+    };
+    // Neither place is an option.
+    args.extend(["--".into(), from, to]);
+    Some(args)
+}
+
 /// Rewrite a CLI-flagged app's command/args into the `sh -lc` wrapper: run the
 /// bare binary with `--help` so its usage is visible immediately, then drop
 /// into the user's shell (tool still on `$PATH`, ready to invoke properly).
@@ -6248,6 +6271,22 @@ fn semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
 mod tests {
     use super::*;
 
+    /// In every direction `--` stands right before the two places, so that
+    /// neither can be read as an option.
+    #[test]
+    fn scp_never_reads_a_place_as_an_option() {
+        let p = std::path::Path::new("/a/f");
+        let cwd = std::path::Path::new("/b");
+        let evil = Some(("-oProxyCommand=x".to_string(), Some(2222)));
+        let plain = Some(("pi@box".to_string(), None));
+        let args = |s: &FmBackend, d: &FmBackend| scp_args(s.as_ref(), d.as_ref(), p, cwd).map(|a| a.join(" "));
+        assert_eq!(args(&evil, &None).unwrap(), "-r -P 2222 -- -oProxyCommand=x:/a/f /b/");
+        assert_eq!(args(&None, &evil).unwrap(), "-r -P 2222 -- /a/f -oProxyCommand=x:/b/");
+        assert_eq!(args(&evil, &plain).unwrap(), "-3 -r -- -oProxyCommand=x:/a/f pi@box:/b/");
+        assert_eq!(args(&plain, &None).unwrap(), "-r -- pi@box:/a/f /b/");
+        assert_eq!(args(&None, &None), None);
+    }
+
     #[test]
     fn compat_dialog_arms_only_for_old_hosts_with_apps() {
         // Dormant today: MIN_COMPAT is 0, nothing is older than that.
@@ -6414,18 +6453,18 @@ mod tests {
             host.ctl().lock().unwrap().lost = true;
             core.notice_lost_app_server();
             assert!(core.apphost_replace_pending(), "the daemon keeps looking with nobody attached");
-            assert!(!core.next_server_due(|| false), "whoever ended it may still be at it");
+            assert_eq!(core.next_server_due(|| false), NextServer::Wait, "whoever ended it may still be at it");
             core.lost.as_mut().unwrap().looked = None;
-            assert!(core.next_server_due(|| true), "one that listens is used at once");
+            assert_eq!(core.next_server_due(|| true), NextServer::Connect, "one that listens is used at once, but none is started");
             core.replace_state = long_ago;
             core.lost.as_mut().unwrap().looked = None;
-            assert_eq!(core.next_server_due(|| false), !by_service);
+            assert_eq!(core.next_server_due(|| false), if by_service { NextServer::Wait } else { NextServer::Start });
             core.launch("asked".into(), "sleep".into(), vec!["300".into()]);
-            assert!(core.next_server_due(|| false), "somebody opens an app");
+            assert_eq!(core.next_server_due(|| false), NextServer::Start, "somebody opens an app");
             core.start_replacement(|| Replaced::Failed(std::io::Error::other("test")));
             let failed = core.wait_for_replacement(std::time::Duration::from_secs(5)).unwrap();
             core.finish_replacement(failed);
-            assert!(!core.next_server_due(|| true), "a failed try is not repeated at once");
+            assert_eq!(core.next_server_due(|| true), NextServer::Wait, "a failed try is not repeated at once");
         }
     }
 
