@@ -27,13 +27,27 @@ pub(crate) const PACE: Duration = Duration::from_millis(16);
 
 /// How long the apps must have been silent before a look: an app often draws its
 /// screen in several writes, and a look between them would show a torn picture.
-pub(crate) const SETTLE: Duration = Duration::from_millis(2);
+#[derive(Clone, Copy)]
+pub(crate) struct Settle {
+    /// After little output, such as the echo of a key.
+    pub little: Duration,
+    /// After more than [`MUCH`] bytes: a screen being drawn. An editor takes
+    /// several milliseconds between two parts of a large one.
+    pub much: Duration,
+    /// The longest wait after the first change, for an app that never pauses.
+    pub most: Duration,
+}
 
-/// When to look after changes from `first` to `last`: once the apps were silent
-/// for `settle.0`, but `settle.1` after the first at the latest.
-fn look_at(first: Instant, last: Instant, last_look: Option<Instant>, settle: (Duration, Duration)) -> Instant {
-    let quiet = (last + settle.0).min(first + settle.1);
-    last_look.map_or(quiet, |at| quiet.max(at + PACE))
+pub(crate) const SETTLE: Settle = Settle { little: Duration::from_millis(2), much: Duration::from_millis(8), most: PACE };
+const MUCH: usize = 1024;
+
+impl Settle {
+    /// When to look after changes from `first` to `last` with `output` bytes.
+    fn look_at(self, first: Instant, last: Instant, output: usize, last_look: Option<Instant>) -> Instant {
+        let silence = if output > MUCH { self.much } else { self.little };
+        let quiet = (last + silence).min(first + self.most);
+        last_look.map_or(quiet, |at| quiet.max(at + PACE))
+    }
 }
 
 /// The app table every frontend connection shares.
@@ -312,7 +326,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                         st.forget(id);
                     }
                     // The apps it asks for now are owed a picture.
-                    waiter.set();
+                    waiter.set(0);
                     None
                 }
                 HostReq::Input { app, bytes, req_id } => input(&mut lock(local), &mut st, AppId(app), &bytes, req_id),
@@ -360,7 +374,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             first_change = Some(now);
         }
         // Later with every further change, so asked again after each sleep.
-        let due = first_change.map(|first| look_at(first, waiter.last_change(), last_look, settle));
+        let due = first_change.map(|first| settle.look_at(first, waiter.last_change(), waiter.output(), last_look));
         if due.is_some_and(|at| at <= now) || fallback <= now {
             first_change = None;
             waiter.clear();
@@ -978,19 +992,20 @@ mod tests {
     #[test]
     fn a_change_is_looked_at_soon_but_not_at_once() {
         let now = Instant::now();
-        let (wait, ms) = ((SETTLE, PACE), Duration::from_millis);
-        assert_eq!(look_at(now, now, None, wait), now + SETTLE);
-        assert_eq!(look_at(now, now, now.checked_sub(PACE * 9), wait), now + SETTLE, "a key after a pause must not wait for a step");
-        assert_eq!(look_at(now, now + ms(5), None, wait), now + ms(5) + SETTLE, "still writing");
-        assert_eq!(look_at(now, now + ms(60), None, wait), now + PACE, "writing without a pause");
-        assert_eq!(look_at(now, now, Some(now), wait), now + PACE, "a flood");
+        let ms = |n| now + Duration::from_millis(n);
+        assert_eq!(SETTLE.look_at(now, now, 1, None), ms(2));
+        assert_eq!(SETTLE.look_at(now, now, 1, now.checked_sub(PACE * 9)), ms(2), "a key after a pause must not wait for a step");
+        assert_eq!(SETTLE.look_at(now, ms(5), 100, None), ms(7), "still writing");
+        assert_eq!(SETTLE.look_at(now, ms(5), 5000, None), ms(13), "drawing a screen");
+        assert_eq!(SETTLE.look_at(now, ms(60), 5000, None), now + PACE, "writing without a pause");
+        assert_eq!(SETTLE.look_at(now, now, 1, Some(now)), now + PACE, "a flood");
     }
 
     /// An app that draws its screen in several writes is shown when it is done.
     #[test]
     fn a_screen_drawn_in_parts_is_shown_whole() {
         let mut served = Served::new();
-        lock(&served.host).settle = (Duration::from_millis(400), Duration::from_secs(20));
+        lock(&served.host).settle = Settle { little: Duration::from_millis(400), much: Duration::from_millis(400), most: Duration::from_secs(20) };
         let peer = served.connect();
         served.sh("printf one; sleep 0.3; printf two; sleep 0.3; printf three; exec sleep 8");
         peer.sees("the whole screen", |e| {
@@ -1000,11 +1015,25 @@ mod tests {
         });
     }
 
+    /// An editor pauses while it draws a large screen, longer than after an echo.
+    #[test]
+    fn much_output_is_given_more_time() {
+        let mut served = Served::new();
+        lock(&served.host).settle = Settle { little: Duration::from_millis(50), much: Duration::from_millis(800), most: Duration::from_secs(20) };
+        let peer = served.connect();
+        served.sh("printf '%2000s\\033[Hone' ''; sleep 0.3; printf two; exec sleep 8");
+        peer.sees("the whole screen", |e| {
+            let now = text(e);
+            assert!(!now.contains("one") || now.contains("onetwo"), "a part was shown: {now:?}");
+            now.contains("onetwo")
+        });
+    }
+
     /// An app that never stops writing is shown all the same.
     #[test]
     fn an_app_that_never_pauses_is_shown() {
         let mut served = Served::new();
-        lock(&served.host).settle = (Duration::from_secs(60), Duration::from_millis(300));
+        lock(&served.host).settle = Settle { little: Duration::from_secs(60), much: Duration::from_secs(60), most: Duration::from_millis(300) };
         let peer = served.connect();
         served.sh("while :; do printf x; sleep 0.05; done");
         peer.sees("a part of it", |e| text(e).contains('x'));

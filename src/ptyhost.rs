@@ -201,9 +201,14 @@ impl ChangeStamp {
     }
 
     fn mark(&self) {
+        self.mark_output(0);
+    }
+
+    /// [`mark`](Self::mark) after the app wrote `bytes`.
+    fn mark_output(&self, bytes: usize) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.number.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Release);
-        self.wakers.wake_all();
+        self.wakers.wake_for_output(bytes);
     }
 
     fn get(&self) -> u64 {
@@ -427,7 +432,7 @@ impl AppInstance {
                 }
                 // Covers all that output can change: the screen, cursor, modes
                 // and images, and the title, bell and clipboard events.
-                changed.mark();
+                changed.mark_output(n);
             }
         });
 
