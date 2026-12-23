@@ -130,18 +130,33 @@ impl Install {
     }
 
     fn proves(&self, path: &Path) -> bool {
-        // Of a link to nowhere, what is left of an app that was removed, the
-        // place it names.
-        let place = || Some(path.parent()?.join(std::fs::read_link(path).ok()?));
-        let Some(real) = std::fs::canonicalize(path).ok().or_else(place) else { return false };
+        let Some(real) = std::fs::canonicalize(path).ok().or_else(|| dead_end(path)) else { return false };
         let name = real.to_string_lossy();
         self.proof.iter().any(|p| name.contains(p.as_str())) || self.starts.as_ref().is_some_and(|s| script_has(&real, s))
     }
 }
 
+/// The place that a link to nowhere names in the end, over other links too: what
+/// is left of an app that was removed. `None` for links that go in a circle.
+fn dead_end(link: &Path) -> Option<PathBuf> {
+    let mut at = link.to_path_buf();
+    // As many links as Linux follows.
+    for _ in 0..40 {
+        match std::fs::read_link(&at) {
+            Ok(to) => at = at.parent()?.join(to),
+            Err(_) => return Some(at),
+        }
+    }
+    None
+}
+
 /// Whether the file is a script with `text` in its first 64 KiB.
 fn script_has(path: &Path, text: &str) -> bool {
     use std::io::Read;
+    // Opening a pipe would wait for a writer.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let mut start = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut start));
     read.is_ok() && start.starts_with(b"#!") && start.windows(text.len()).any(|w| w == text.as_bytes())
@@ -257,7 +272,30 @@ mod tests {
         assert_eq!(grok.in_the_way(&d.0), Some(agent.clone()));
         std::fs::remove_file(&agent).unwrap();
         std::fs::write(&agent, "notes").unwrap();
-        assert_eq!(grok.in_the_way(&d.0), Some(agent), "a file that cannot run");
+        assert_eq!(grok.in_the_way(&d.0), Some(agent.clone()), "a file that cannot run");
+        // To nowhere over a second link, and in a circle.
+        std::fs::remove_file(&agent).unwrap();
+        let current = d.link(&real, "current-agent");
+        d.link(&current, ".local/bin/agent");
+        assert_eq!(grok.in_the_way(&d.0), None);
+        std::fs::remove_file(&current).unwrap();
+        d.link(&agent, "current-agent");
+        assert_eq!(grok.in_the_way(&d.0), Some(agent), "a circle");
+    }
+
+    /// Hermes is known by the text of its script, so the file is opened. A pipe
+    /// that nobody writes to would hold `tuiui store list` for good.
+    #[test]
+    fn a_pipe_in_the_way_is_not_opened() {
+        let d = Dir::new("pipe");
+        std::fs::create_dir_all(d.0.join(".local/bin")).unwrap();
+        let pipe = d.0.join(".local/bin/kilo");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home = d.0.clone();
+        std::thread::spawn(move || tx.send(by_id("kilo-code").unwrap().in_the_way(&home)));
+        let found = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("it waits for a writer");
+        assert_eq!(found, Some(pipe));
     }
 
     #[test]

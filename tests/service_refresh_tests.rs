@@ -200,7 +200,7 @@ fn an_old_unit_is_rewritten_with_its_own_values_and_gets_a_seats_unit() {
     d.enable(APP);
     let (out, calls) = d.run(&d.units(), true);
     assert_eq!(actions(&out), [acted(APP, Action::Updated), acted(SEATS, Action::Created)]);
-    assert_eq!(calls, ["daemon-reload".to_string(), format!("enable {SEATS}")]);
+    assert_eq!(calls, [format!("enable {SEATS}"), "daemon-reload".to_string()]);
     // The old unit did not clear USER or XDG_RUNTIME_DIR, so neither may these:
     // without them tuiui would use another socket folder.
     assert_eq!(d.read(APP), carried(systemd_unit(d.exe(), &e)));
@@ -224,7 +224,7 @@ fn a_current_unit_without_a_seats_unit_gets_one() {
         d.enable(APP);
         let (out, calls) = d.run(&d.units(), true);
         assert_eq!(actions(&out), [acted(SEATS, Action::Created)]);
-        assert_eq!(calls, ["daemon-reload".to_string(), format!("enable {SEATS}")]);
+        assert_eq!(calls, [format!("enable {SEATS}"), "daemon-reload".to_string()]);
         assert_eq!(d.read(APP), before);
         assert_eq!(d.read(SEATS), form(systemd_seats_unit(d.exe(), &e)));
     }
@@ -287,8 +287,8 @@ fn a_seats_unit_that_cannot_be_enabled_is_taken_away_again() {
     d.write(APP, &systemd_unit(d.exe(), &plain_env()));
     d.enable(APP);
     let (out, calls) = d.run(&d.units(), false);
-    assert_eq!(calls, ["daemon-reload", "daemon-reload", "daemon-reload", &format!("enable {SEATS}")]);
-    assert!(matches!(out.as_slice(), [o] if matches!(o.action, Action::Failed(_))), "{out:?}");
+    assert_eq!(calls, [format!("enable {SEATS}").as_str(), "daemon-reload", "daemon-reload", "daemon-reload"]);
+    assert!(matches!(out.as_slice(), [a, b] if [a, b].iter().all(|o| matches!(o.action, Action::Failed(_)))), "{out:?}");
     assert!(!d.path(SEATS).exists(), "so the next start tries again");
 }
 
