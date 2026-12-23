@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Ask the package registries whether every app of the store can still be installed.
+
+Usage: store_audit.py <report.md> [name ...]
+
+Reads assets/catalog.json and assets/recipes.json, asks Homebrew, npm,
+crates.io, PyPI, the Go module proxy and GitHub about each app, and writes what
+a maintainer has to look at. It installs and runs nothing, and it changes no
+file but the report. Needs the `gh` program, signed in, for GitHub.
+
+Prints "<broken> <doubtful>". A question that got no answer is listed as such:
+it says nothing about the app.
+"""
+import json
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BROKEN, DOUBT, UNKNOWN = "broken", "doubtful", "no answer"
+AGENT = {"User-Agent": "store-audit/1"}
+
+
+class NoAnswer(Exception):
+    pass
+
+
+def get(url, head=False):
+    """The body, or None if there is no such thing (404, 410)."""
+    why = ""
+    for wait in (0, 2, 8):
+        time.sleep(wait)
+        try:
+            req = urllib.request.Request(url, headers=AGENT, method="HEAD" if head else "GET")
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return b"" if head else r.read()
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return None
+            why = f"HTTP {e.code}"
+        except OSError as e:
+            why = str(e)[:80]
+    raise NoAnswer(f"{url}: {why}")
+
+
+def get_json(url):
+    body = get(url)
+    return None if body is None else json.loads(body)
+
+
+def words(command):
+    """The commands of a recipe, each as a list of words."""
+    parts, cur = [], []
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    for w in lex:
+        if re.fullmatch(r"[&|;()<>]+", w):
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    return [p for p in [*parts, cur] if p]
+
+
+def plain_args(args, takes_value=()):
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = a in takes_value
+        else:
+            out.append(a)
+    return out
+
+
+def needs_source(p):
+    return p[0] in ("make", "cmake", "meson", "ninja") or p[0].startswith("./") or "." in p[1:] and p[0] != "go"
+
+
+class Brew:
+    def __init__(self):
+        self.known = {}
+        for kind, key in (("formula", "name"), ("cask", "token")):
+            for f in get_json(f"https://formulae.brew.sh/api/{kind}.json"):
+                for n in [f[key], *(f.get("aliases") or []), *(f.get("old_tokens") or []), *(f.get("oldnames") or [])]:
+                    self.known.setdefault(n, (f, kind))
+
+    def ask(self, app, args, taps, said):
+        for name in plain_args(args):
+            if name.count("/") == 2:
+                yield from self.tap(name)
+                continue
+            if taps and name not in self.known:
+                # One of the taps the recipe added has to have it.
+                answers = [list(self.tap(f"{t}/{name}")) for t in taps]
+                if all(answers):
+                    yield from answers[-1]
+                continue
+            f, _ = self.known.get(name, (None, None))
+            if f is None:
+                yield (BROKEN, f"Homebrew has no `{name}`")
+            elif f.get("disabled"):
+                yield (BROKEN, f"Homebrew disabled `{name}`: {f.get('disable_reason')}")
+            else:
+                if f.get("deprecated"):
+                    yield (DOUBT, f"Homebrew deprecated `{name}`: {f.get('deprecation_reason')}")
+                urls = [f.get("homepage"), f.get("url"), *((u or {}).get("url") for u in (f.get("urls") or {}).values())]
+                yield from right_repo(app, urls, f"Homebrew's `{name}`", said)
+
+    @staticmethod
+    def tap(name):
+        """`user/repo/formula`, or the address of a tap and `/formula`."""
+        *at, formula = name.split("/")
+        user, repo = at[-2:]
+        if len(at) == 2:
+            repo = "homebrew-" + repo.removeprefix("homebrew-")
+        tree = gh("api", f"repos/{user}/{repo}/git/trees/HEAD?recursive=1")
+        if tree is None:
+            yield (BROKEN, f"the tap {user}/{repo} is gone")
+        elif not any(re.search(rf"(^|/){re.escape(formula)}\.rb$", t["path"]) for t in tree["tree"]):
+            yield (BROKEN, f"the tap {user}/{repo} has no `{formula}`")
+
+
+def gh(*args):
+    p = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    if p.returncode == 0:
+        return json.loads(p.stdout)
+    if "HTTP 404" in p.stderr or "HTTP 409" in p.stderr:
+        return None
+    raise NoAnswer(f"gh {' '.join(args)[:80]}: {p.stderr.strip()[:80]}")
+
+
+def npm(app, args, said):
+    for spec in plain_args(args):
+        if re.match(r"(github:|git\+|https?:)", spec):
+            continue
+        name = re.sub(r"(?<=.)@[^@/]*$", "", spec)
+        d = get_json("https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@") + "/latest")
+        if d is None:
+            yield (BROKEN, f"npm has no `{name}`")
+            continue
+        if d.get("deprecated"):
+            yield (DOUBT, f"npm deprecated `{name}`: {str(d['deprecated'])[:100]}")
+        bins = d.get("bin") or {}
+        bins = [name.split("/")[-1]] if isinstance(bins, str) else list(bins)
+        yield from right_bin(app, bins, f"`{name}`")
+        source = d.get("repository") or ""
+        yield from right_repo(app, [d.get("homepage"), source if isinstance(source, str) else source.get("url")], f"`{name}` on npm", said)
+
+
+def crate(app, args, said):
+    if "--git" in args or "--path" in args:
+        return
+    for name in plain_args(args, ("--version", "--features", "-F", "--bin", "--vers")):
+        name = name.split("@")[0]
+        d = get_json(f"https://crates.io/api/v1/crates/{name}")
+        time.sleep(1)  # crates.io allows one request a second
+        if d is None or "crate" not in d:
+            yield (BROKEN, f"crates.io has no `{name}`")
+            continue
+        yield from right_repo(app, [d["crate"].get("homepage"), d["crate"].get("repository")], f"the crate `{name}`", said)
+        live = [v for v in d["versions"] if not v["yanked"]]
+        if not live:
+            yield (BROKEN, f"every version of the crate `{name}` was withdrawn")
+            continue
+        top = d["crate"].get("max_stable_version") or live[0]["num"]
+        v = next((v for v in live if v["num"] == top), live[0])
+        if v.get("bin_names") == []:
+            yield (BROKEN, f"the crate `{name}` has no program in it")
+        elif v.get("bin_names"):
+            yield from right_bin(app, v["bin_names"], f"the crate `{name}`")
+
+
+def pypi(app, args, said):
+    for spec in plain_args(args, ("--python", "-r", "-e", "--index-url")):
+        name = re.split(r"[\[=<>~!@]", spec)[0]
+        if not name or "/" in spec or spec == ".":
+            continue
+        d = get_json(f"https://pypi.org/pypi/{name}/json")
+        if d is None:
+            yield (BROKEN, f"PyPI has no `{name}`")
+        elif d["info"].get("yanked"):
+            yield (BROKEN, f"the newest version of `{name}` on PyPI was withdrawn")
+        else:
+            urls = [d["info"].get("home_page"), *(d["info"].get("project_urls") or {}).values()]
+            yield from right_repo(app, urls, f"`{name}` on PyPI", said)
+
+
+def go(app, args):
+    for spec in plain_args(args, ("-ldflags", "-tags")):
+        path = spec.split("@")[0]
+        if path.startswith("."):
+            continue
+        module = path
+        while module.count("/") >= 1:
+            escaped = re.sub("[A-Z]", lambda m: "!" + m[0].lower(), module)
+            found = get_json(f"https://proxy.golang.org/{escaped}/@latest")
+            if found:
+                break
+            module = module.rsplit("/", 1)[0]
+        else:
+            yield (BROKEN, f"the Go module proxy does not know `{path}`")
+            continue
+        made = path.split("/")[-1]
+        if re.fullmatch(r"v\d+", made):
+            made = path.split("/")[-2]
+        yield from right_bin(app, [made], f"`{path}`")
+
+
+def right_bin(app, made, what):
+    want = app["bin"].split("/")[-1]
+    if made and want not in made:
+        yield (DOUBT, f"{what} installs {', '.join(f'`{b}`' for b in made[:5])}, the store starts `{want}`")
+
+
+def repos_in(*texts):
+    found = re.findall(r"(?:github|gitlab|codeberg)\.(?:com|org)[/:]([\w.-]+/[\w.-]+)", " ".join(t for t in texts if t))
+    return {f.lower().removesuffix(".git") for f in found}
+
+
+def right_repo(app, urls, what, said):
+    """Another program of the same name: the package comes from another repository."""
+    ours, theirs = repos_in(app["homepage"]), repos_in(*urls)
+    now = {(said.get(r) or {}).get("nameWithOwner", r).lower() for r in ours}  # a repository that moved
+    if ours and theirs and not (ours | now) & theirs:
+        yield (DOUBT, f"{what} comes from {', '.join(sorted(theirs)[:2])}, the store means {', '.join(sorted(ours))}")
+
+
+def links(command):
+    """Files a recipe fetches."""
+    for url in re.findall(r"https?://[^\s\"'|;&)]+", command):
+        if not re.search(r"\.git$", url) and not re.fullmatch(r"https://github\.com/[^/]+/[^/]+/?", url) and "$" not in url:
+            if get(url, head=True) is None:
+                yield (BROKEN, f"{url} is gone")
+
+
+def github_repos(texts):
+    """What GitHub says about every repository named in `texts`."""
+    names = sorted({m.lower() for t in texts for m in re.findall(r"github\.com[/:]([\w.-]+/[\w.-]+)", t)})
+    names = sorted({n.removesuffix(".git") for n in names})
+    said = {}
+    for i in range(0, len(names), 50):
+        part = names[i : i + 50]
+        q = "".join(
+            f'r{k}: repository(owner: {json.dumps(n.split("/")[0])}, name: {json.dumps(n.split("/")[1])}) '
+            "{ nameWithOwner isArchived pushedAt } "
+            for k, n in enumerate(part)
+        )
+        p = subprocess.run(["gh", "api", "graphql", "-f", f"query={{ {q} }}"], capture_output=True, text=True, timeout=90)
+        try:
+            data = json.loads(p.stdout)
+        except ValueError:
+            continue
+        lost = {e["path"][0] for e in data.get("errors", []) if e.get("type") == "NOT_FOUND" and e.get("path")}
+        for k, n in enumerate(part):
+            r = (data.get("data") or {}).get(f"r{k}")
+            if r or f"r{k}" in lost:
+                said[n] = r
+    return names, said
+
+
+def ask_repos(app, recipe, names, said):
+    for where, text in (("homepage", app["homepage"]), ("recipe", recipe)):
+        for m in re.findall(r"github\.com[/:]([\w.-]+/[\w.-]+)", text):
+            n = m.lower().removesuffix(".git")
+            if n not in said:
+                yield (UNKNOWN, f"GitHub said nothing about {m}")
+            elif said[n] is None:
+                yield (BROKEN if where == "recipe" else DOUBT, f"the {where} names {m}, which is gone")
+            elif said[n]["isArchived"]:
+                yield (DOUBT, f"{m} is archived, last change {said[n]['pushedAt'][:10]}")
+
+
+def ask(app, recipe, brew, names, said):
+    found = []
+
+    def take(answers):
+        try:
+            found.extend(answers)
+        except (NoAnswer, KeyError, ValueError, TypeError, subprocess.TimeoutExpired) as e:
+            found.append((UNKNOWN, f"{type(e).__name__}: {e}"[:160]))
+
+    if not recipe:
+        return [(BROKEN, "no recipe")]
+    command = recipe["install"]
+    try:
+        parts = words(command)
+    except ValueError as e:
+        return [(BROKEN, f"the recipe is not a command: {e}")]
+    taps = [t for p in parts if p[:2] == ["brew", "tap"] for t in plain_args(p[2:])[-1:]]
+    for p in parts:
+        while p and p[0] in ("sudo", "env") or p and re.match(r"\w+=", p[0]):
+            p = p[1:]
+        match p:
+            case ["brew", "install", *args]:
+                take(brew.ask(app, args, taps, said))
+            case ["npm", "install" | "i", *args]:
+                take(npm(app, args, said))
+            case ["cargo", "install", *args]:
+                take(crate(app, args, said))
+            case ["pip" | "pip3" | "pipx", "install", *args] | ["uv", "tool", "install", *args]:
+                take(pypi(app, args, said))
+            case ["go", "install", *args]:
+                take(go(app, args))
+    if not re.search(r"\b(clone|curl|wget)\b", command) and any(needs_source(p) for p in parts):
+        found.append((BROKEN, "the recipe builds a source folder that it does not fetch"))
+    take(links(command))
+    take(ask_repos(app, command, names, said))
+    return list(dict.fromkeys(found))
+
+
+def main():
+    out, only = Path(sys.argv[1]), set(sys.argv[2:])
+    catalog = json.loads((ROOT / "assets/catalog.json").read_text(encoding="utf-8"))
+    recipes = json.loads((ROOT / "assets/recipes.json").read_text(encoding="utf-8"))
+    apps = [a for a in catalog if not only or a["name"] in only]
+    brew = Brew()
+    names, said = github_repos([a["homepage"] + " " + recipes.get(a["name"], {}).get("install", "") for a in apps])
+    # crates.io wants one request at a time, the others do not mind.
+    crates = [a for a in apps if "cargo install" in recipes.get(a["name"], {}).get("install", "")]
+    rest = [a for a in apps if a not in crates]
+    one = lambda a: (a["name"], ask(a, recipes.get(a["name"]), brew, names, said))
+    with ThreadPoolExecutor(1) as slow, ThreadPoolExecutor(12) as fast:
+        answers = dict([*slow.map(one, crates), *fast.map(one, rest)])
+    lines, count = [f"{len(apps)} apps asked about, nothing was installed.\n"], {}
+    for kind, title in ((BROKEN, "Cannot be installed as written"), (DOUBT, "To look at"), (UNKNOWN, "No answer")):
+        rows = [f"- **{n}**: {t}" for n in sorted(answers, key=str.lower) for k, t in answers[n] if k == kind]
+        count[kind] = sum(any(k == kind for k, _ in v) for v in answers.values())
+        if rows:
+            lines += [f"## {title} ({count[kind]})\n", *rows, ""]
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(count[BROKEN], count[DOUBT])
+
+
+if __name__ == "__main__":
+    main()
