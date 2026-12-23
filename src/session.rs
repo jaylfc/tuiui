@@ -466,11 +466,17 @@ pub enum ClientMsg {
     LaunchWarnYes,
     /// Dismiss the launch-warning dialog (Esc / n) without launching.
     LaunchWarnNo,
-    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill`,
-    /// after it has asked.
+    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill` on
+    /// the control socket, after it has asked and left a note
+    /// ([`crate::stopnote`]). Without the note nothing stops. From an attached
+    /// client it only opens the dialog, like [`ClientMsg::AskShutdown`].
     Shutdown,
     /// Open the "Shut down tuiui?" dialog (`Ctrl+Space` then `Q`).
     AskShutdown,
+    /// Tell the person about a stop that nobody had confirmed. The daemon makes
+    /// it for itself; it never comes over a socket.
+    #[serde(skip)]
+    StopRefused(String),
     /// Restart the frontend only, keeping the apphost (and apps) alive.
     Reload,
     /// Detach the currently attached client (apps keep running). Sent on the
@@ -2298,6 +2304,11 @@ impl SessionCore {
         std::mem::take(&mut self.changed)
     }
 
+    /// `tuiui kill`, with the note that somebody confirmed it.
+    pub fn stop_confirmed(&mut self) {
+        self.shutdown = true;
+    }
+
     /// Whether `tuiui kill` requested a full daemon shutdown.
     pub fn shutdown_requested(&self) -> bool { self.shutdown }
 
@@ -3274,8 +3285,13 @@ or a remote-side error — its authorized_keys was left untouched)",
                 }
             }
             ClientMsg::LaunchWarnNo => self.launch_warn.cancel(),
-            ClientMsg::Shutdown => self.shutdown = true,
-            ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
+            ClientMsg::StopRefused(said) => {
+                let time = crate::poller::local_time();
+                self.tray.notify(0, said, time);
+                self.changed = true;
+            }
+            // A stop with a note never gets here, see `stop_confirmed`.
+            ClientMsg::Shutdown | ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
             ClientMsg::Reload => self.reload = true,
             ClientMsg::DetachClient => {
                 self.quit = true;

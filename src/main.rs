@@ -1064,6 +1064,11 @@ fn end_daemon() {
     if attach_status().is_none() {
         return;
     }
+    // Whoever ran `tuiui service` has confirmed it, or nothing ran.
+    let daemon = UnixStream::connect(tuiui::protocol::daemon_ctl_path()).ok().and_then(|s| tuiui::stopnote::Run::behind(&s));
+    if let Err(e) = tuiui::stopnote::write(&socket_dir(), &daemon.into_iter().collect::<Vec<_>>()) {
+        eprintln!("tuiui: the old daemon can not be stopped: {e}");
+    }
     let _ = send_control(&tuiui::session::ClientMsg::Shutdown);
     let deadline = Instant::now() + Duration::from_secs(5);
     while attach_status().is_some() {
@@ -1136,17 +1141,18 @@ fn stop_plan(cmd: &'static str, args: &[String], list: Result<&AppList, String>,
         names_instance: !cmd.starts_with("service"),
         server: false,
         run,
+        daemon: (None, None),
         caller,
         sessions: list.as_ref().map(|_| sessions.collect()).map_err(Clone::clone),
     }
 }
 
-/// Ask before `look`'s plan is carried out. Returns once it is confirmed, by
-/// the code or by a person in this terminal, and logged; or when there is
-/// nothing to end (`None`). Otherwise the process ends here, with nothing done.
-fn ask_stop(taken: &stopask::Taken, look: impl Fn() -> std::io::Result<Option<Plan>>) -> std::io::Result<()> {
+/// Ask before `look`'s plan is carried out. Returns the plan once it is
+/// confirmed, by the code or by a person in this terminal, and logged; `None`
+/// when there is nothing to end. Otherwise the process ends here, with nothing done.
+fn ask_stop(taken: &stopask::Taken, look: impl Fn() -> std::io::Result<Option<Plan>>) -> std::io::Result<Option<Plan>> {
     use std::io::IsTerminal;
-    let Some(plan) = look()? else { return Ok(()) };
+    let Some(plan) = look()? else { return Ok(None) };
     let refuse = |plan: &Plan, given: Option<&str>| -> ! {
         if taken.json {
             let _ = print_lines(&[plan.refusal_json(given)]);
@@ -1170,7 +1176,7 @@ fn ask_stop(taken: &stopask::Taken, look: impl Fn() -> std::io::Result<Option<Pl
             }
             // The answer was for the list on screen, however long ago that was.
             match look()? {
-                None => return Ok(()),
+                None => return Ok(None),
                 Some(now) if now.code() != plan.code() => refuse(&now, Some(&plan.code())),
                 Some(_) => "a person in a terminal",
             }
@@ -1185,29 +1191,31 @@ fn ask_stop(taken: &stopask::Taken, look: impl Fn() -> std::io::Result<Option<Pl
     let name = tuiui::procs::argv(parent).first().map(|a| stopask::plain(a.rsplit('/').next().unwrap_or(a))).unwrap_or_default();
     // Written first: the stop can end this process too.
     tuiui::dbg_log(&plan.log_line(&format!("pid {} (parent {parent} {name}){from}", std::process::id()), how));
-    Ok(())
+    Ok(Some(plan))
 }
 
 /// The app server's list for a question about all of it. `None`: neither it nor
 /// a daemon runs. A list that cannot be had is never taken for an empty one.
 fn server_plan(cmd: &'static str, args: &[String]) -> Option<Plan> {
     let list = query_app_list();
-    let daemon = || UnixStream::connect(tuiui::protocol::daemon_ctl_path()).ok().map(|s| tuiui::peercred::peer_pid(&s).map(|p| p as u32));
+    // `None`: nothing listens there.
+    let behind = |path: std::path::PathBuf| -> Option<stopask::Run> {
+        let pid = tuiui::peercred::peer_pid(&UnixStream::connect(path).ok()?).map(|p| p as u32);
+        Some((pid, pid.and_then(tuiui::procs::proc).map(|p| p.started)))
+    };
+    let daemon = behind(tuiui::protocol::daemon_ctl_path());
     let mut plan = match &list {
         Ok(l) => stop_plan(cmd, args, Ok(l), |_| true),
+        Err(e) if e.no_host() && daemon.is_none() => return None,
         Err(e) => {
-            let pid = match daemon() {
-                Some(pid) => pid,
-                None if e.no_host() => return None,
-                None => None,
-            };
             let why = if e.no_host() { "no app server answers here, but the desktop runs".into() } else { e.to_string() };
             let mut plan = stop_plan(cmd, args, Err(why), |_| true);
-            plan.run = (pid, pid.and_then(tuiui::procs::proc).map(|p| p.started));
+            plan.run = behind(tuiui::protocol::apphost_socket_path()).unwrap_or_default();
             plan
         }
     };
     plan.server = true;
+    plan.daemon = daemon.unwrap_or_default();
     Some(plan)
 }
 
@@ -1232,11 +1240,17 @@ fn service(rest: &[String]) -> std::io::Result<()> {
     }
 }
 
-/// Tell a running daemon to shut down, and stop the apphost.
+/// How long the confirmed servers may take to end. They end their apps first.
+const KILL_WAIT: Duration = Duration::from_secs(10);
+
+/// Tell a running daemon to shut down, and stop the apphost. Done when both are gone.
 fn kill(rest: &[String]) -> std::io::Result<()> {
     let taken = take_stop("kill", rest);
     no_words("kill", &taken.rest);
-    ask_stop(&taken, || Ok(server_plan("kill", &[])))?;
+    let servers = ask_stop(&taken, || Ok(server_plan("kill", &[])))?.map_or(Vec::new(), |p| p.servers());
+    if !servers.is_empty() {
+        tuiui::stopnote::write(&socket_dir(), &servers)?;
+    }
     let reached = send_control(&tuiui::session::ClientMsg::Shutdown)?;
     // Also stop the apphost directly. When a daemon is attached it shuts the
     // apphost down in-band; this covers the case where the apphost is running
@@ -1247,6 +1261,19 @@ fn kill(rest: &[String]) -> std::io::Result<()> {
             buf.push(b'\n');
             let _ = send_and_drain(&mut s, &buf);
         }
+    }
+    let end = Instant::now() + KILL_WAIT;
+    while servers.iter().any(|s| s.still_there()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<u32> = servers.iter().filter(|s| s.still_there()).map(|s| s.pid).collect();
+    if !left.is_empty() {
+        if taken.json {
+            print_lines(&[serde_json::json!({ "stopped": false, "reason": "still running", "pids": left }).to_string()])?;
+        } else {
+            eprintln!("tuiui kill: told to stop, but still running after {}s: pid {}", KILL_WAIT.as_secs(), left.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+        }
+        std::process::exit(1);
     }
     // Last, because `put_line` exits here when nobody reads the output.
     if taken.json {

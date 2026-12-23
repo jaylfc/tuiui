@@ -840,7 +840,7 @@ fn apply_ctl(ctl: &Arc<AtomicU8>, queue: &CtlQueue, core: &mut SessionCore) -> b
     }
     match ctl.swap(CTL_NONE, Ordering::SeqCst) {
         CTL_SHUTDOWN => {
-            core.apply(ClientMsg::Shutdown);
+            core.stop_confirmed();
             true
         }
         CTL_RELOAD => {
@@ -876,7 +876,15 @@ fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue,
                     let reply = format!("{{\"attached\":{}}}\n", attached.load(Ordering::SeqCst));
                     let _ = r.get_mut().write_all(reply.as_bytes());
                 }
-                Ok(ClientMsg::Shutdown) => ctl.store(CTL_SHUTDOWN, Ordering::SeqCst),
+                Ok(ClientMsg::Shutdown) if crate::stopnote::allows_me(listener.path().parent().unwrap_or(std::path::Path::new("."))) => {
+                    ctl.store(CTL_SHUTDOWN, Ordering::SeqCst)
+                }
+                // Here, before anything acts on the flag: also the start does.
+                Ok(ClientMsg::Shutdown) => {
+                    let said = crate::stopnote::refused(r.get_ref());
+                    crate::dbg_log(&format!("daemon: {said}"));
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).push(ClientMsg::StopRefused(said));
+                }
                 Ok(ClientMsg::Reload) => ctl.store(CTL_RELOAD, Ordering::SeqCst),
                 // Any other message (e.g. `tuiui launch/tile/theme/msg` from the
                 // CLI or the desktop assistant) queues for the render loop.

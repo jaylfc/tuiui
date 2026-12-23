@@ -149,7 +149,8 @@ pub fn serve(listener: &RebindListener, local: &SharedHost) {
         let flag = Arc::clone(&shutdown);
         let wake_path = listener.path().to_path_buf();
         std::thread::spawn(move || {
-            let only_asked = serve_frontend(&local, stream, &flag);
+            let dir = wake_path.parent().unwrap_or(std::path::Path::new("."));
+            let only_asked = serve_frontend(&local, stream, &flag, dir);
             if flag.load(Ordering::SeqCst) {
                 // Unblock the accept loop so it sees the flag and exits.
                 let _ = UnixStream::connect(&wake_path);
@@ -235,7 +236,9 @@ impl ConnState {
 /// requests `Shutdown` (which sets `shutdown`). Returns whether it was a
 /// command that asked for no app's screen, such as `tuiui ps`: `ps --watch`
 /// connects every second, too often for a line in the log each time.
-fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &AtomicBool) -> bool {
+///
+/// `dir` is where the note about a confirmed stop is ([`crate::stopnote`]).
+fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &AtomicBool, dir: &std::path::Path) -> bool {
     let Ok(reader_stream) = stream.try_clone() else { return false };
     let mut writer = stream;
 
@@ -311,6 +314,10 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                 Err(mpsc::TryRecvError::Disconnected) => return st.watch.is_some_and(|w| w.is_empty()),
             };
             let reply = match req {
+                HostReq::Shutdown if !crate::stopnote::allows_me(dir) => {
+                    crate::dbg_log(&format!("apphost: {}", crate::stopnote::refused(&writer)));
+                    None
+                }
                 HostReq::Shutdown => {
                     shutdown.store(true, Ordering::SeqCst);
                     lock(local).wakers().wake_all();
@@ -655,7 +662,8 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
 /// loopback tests). Not part of the public API.
 #[doc(hidden)]
 pub fn server_serve_for_test(local: &SharedHost, stream: UnixStream, shutdown: &AtomicBool) {
-    serve_frontend(local, stream, shutdown);
+    let path = stream.local_addr().ok().and_then(|a| a.as_pathname().map(std::path::Path::to_path_buf)).unwrap_or_default();
+    serve_frontend(local, stream, shutdown, path.parent().unwrap_or(&path));
 }
 
 #[cfg(test)]
@@ -863,6 +871,8 @@ mod tests {
     struct Served {
         host: SharedHost,
         shutdown: Arc<AtomicBool>,
+        /// The instance folder.
+        dir: std::path::PathBuf,
         threads: Vec<std::thread::JoinHandle<bool>>,
     }
 
@@ -875,13 +885,16 @@ mod tests {
         fn new() -> Served {
             let mut host = LocalAppHost::new();
             host.look_anyway = Duration::from_secs(60);
-            Served { host: Arc::new(Mutex::new(host)), shutdown: Default::default(), threads: Vec::new() }
+            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!("tuiui-served-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).unwrap();
+            Served { host: Arc::new(Mutex::new(host)), shutdown: Default::default(), dir, threads: Vec::new() }
         }
 
         fn connect(&mut self) -> Peer {
             let (ours, theirs) = UnixStream::pair().unwrap();
-            let (host, shutdown) = (self.host.clone(), self.shutdown.clone());
-            self.threads.push(std::thread::spawn(move || serve_frontend(&host, theirs, &shutdown)));
+            let (host, shutdown, dir) = (self.host.clone(), self.shutdown.clone(), self.dir.clone());
+            self.threads.push(std::thread::spawn(move || serve_frontend(&host, theirs, &shutdown, &dir)));
             let mut lines = BufReader::new(ours.try_clone().unwrap());
             let (tx, events) = mpsc::channel();
             std::thread::spawn(move || {
@@ -922,6 +935,7 @@ mod tests {
 
     impl Drop for Served {
         fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
             let mut host = lock(&self.host);
             for id in host.list() {
                 host.kill(id);
@@ -1033,6 +1047,13 @@ mod tests {
         let mut served = Served::new();
         let (mut one, two) = (served.connect(), served.connect());
         two.quiet();
+        one.ask(HostReq::Shutdown);
+        // It is still served, so what it asked before was refused.
+        one.ask(HostReq::ListApps);
+        one.sees("an answer", |e| matches!(e, HostEvt::AppList { .. }));
+        assert!(!served.shutdown.load(Ordering::SeqCst), "nobody confirmed it");
+
+        crate::stopnote::write(&served.dir, &[crate::stopnote::Run::of(std::process::id()).unwrap()]).unwrap();
         one.ask(HostReq::Shutdown);
         served.threads_end();
     }
