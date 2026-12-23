@@ -5877,15 +5877,6 @@
   ],
   "verified": true
  },
- "dua-cli": {
-  "install": "brew install dua-cli",
-  "method": "brew",
-  "os": [
-   "macos",
-   "linux"
-  ],
-  "verified": true
- },
  "linecast": {
   "install": "brew install linecast",
   "method": "brew",

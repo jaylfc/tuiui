@@ -2905,13 +2905,6 @@
   "homepage": "https://github.com/Byron/dua-cli"
  },
  {
-  "name": "dua-cli",
-  "bin": "dua",
-  "category": "Miscellaneous",
-  "description": "View disk space usage and delete unwanted data, fast.",
-  "homepage": "https://github.com/byron/dua-cli"
- },
- {
   "name": "dust",
   "bin": "dust",
   "cli": true,

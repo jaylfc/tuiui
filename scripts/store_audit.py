@@ -194,7 +194,7 @@ def pypi(app, args, said):
             yield from right_repo(app, urls, f"`{name}` on PyPI", said)
 
 
-def go(app, args):
+def go(app, args, moved):
     for spec in plain_args(args, ("-ldflags", "-tags")):
         path = spec.split("@")[0]
         if path.startswith("."):
@@ -212,6 +212,7 @@ def go(app, args):
         made = path.split("/")[-1]
         if re.fullmatch(r"v\d+", made):
             made = path.split("/")[-2]
+        made = moved.get(made, made)
         yield from right_bin(app, [made], f"`{path}`")
 
 
@@ -296,6 +297,8 @@ def ask(app, recipe, brew, names, said):
     except ValueError as e:
         return [(BROKEN, f"the recipe is not a command: {e}")]
     taps = [t for p in parts if p[:2] == ["brew", "tap"] for t in plain_args(p[2:])[-1:]]
+    # What the recipe gives another name afterwards.
+    moved = {p[1].split("/")[-1]: p[2].split("/")[-1] for p in parts if p[0] == "mv" and len(p) == 3}
     for p in parts:
         while p and p[0] in ("sudo", "env") or p and re.match(r"\w+=", p[0]):
             p = p[1:]
@@ -309,7 +312,7 @@ def ask(app, recipe, brew, names, said):
             case ["pip" | "pip3" | "pipx", "install", *args] | ["uv", "tool", "install", *args]:
                 take(pypi(app, args, said))
             case ["go", "install", *args]:
-                take(go(app, args))
+                take(go(app, args, moved))
     if not re.search(r"\b(clone|curl|wget)\b", command) and any(needs_source(p) for p in parts):
         found.append((BROKEN, "the recipe builds a source folder that it does not fetch"))
     take(links(command))

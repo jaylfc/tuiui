@@ -30,6 +30,7 @@ EXCLUDE_APPS = {
     "id-spoofer",        # asks for root to change the network identity, no stable download
     "wireguard monitor", # its repository is gone
     "plandex",           # its cloud and install address are gone
+    "dua-cli",           # already listed as "dua"
     "catenavetus",       # has no command to start
 }
 
@@ -59,7 +60,6 @@ BIN_OVERRIDES = {
     "surge": "Surge",
     "DOOM-ASCII": "doom_ascii",
     "terminalperiodictable": "tptable",
-    "dua-cli": "dua",
     "Mole": "mo",
     "budget-tracker-tui": "budget-tracker",
     "Keen Code": "keen",

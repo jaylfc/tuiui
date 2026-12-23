@@ -3,6 +3,8 @@ name: Catalog check
 # Checks awesome-tuis weekly for newly-added TUIs and, if any are found, opens
 # (or updates) a GitHub issue so a maintainer can review and update the catalog
 # manually. It never commits — updates stay under human control.
+# It also asks the package registries about every app of the store, and keeps
+# what it finds in one more issue (scripts/store_audit.py).
 
 on:
   schedule:
@@ -46,4 +48,32 @@ jobs:
                 --label catalog-update \
                 --body-file /tmp/new_apps.md
             fi
+          fi
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ask the registries about every app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/store_audit.py audit.md | tee count
+
+      - name: Write it into the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat audit.md >> "$GITHUB_STEP_SUMMARY"
+          # An issue holds 65536 characters.
+          { echo "Asked on $(date -u +%F). Every week this text is replaced: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; echo; head -c 60000 audit.md; } > body.md
+          gh label create store-audit -c FBCA04 -d "Apps of the store that need a look" 2>/dev/null || true
+          read -r BROKEN DOUBTFUL < count
+          TITLE="Store: $BROKEN app(s) cannot be installed, $DOUBTFUL to look at"
+          EXISTING="$(gh issue list --label store-audit --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --title "$TITLE" --body-file body.md
+          elif [ "$BROKEN" -gt 0 ]; then
+            gh issue create --title "$TITLE" --label store-audit --body-file body.md
           fi
