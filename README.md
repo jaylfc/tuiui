@@ -392,7 +392,7 @@ Persistent remote sessions work today: the daemon + apphost run on the host and 
 
 The machine switcher uses [mosh](https://mosh.org) by itself when it can. The session then survives a closed lid or a change of network, and on a slow line your typing shows at once. It needs:
 
-- mosh **1.4 or newer** on both machines. If one of them has none, tuiui offers to install it with Homebrew, apt, dnf or pacman: it shows the exact command and runs it only after your `y`, in your terminal, so `sudo` asks you there. After an `n` it uses ssh and does not ask again for that machine,
+- mosh **1.4 or newer** on both machines. If one of them has none, tuiui offers to install it with apt, dnf or pacman, or else with Homebrew: it shows the exact command and runs it only after your `y`, in your terminal, so `sudo` asks you there. After an `n` it uses ssh and does not ask again for that machine,
 - a UTF-8 locale here,
 - UDP ports 60000 to 61000 open towards the other machine. tuiui tries this first, for 4 seconds at most.
 

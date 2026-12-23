@@ -88,15 +88,28 @@ impl Default for Programs {
     }
 }
 
-/// Whether mosh can run on this machine.
-fn here(p: &Programs) -> Result<(), Why> {
-    let said = crate::system::run_capped(&p.mosh, &["--version"], 5).ok_or(Why::NotHere)?;
+/// Where Homebrew puts programs. A tuiui that was not started from a login
+/// shell often lacks these on its PATH, also right after an installation.
+const BREW: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"];
+
+/// `name`, or the whole path of it in the first of `dirs` that has it if it is
+/// not on `path`.
+fn find(name: &str, path: Option<std::ffi::OsString>, dirs: &[&str]) -> String {
+    let on_path = path.is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
+    let there = dirs.iter().map(|d| format!("{d}/{name}")).find(|f| std::path::Path::new(f).is_file());
+    there.filter(|_| !on_path && !name.contains('/')).unwrap_or_else(|| name.to_string())
+}
+
+/// Whether mosh can run on this machine, and how it is called.
+fn here(p: &Programs) -> Result<String, Why> {
+    let mosh = find(&p.mosh, std::env::var_os("PATH"), &BREW);
+    let said = crate::system::run_capped(&mosh, &["--version"], 5).ok_or(Why::NotHere)?;
     match Version::parse(&said) {
         Some(v) if v >= OLDEST => {}
         _ => return Err(Why::OldHere),
     }
     let var = |k| std::env::var(k).ok();
-    if is_utf8(var("LC_ALL"), var("LC_CTYPE"), var("LANG")) { Ok(()) } else { Err(Why::NoUtf8) }
+    if is_utf8(var("LC_ALL"), var("LC_CTYPE"), var("LANG")) { Ok(mosh) } else { Err(Why::NoUtf8) }
 }
 
 /// The first of the three that is set decides, as in the C library.
@@ -123,27 +136,23 @@ fn install_command(said: &str) -> Option<String> {
     let said = said.split("@@tuiui").nth(1)?.split_once("@@end")?.0;
     let value = |key: &str| said.lines().find_map(|l| l.trim_end().strip_prefix(key)?.strip_prefix('='));
     let root = value("user")? == "0";
-    // Needs no other rights, and refuses to run as root.
-    // The path is what the other machine says: it must not be able to change
-    // the command, or what the terminal shows of it.
+    let sudo = if root { Some("") } else { value("sudo").map(|_| "sudo ") };
+    let own = sudo.and_then(|sudo| {
+        if value("apt-get").is_some() {
+            Some(format!("{sudo}apt-get update && {sudo}apt-get install -y mosh"))
+        } else if value("dnf").is_some() {
+            Some(format!("{sudo}dnf install -y mosh"))
+        } else if value("pacman").is_some() {
+            Some(format!("{sudo}pacman -S --needed --noconfirm mosh"))
+        } else {
+            None
+        }
+    });
+    // Homebrew needs no other rights, and refuses to run as root. The path is
+    // what the other machine says: it must not be able to change the command,
+    // or what the terminal shows of it.
     let plain = |b: &&str| b.starts_with('/') && b.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
-    if let Some(brew) = value("brew").filter(plain).filter(|_| !root) {
-        return Some(format!("{brew} install mosh"));
-    }
-    let sudo = match (root, value("sudo")) {
-        (true, _) => "",
-        (false, Some(_)) => "sudo ",
-        (false, None) => return None,
-    };
-    if value("apt-get").is_some() {
-        Some(format!("{sudo}apt-get update && {sudo}apt-get install -y mosh"))
-    } else if value("dnf").is_some() {
-        Some(format!("{sudo}dnf install -y mosh"))
-    } else if value("pacman").is_some() {
-        Some(format!("{sudo}pacman -S --needed --noconfirm mosh"))
-    } else {
-        None
-    }
+    own.or_else(|| value("brew").filter(plain).filter(|_| !root).map(|brew| format!("{brew} install mosh")))
 }
 
 /// The line for the machine the person sits at in the file of
@@ -464,10 +473,13 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
             on_this = here(p);
         }
     }
-    if let Err(why) = on_this {
-        person.tell(why.text());
-        return plain();
-    }
+    let mosh = match on_this {
+        Ok(mosh) => mosh,
+        Err(why) => {
+            person.tell(why.text());
+            return plain();
+        }
+    };
     let shared = match Shared::open(spec, &p.ssh)? {
         Opened::Shared(s) => s,
         Opened::Failed(status) => return Ok(status),
@@ -482,13 +494,13 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
             shared.command(&["-t", "-o", "ControlMaster=no"]).arg(&spec.host).arg(format!("sh -c {}", sh_quote(c))).status()
         })
     };
-    match choose(&shared, &p.mosh, &mut install) {
+    match choose(&shared, &mosh, &mut install) {
         Ok(server) => {
             person.tell("using mosh. It shows no pictures; for those, choose ssh for this machine: Systems, then \u{2699}");
             let run = attach_command(spec, true);
             let args = shared.mosh(&server, truecolor, &["sh", "-c", &run]);
-            log(&format!("runs {}", shown(&p.mosh, &args)));
-            Command::new(&p.mosh).args(args).status()
+            log(&format!("runs {}", shown(&mosh, &args)));
+            Command::new(&mosh).args(args).status()
         }
         Err(why) => {
             person.tell(why.text());
@@ -530,6 +542,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_mosh_that_is_not_on_the_path_is_found() {
+        let dir = private_dir().unwrap();
+        let d = dir.to_str().unwrap();
+        std::fs::write(dir.join("mosh"), "").unwrap();
+        assert_eq!(find("mosh", Some("/nowhere".into()), &["/nowhere", d]), format!("{d}/mosh"));
+        assert_eq!(find("mosh", Some(d.into()), &[d]), "mosh", "the one on the PATH comes first");
+        assert_eq!(find("mosh", None, &["/nowhere"]), "mosh");
+        assert_eq!(find("/x/mosh", None, &[d]), "/x/mosh");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_key_of_a_session_is_not_in_the_log() {
         let said = without_key("hello\r\nBad MOSH CONNECT string: MOSH CONNECT 60001x c2VjcmV0\r\nbye MOSH CONNECT 1 c2VjcmV0");
         assert_eq!(said, "hello\nBad MOSH CONNECT ...\nbye MOSH CONNECT ...");
@@ -562,6 +586,8 @@ mod tests {
         assert_eq!(on("user=0\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some("apt-get update && apt-get install -y mosh"));
         assert_eq!(on("user=1000\napt-get=/usr/bin/apt-get"), None, "neither root nor sudo");
         assert_eq!(on("user=501\nsudo=yes\nbrew=/opt/homebrew/bin/brew").as_deref(), Some("/opt/homebrew/bin/brew install mosh"));
+        assert_eq!(on("user=1000\nsudo=yes\nbrew=/x/brew\napt-get=/usr/bin/apt-get").as_deref(), Some(apt), "the system's own first");
+        assert_eq!(on("user=1000\nbrew=/x/brew\napt-get=/usr/bin/apt-get").as_deref(), Some("/x/brew install mosh"), "no sudo");
         assert_eq!(on("user=501\nbrew=/x;$(id)/brew"), None);
         assert_eq!(on("user=501\nbrew=/x\u{1b}[2K/brew"), None, "nothing that changes what is shown");
         assert_eq!(on("user=0\nbrew=/x/brew\ndnf=/usr/bin/dnf").as_deref(), Some("dnf install -y mosh"), "brew does not run as root");
