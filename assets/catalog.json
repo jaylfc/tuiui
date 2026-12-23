@@ -2029,7 +2029,7 @@
   "bin": "brogue",
   "category": "Games",
   "description": "Beautiful roguelike dungeon crawler",
-  "homepage": "https://github.com/tmewett/BrogueCE"
+  "homepage": "https://github.com/BrogueCE/BrogueCE"
  },
  {
   "name": "cbonsai",
@@ -2411,11 +2411,11 @@
   "homepage": "https://github.com/ayntgl/discordo"
  },
  {
-  "name": "endcord",
-  "bin": "endcord",
+  "name": "donacord",
+  "bin": "donacord",
   "category": "Messaging",
-  "description": "Feature rich Discord TUI client.",
-  "homepage": "https://github.com/mzivic7/endcord"
+  "description": "Feature rich Discord TUI client, formerly called endcord.",
+  "homepage": "https://github.com/donacord/donacord"
  },
  {
   "name": "Gomphotherium",
@@ -2572,7 +2572,7 @@
   "bin": "slack-term",
   "category": "Messaging",
   "description": "Slack client for your terminal",
-  "homepage": "https://github.com/erroneousboat/slack-term"
+  "homepage": "https://github.com/jpbruinsslot/slack-term"
  },
  {
   "name": "sup",
@@ -2678,7 +2678,7 @@
   "bin": "bluetuith",
   "category": "Miscellaneous",
   "description": "A TUI-based bluetooth connection manager, which can interact with bluetooth adapters and devices.",
-  "homepage": "https://github.com/darkhz/bluetuith"
+  "homepage": "https://github.com/bluetuith-org/bluetuith"
  },
  {
   "name": "Caligula",
@@ -2986,7 +2986,7 @@
   "bin": "pass-cli",
   "category": "Miscellaneous",
   "description": "A TUI and CLI password manager with rclone cloud syncing support",
-  "homepage": "https://github.com/arimxyer/pass-cli"
+  "homepage": "https://github.com/reyamira/pass-cli"
  },
  {
   "name": "PesterExplorer",
@@ -3134,7 +3134,7 @@
   "bin": "tui-shop",
   "category": "Miscellaneous",
   "description": "Something between a CLI and a GUI way of downloading TUIs/CLIs",
-  "homepage": "https://github.com/Gcat101/tui-shop"
+  "homepage": "https://github.com/rainbow-sh/tui-shop"
  },
  {
   "name": "tweakcc",
@@ -3169,7 +3169,7 @@
   "bin": "wb",
   "category": "Miscellaneous",
   "description": "A TUI vocabulary notebook app for Linux based devices.",
-  "homepage": "https://github.com/MertGunduz/wb"
+  "homepage": "https://github.com/mmertgunduz/wb"
  },
  {
   "name": "wego",
@@ -3440,7 +3440,7 @@
   "bin": "radiogogo",
   "category": "Multimedia",
   "description": "Go-powered CLI to surf global radio waves via a sleek TUI.",
-  "homepage": "https://github.com/Zi0P4tch0/RadioGoGo"
+  "homepage": "https://github.com/matteo-pacini/RadioGoGo"
  },
  {
   "name": "Relax-player",
@@ -3540,14 +3540,6 @@
   "category": "Multimedia",
   "description": "A terminal image viewer",
   "homepage": "https://github.com/hzeller/timg"
- },
- {
-  "name": "tizonia-openmax-il",
-  "bin": "tizonia-openmax-il",
-  "cli": true,
-  "category": "Multimedia",
-  "description": "Command-line cloud music player for Linux with support for Spotify, Google Play Music, YouTube, SoundCloud, Dirble, Plex servers and Chromecast devices",
-  "homepage": "https://github.com/tizonia/tizonia-openmax-il"
  },
  {
   "name": "tortuise",
