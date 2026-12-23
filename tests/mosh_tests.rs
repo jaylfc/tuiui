@@ -249,7 +249,7 @@ fn the_real_programs() {
         assert!(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f", &p(k)]).status().unwrap().success());
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    d.script(".local/bin/tuiui", "echo \"$(ps -o comm= -p \"$(ps -o ppid= -p $PPID)\") $COLORTERM [$TERM_PROGRAM] $TUIUI_THEME\" > \"$HOME/there\"\n");
+    d.script(".local/bin/tuiui", "echo \"$(ps -o comm= -p $(ps -o ppid= -p $PPID)) $COLORTERM [$TERM_PROGRAM] $TUIUI_THEME\" > \"$HOME/there\"\n");
     let real = Command::new("sh").args(["-c", "command -v mosh-server"]).output().unwrap();
     let real = String::from_utf8(real.stdout).unwrap().trim().to_string();
     let path = std::env::var("PATH").unwrap();
