@@ -579,31 +579,13 @@ fn attach(spawn_if_missing: bool, takeover: bool, started: Option<&Started>, exp
     }
 }
 
-/// The person in front of this terminal, for the machine switcher.
-struct AtTerminal;
-
-impl tuiui::mosh::Person for AtTerminal {
-    fn tell(&mut self, line: &str) {
-        println!("tuiui: {line}");
-        tuiui::dbg_log(&format!("switch: {line}"));
-    }
-
-    /// Only a clear answer counts: a stray Enter neither installs anything nor
-    /// is kept as a no.
-    fn agrees(&mut self, question: &str) -> Option<bool> {
-        loop {
-            print!("tuiui: {question} [y/n] ");
-            let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            if std::io::stdin().read_line(&mut line).ok()? == 0 {
-                println!();
-                return None;
-            }
-            match line.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => return Some(true),
-                "n" | "no" => return Some(false),
-                _ => {}
-            }
+/// The person chose **Install mosh and connect** and mosh works: only now is a
+/// saved "always use ssh" taken back, so that a "no" does not lose it.
+fn keep_mosh(spec: &tuiui::systems::SwitchSpec) {
+    if spec.offer_mosh {
+        let msg = tuiui::session::ClientMsg::MoshWorks { name: spec.name.clone(), host: spec.host.clone(), port: spec.port };
+        if let Err(e) = send_control(&msg) {
+            tuiui::dbg_log(&format!("switch: could not keep that mosh works: {e}"));
         }
     }
 }
@@ -615,8 +597,8 @@ impl tuiui::mosh::Person for AtTerminal {
 fn run_switch(spec: &tuiui::systems::SwitchSpec) {
     println!(
         "tuiui: switching to {} ({}{}){}…",
-        spec.name,
-        spec.host,
+        tuiui::mosh::plain(&spec.name),
+        tuiui::mosh::plain(&spec.host),
         spec.port.map(|p| format!(":{p}")).unwrap_or_default(),
         if spec.setup { " — first-time setup" } else { "" },
     );
@@ -651,7 +633,7 @@ fn run_switch(spec: &tuiui::systems::SwitchSpec) {
                 eprintln!("tuiui: attach script, if it goes over ssh:\n{}", tuiui::systems::attach_script(spec, "ssh"));
             }
             let truecolor = tuiui::terminal::Caps::detect().truecolor;
-            tuiui::mosh::connect(spec, &Default::default(), truecolor, &mut AtTerminal)
+            tuiui::mosh::connect(spec, &Default::default(), truecolor, &mut tuiui::mosh::AtTerminal { uses_mosh: keep_mosh })
         }
     };
     match ended {

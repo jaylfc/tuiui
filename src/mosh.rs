@@ -32,10 +32,14 @@ pub struct Version(u32, u32);
 impl Version {
     /// From `mosh 1.4.0 [build ...]` or `mosh-server (mosh 1.4.0) [build ...]`.
     fn parse(said: &str) -> Option<Version> {
-        said.split("mosh ").skip(1).find_map(|rest| {
-            let mut n = rest.split(|c: char| !c.is_ascii_digit());
-            Some(Version(n.next()?.parse().ok()?, n.next()?.parse().ok()?))
-        })
+        said.split("mosh ").skip(1).find_map(Version::of)
+    }
+
+    /// From what starts with the number: `1.4.0-1+b2`, also after an epoch.
+    fn of(number: &str) -> Option<Version> {
+        let number = number.split_once(':').filter(|(e, _)| e.chars().all(|c| c.is_ascii_digit())).map_or(number, |(_, n)| n);
+        let mut n = number.split(|c: char| !c.is_ascii_digit());
+        Some(Version(n.next()?.parse().ok()?, n.next()?.parse().ok()?))
     }
 }
 
@@ -43,10 +47,13 @@ impl Version {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Why {
     NotHere,
+    OldOfferHere,
+    NoAnswerHere,
     OldHere,
     NoUtf8,
     NoAnswer,
     NotThere,
+    OldOfferThere,
     OldThere,
     DidNotStart,
     NotReached,
@@ -56,10 +63,13 @@ impl Why {
     pub fn text(self) -> &'static str {
         match self {
             Why::NotHere => "mosh is not installed on this machine, using ssh",
+            Why::OldOfferHere => "mosh is not installed on this machine and the version its packages have is older than 1.4, using ssh",
+            Why::NoAnswerHere => "mosh on this machine did not answer, using ssh",
             Why::OldHere => "mosh on this machine is older than 1.4, using ssh",
             Why::NoUtf8 => "mosh needs a terminal with UTF-8, using ssh",
             Why::NoAnswer => "could not see whether mosh is installed there, using ssh",
             Why::NotThere => "mosh is not installed there, using ssh",
+            Why::OldOfferThere => "mosh is not installed there and the version its packages have is older than 1.4, using ssh",
             Why::OldThere => "mosh there is older than 1.4, using ssh",
             Why::DidNotStart => "mosh did not start, using ssh",
             Why::NotReached => "mosh could not reach it, using ssh",
@@ -72,6 +82,9 @@ impl Why {
 pub struct Programs {
     pub ssh: String,
     pub mosh: String,
+    /// The shell that looks for a way to install mosh on this machine, and that
+    /// does it. A test must never name a real one: it could reach the real sudo.
+    pub sh: String,
     pub not_wanted: Option<PathBuf>,
 }
 
@@ -80,11 +93,58 @@ pub trait Person {
     fn tell(&mut self, line: &str);
     /// `None` if there was no answer, for example because the input ended.
     fn agrees(&mut self, question: &str) -> Option<bool>;
+    /// mosh works to the machine of `spec`, and its session starts now.
+    fn uses_mosh(&mut self, _spec: &SwitchSpec) {}
+}
+
+/// The person in front of the terminal of this process.
+pub struct AtTerminal {
+    /// See [`Person::uses_mosh`].
+    pub uses_mosh: fn(&SwitchSpec),
+}
+
+impl Person for AtTerminal {
+    fn tell(&mut self, line: &str) {
+        println!("tuiui: {line}");
+        crate::dbg_log(&format!("switch: {line}"));
+    }
+
+    /// Only a clear answer counts: a stray Enter neither installs anything nor
+    /// is kept as a no, and what was typed before the question is no answer.
+    fn agrees(&mut self, question: &str) -> Option<bool> {
+        loop {
+            // SAFETY: plain system call on our own standard input.
+            unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+            print!("tuiui: {question} [y/n] ");
+            let _ = io::Write::flush(&mut io::stdout());
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).ok()? == 0 {
+                println!();
+                return None;
+            }
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => return Some(true),
+                "n" | "no" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+
+    fn uses_mosh(&mut self, spec: &SwitchSpec) {
+        (self.uses_mosh)(spec)
+    }
+}
+
+/// `text` as it can be shown: a name must not be able to change the lines
+/// around it, or the order in which they are read.
+pub fn plain(text: &str) -> String {
+    let changes = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().filter(|c| !changes(*c)).collect()
 }
 
 impl Default for Programs {
     fn default() -> Self {
-        Programs { ssh: "ssh".into(), mosh: "mosh".into(), not_wanted: crate::systems::no_mosh_path() }
+        Programs { ssh: "ssh".into(), mosh: "mosh".into(), sh: "sh".into(), not_wanted: crate::systems::no_mosh_path() }
     }
 }
 
@@ -92,18 +152,24 @@ impl Default for Programs {
 /// shell often lacks these on its PATH, also right after an installation.
 const BREW: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"];
 
-/// `name`, or the whole path of it in the first of `dirs` that has it if it is
-/// not on `path`.
-fn find(name: &str, path: Option<std::ffi::OsString>, dirs: &[&str]) -> String {
-    let on_path = path.is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
-    let there = dirs.iter().map(|d| format!("{d}/{name}")).find(|f| std::path::Path::new(f).is_file());
-    there.filter(|_| !on_path && !name.contains('/')).unwrap_or_else(|| name.to_string())
+/// `name` if it is on `path` or a path itself, else the whole path of it in the
+/// first of `dirs` that has it. `None` if it is nowhere.
+fn find(name: &str, path: Option<std::ffi::OsString>, dirs: &[&str]) -> Option<String> {
+    let is_file = |f: &str| std::path::Path::new(f).is_file();
+    if name.contains('/') {
+        return is_file(name).then(|| name.to_string());
+    }
+    if path.is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file())) {
+        return Some(name.to_string());
+    }
+    dirs.iter().map(|d| format!("{d}/{name}")).find(|f| is_file(f))
 }
 
 /// Whether mosh can run on this machine, and how it is called.
 fn here(p: &Programs) -> Result<String, Why> {
-    let mosh = find(&p.mosh, std::env::var_os("PATH"), &BREW);
-    let said = crate::system::run_capped(&mosh, &["--version"], 5).ok_or(Why::NotHere)?;
+    let mosh = find(&p.mosh, std::env::var_os("PATH"), &BREW).ok_or(Why::NotHere)?;
+    // It is there, so whatever went wrong, installing it is not the answer.
+    let said = crate::system::run_capped(&mosh, &["--version"], 5).ok_or(Why::NoAnswerHere)?;
     match Version::parse(&said) {
         Some(v) if v >= OLDEST => {}
         _ => return Err(Why::OldHere),
@@ -123,19 +189,40 @@ fn is_utf8(all: Option<String>, ctype: Option<String>, lang: Option<String>) -> 
 
 /// What is run there to find mosh, or else what could install it. A login that
 /// is not interactive often lacks the folders of Homebrew. The marks keep a
-/// talkative startup file out of it.
+/// talkative startup file out of it. `offers` is the version that the first
+/// package manager would install, if it knows without asking the network.
 const LOOK_SCRIPT: &str = "echo @@tuiui; \
 PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin:$HOME/.local/bin\"; \
 m=$(command -v mosh-server) && echo \"mosh=$m\" && \"$m\" --version 2>&1 | head -n 1; \
 echo \"user=$(id -u)\"; command -v sudo >/dev/null && echo sudo=yes; \
-for p in brew apt-get dnf pacman; do m=$(command -v $p) && echo \"$p=$m\"; done; echo @@end";
+for p in brew apt-get dnf pacman; do m=$(command -v $p) && echo \"$p=$m\"; done; \
+export LC_ALL=C; v=; \
+if command -v apt-get >/dev/null; then v=$(apt-cache policy mosh 2>/dev/null | sed -n 's/^ *Candidate: *//p'); \
+elif command -v dnf >/dev/null; then v=$(timeout 4 dnf -q -C info mosh 2>/dev/null | sed -n 's/^Version *: *//p' | tail -n 1); \
+elif command -v pacman >/dev/null; then v=$(pacman -Si mosh 2>/dev/null | sed -n 's/^Version *: *//p' | head -n 1); fi; \
+echo \"offers=$v\"; \
+(. /etc/os-release && echo \"os=$ID $VERSION_ID\") 2>/dev/null; echo @@end";
+
+/// Systems whose own packages have a mosh older than [`OLDEST`] before this
+/// version. Looked at only if the package manager does not know what it offers,
+/// for example because its lists were never fetched.
+const OLD_BEFORE: [(&str, u32, u32); 3] = [("ubuntu", 24, 4), ("debian", 12, 0), ("raspbian", 12, 0)];
+
+/// Why there is no command that installs mosh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoWay {
+    /// None that tuiui knows.
+    Unknown,
+    /// It would install a mosh that tuiui does not use.
+    TooOld,
+}
 
 /// The command that installs mosh on the machine that printed `said`, as the
-/// person gets to see it and as it is run. `None` if tuiui knows no way there.
-fn install_command(said: &str) -> Option<String> {
-    let said = said.split("@@tuiui").nth(1)?.split_once("@@end")?.0;
+/// person gets to see it and as it is run.
+fn install_command(said: &str) -> Result<String, NoWay> {
+    let said = said.split("@@tuiui").nth(1).and_then(|s| s.split_once("@@end")).ok_or(NoWay::Unknown)?.0;
     let value = |key: &str| said.lines().find_map(|l| l.trim_end().strip_prefix(key)?.strip_prefix('='));
-    let root = value("user")? == "0";
+    let root = value("user").ok_or(NoWay::Unknown)? == "0";
     let sudo = if root { Some("") } else { value("sudo").map(|_| "sudo ") };
     let own = sudo.and_then(|sudo| {
         if value("apt-get").is_some() {
@@ -148,11 +235,23 @@ fn install_command(said: &str) -> Option<String> {
             None
         }
     });
+    let too_old = match value("offers").and_then(Version::of) {
+        Some(v) => v < OLDEST,
+        None => value("os").and_then(|os| os.split_once(' ')).is_some_and(|(id, version)| {
+            // Debian 12 is just that, without a second number.
+            let v = Version::of(version).or_else(|| Some(Version(version.trim().parse().ok()?, 0)));
+            v.is_some_and(|v| OLD_BEFORE.iter().any(|&(old, a, b)| old == id && v < Version(a, b)))
+        }),
+    };
+    let (own, none) = match own {
+        Some(_) if too_old => (None, NoWay::TooOld),
+        own => (own, NoWay::Unknown),
+    };
     // Homebrew needs no other rights, and refuses to run as root. The path is
     // what the other machine says: it must not be able to change the command,
     // or what the terminal shows of it.
-    let plain = |b: &&str| b.starts_with('/') && b.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
-    own.or_else(|| value("brew").filter(plain).filter(|_| !root).map(|brew| format!("{brew} install mosh")))
+    let harmless = |b: &&str| b.starts_with('/') && b.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    own.or_else(|| value("brew").filter(harmless).filter(|_| !root).map(|brew| format!("{brew} install mosh"))).ok_or(none)
 }
 
 /// The line for the machine the person sits at in the file of
@@ -178,18 +277,30 @@ fn keep_unwanted(entry: &str, p: &Programs) -> io::Result<()> {
     io::Write::write_all(&mut f, format!("{entry}\n").as_bytes())
 }
 
+/// What came of an offer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Offered {
+    Installed,
+    TooOld,
+    Not,
+}
+
 /// Offer to run `command`, which installs mosh on `machine`, and run it with
-/// `run` after a yes. True if it ran and ended well. After a no the question
-/// for `entry` is not asked again, unless the person asks for it in the menu.
-fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, entry): (&str, &str), command: Option<String>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> bool {
+/// `run` after a yes. After a no the question for `entry` is not asked again,
+/// unless the person asks for it in the menu.
+fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, entry): (&str, &str), command: Result<String, NoWay>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> Offered {
     if !spec.offer_mosh && is_unwanted(entry, p) {
-        return false;
+        return Offered::Not;
     }
-    let Some(command) = command else {
-        if spec.offer_mosh {
-            person.tell(&format!("tuiui does not know how to install mosh on {machine}; please use its package manager"));
+    let command = match command {
+        Ok(command) => command,
+        Err(NoWay::TooOld) => return Offered::TooOld,
+        Err(NoWay::Unknown) => {
+            if spec.offer_mosh {
+                person.tell(&format!("tuiui does not know how to install mosh on {machine}; please use its package manager"));
+            }
+            return Offered::Not;
         }
-        return false;
     };
     person.tell(&format!("mosh is not installed on {machine}. With it, a session survives a closed lid and a change of network."));
     person.tell(&format!("This would install it there: {command}"));
@@ -200,18 +311,18 @@ fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, ent
             if let Err(e) = keep_unwanted(entry, p) {
                 log(&format!("could not keep that: {e}"));
             }
-            return false;
+            return Offered::Not;
         }
-        None => return false,
+        None => return Offered::Not,
     }
     log(&format!("installs mosh on {machine}: {command}"));
     let ended = run(&command);
     log(&format!("that ended with {ended:?}"));
     if ended.is_ok_and(|s| s.success()) {
-        return true;
+        return Offered::Installed;
     }
     person.tell("mosh was not installed");
-    false
+    Offered::Not
 }
 
 /// The path of mosh-server there, from what [`LOOK_SCRIPT`] printed.
@@ -351,12 +462,16 @@ fn is_safe_base(owner: u32, mode: u32, me: u32) -> bool {
 /// about 100 bytes and ssh adds some, so a long `TMPDIR` is not used.
 fn private_dir() -> io::Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let bases = runtime.into_iter().chain([std::env::temp_dir(), PathBuf::from("/tmp")]);
+    private_dir_in(runtime.into_iter().chain([std::env::temp_dir(), PathBuf::from("/tmp")]))
+}
+
+/// One in the first of `bases` that will do.
+fn private_dir_in(bases: impl IntoIterator<Item = PathBuf>) -> io::Result<PathBuf> {
     let mut last = io::Error::other("no folder for the connection");
     // SAFETY: plain system call that cannot fail.
     let me = unsafe { libc::geteuid() };
     let safe = |b: &PathBuf| std::fs::metadata(b).is_ok_and(|m| is_safe_base(m.uid(), m.mode(), me));
-    for base in bases.filter(|b| b.is_absolute() && b.as_os_str().len() <= 50 && safe(b)) {
+    for base in bases.into_iter().filter(|b| b.is_absolute() && b.as_os_str().len() <= 50 && safe(b)) {
         for n in 0..20u32 {
             let t = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos());
             let dir = base.join(format!("tuiui-{:x}-{:x}", std::process::id(), t.wrapping_add(n)));
@@ -439,9 +554,8 @@ fn trial(mosh: &str, args: &[String]) -> Result<(), Why> {
 }
 
 /// Whether mosh works to that machine: the path of mosh-server there. If it is
-/// not installed there, `offer` gets what the look found, and says whether it
-/// is now.
-fn choose(shared: &Shared, mosh: &str, offer: &mut dyn FnMut(&str) -> bool) -> Result<String, Why> {
+/// not installed there, `offer` gets what the look found.
+fn choose(shared: &Shared, mosh: &str, offer: &mut dyn FnMut(&str) -> Offered) -> Result<String, Why> {
     let look = || {
         let said = shared.ask(LOOK_SCRIPT);
         log(&format!("looked for mosh there: {said:?}"));
@@ -449,7 +563,11 @@ fn choose(shared: &Shared, mosh: &str, offer: &mut dyn FnMut(&str) -> bool) -> R
     };
     let said = look()?;
     let server = match there(&said) {
-        Err(Why::NotThere) if offer(&said) => there(&look()?)?,
+        Err(Why::NotThere) => match offer(&said) {
+            Offered::Installed => there(&look()?)?,
+            Offered::TooOld => return Err(Why::OldOfferThere),
+            Offered::Not => return Err(Why::NotThere),
+        },
         found => found?,
     };
     let args = shared.mosh(&server, false, &["true"]);
@@ -462,22 +580,25 @@ fn choose(shared: &Shared, mosh: &str, offer: &mut dyn FnMut(&str) -> bool) -> R
 
 /// Connect to the machine of `spec` and stay until the session there ends.
 pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dyn Person) -> io::Result<ExitStatus> {
-    let plain = || Command::new("sh").arg("-c").arg(attach_script(spec, &p.ssh)).status();
+    let plain_ssh = || Command::new("sh").arg("-c").arg(attach_script(spec, &p.ssh)).status();
     if spec.ssh_only || !crate::systems::is_target(&spec.host) {
-        return plain();
+        return plain_ssh();
     }
     let mut on_this = here(p);
     if on_this == Err(Why::NotHere) {
-        let command = crate::system::run_capped("sh", &["-c", LOOK_SCRIPT], 5).and_then(|said| install_command(&said));
-        if offer(spec, p, person, (HERE, HERE), command, |c| Command::new("sh").arg("-c").arg(c).status()) {
-            on_this = here(p);
+        let said = crate::system::run_capped(&p.sh, &["-c", LOOK_SCRIPT], 10);
+        let command = said.ok_or(NoWay::Unknown).and_then(|said| install_command(&said));
+        match offer(spec, p, person, (HERE, HERE), command, |c| Command::new(&p.sh).arg("-c").arg(c).status()) {
+            Offered::Installed => on_this = here(p),
+            Offered::TooOld => on_this = Err(Why::OldOfferHere),
+            Offered::Not => {}
         }
     }
     let mosh = match on_this {
         Ok(mosh) => mosh,
         Err(why) => {
             person.tell(why.text());
-            return plain();
+            return plain_ssh();
         }
     };
     let shared = match Shared::open(spec, &p.ssh)? {
@@ -485,17 +606,20 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
         Opened::Failed(status) => return Ok(status),
         Opened::NotShared => {
             person.tell("could not set up mosh, using ssh");
-            return plain();
+            return plain_ssh();
         }
     };
+    // The name is free text: a machine can be called "this machine".
+    let machine = plain(&format!("{} ({})", spec.name, entry(spec)));
     let mut install = |said: &str| {
-        offer(spec, p, person, (&spec.name, &entry(spec)), install_command(said), |c| {
+        offer(spec, p, person, (&machine, &entry(spec)), install_command(said), |c| {
             // In a terminal, so that sudo asks the person and nobody else.
             shared.command(&["-t", "-o", "ControlMaster=no"]).arg(&spec.host).arg(format!("sh -c {}", sh_quote(c))).status()
         })
     };
     match choose(&shared, &mosh, &mut install) {
         Ok(server) => {
+            person.uses_mosh(spec);
             person.tell("using mosh. It shows no pictures; for those, choose ssh for this machine: Systems, then \u{2699}");
             let run = attach_command(spec, true);
             let args = shared.mosh(&server, truecolor, &["sh", "-c", &run]);
@@ -546,10 +670,12 @@ mod tests {
         let dir = private_dir().unwrap();
         let d = dir.to_str().unwrap();
         std::fs::write(dir.join("mosh"), "").unwrap();
-        assert_eq!(find("mosh", Some("/nowhere".into()), &["/nowhere", d]), format!("{d}/mosh"));
-        assert_eq!(find("mosh", Some(d.into()), &[d]), "mosh", "the one on the PATH comes first");
-        assert_eq!(find("mosh", None, &["/nowhere"]), "mosh");
-        assert_eq!(find("/x/mosh", None, &[d]), "/x/mosh");
+        let whole = format!("{d}/mosh");
+        assert_eq!(find("mosh", Some("/nowhere".into()), &["/nowhere", d]).as_ref(), Some(&whole));
+        assert_eq!(find("mosh", Some(d.into()), &[d]).as_deref(), Some("mosh"), "the one on the PATH comes first");
+        assert_eq!(find("mosh", None, &["/nowhere"]), None);
+        assert_eq!(find("/x/mosh", None, &[d]), None);
+        assert_eq!(find(&whole, None, &[]).as_ref(), Some(&whole));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -580,20 +706,64 @@ mod tests {
 
     #[test]
     fn the_command_to_install_mosh_fits_the_machine() {
+        const NOT: Result<String, NoWay> = Err(NoWay::Unknown);
         let on = |lines: &str| install_command(&format!("Welcome!\n@@tuiui\n{lines}\n@@end\n"));
         let apt = "sudo apt-get update && sudo apt-get install -y mosh";
-        assert_eq!(on("user=1000\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some(apt));
-        assert_eq!(on("user=0\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some("apt-get update && apt-get install -y mosh"));
-        assert_eq!(on("user=1000\napt-get=/usr/bin/apt-get"), None, "neither root nor sudo");
-        assert_eq!(on("user=501\nsudo=yes\nbrew=/opt/homebrew/bin/brew").as_deref(), Some("/opt/homebrew/bin/brew install mosh"));
-        assert_eq!(on("user=1000\nsudo=yes\nbrew=/x/brew\napt-get=/usr/bin/apt-get").as_deref(), Some(apt), "the system's own first");
-        assert_eq!(on("user=1000\nbrew=/x/brew\napt-get=/usr/bin/apt-get").as_deref(), Some("/x/brew install mosh"), "no sudo");
-        assert_eq!(on("user=501\nbrew=/x;$(id)/brew"), None);
-        assert_eq!(on("user=501\nbrew=/x\u{1b}[2K/brew"), None, "nothing that changes what is shown");
-        assert_eq!(on("user=0\nbrew=/x/brew\ndnf=/usr/bin/dnf").as_deref(), Some("dnf install -y mosh"), "brew does not run as root");
-        assert_eq!(on("user=1000\nsudo=yes\npacman=/usr/bin/pacman").as_deref(), Some("sudo pacman -S --needed --noconfirm mosh"));
-        assert_eq!(on("user=1000\nsudo=yes"), None);
-        assert_eq!(install_command("user=0\napt-get=/usr/bin/apt-get"), None, "outside the marks");
+        assert_eq!(on("user=1000\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Ok(apt));
+        assert_eq!(on("user=0\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Ok("apt-get update && apt-get install -y mosh"));
+        assert_eq!(on("user=1000\napt-get=/usr/bin/apt-get"), NOT, "neither root nor sudo");
+        assert_eq!(on("user=501\nsudo=yes\nbrew=/opt/homebrew/bin/brew").as_deref(), Ok("/opt/homebrew/bin/brew install mosh"));
+        assert_eq!(on("user=1000\nsudo=yes\nbrew=/x/brew\napt-get=/usr/bin/apt-get").as_deref(), Ok(apt), "the system's own first");
+        assert_eq!(on("user=1000\nbrew=/x/brew\napt-get=/usr/bin/apt-get").as_deref(), Ok("/x/brew install mosh"), "no sudo");
+        assert_eq!(on("user=501\nbrew=/x;$(id)/brew"), NOT);
+        assert_eq!(on("user=501\nbrew=/x\u{1b}[2K/brew"), NOT, "nothing that changes what is shown");
+        assert_eq!(on("user=0\nbrew=/x/brew\ndnf=/usr/bin/dnf").as_deref(), Ok("dnf install -y mosh"), "brew does not run as root");
+        assert_eq!(on("user=1000\nsudo=yes\npacman=/usr/bin/pacman").as_deref(), Ok("sudo pacman -S --needed --noconfirm mosh"));
+        assert_eq!(on("user=1000\nsudo=yes"), NOT);
+        assert_eq!(install_command("user=0\napt-get=/usr/bin/apt-get"), NOT, "outside the marks");
+    }
+
+    #[test]
+    fn a_package_that_is_too_old_is_not_offered() {
+        let on = |lines: &str| install_command(&format!("@@tuiui\nuser=1000\nsudo=yes\n{lines}\n@@end\n"));
+        const OLD: Result<String, NoWay> = Err(NoWay::TooOld);
+        for offers in ["1.3.2-2.1build2", "1:1.3.2", "0.9", "1.3.2-1.el8"] {
+            for manager in ["apt-get", "dnf", "pacman"] {
+                assert_eq!(on(&format!("{manager}=/usr/bin/{manager}\noffers={offers}\nos=ubuntu 24.04")), OLD, "{manager} {offers}");
+            }
+        }
+        for offers in ["1.4.0-1+b2", "2:1.4.0", "1.10.1", "2.0"] {
+            assert!(on(&format!("apt-get=/usr/bin/apt-get\noffers={offers}\nos=ubuntu 22.04")).is_ok(), "the offer decides, not the system: {offers}");
+        }
+        // Lists that were never fetched: the system decides.
+        for (os, old) in [("ubuntu 20.04", true), ("ubuntu 22.04", true), ("ubuntu 24.04", false), ("ubuntu 25.10", false), ("debian 11", true), ("debian 12", false), ("debian 13", false), ("raspbian 11", true), ("debian ", false), ("arch ", false)] {
+            for offers in ["", "offers=\n", "offers=(none)\n"] {
+                let got = on(&format!("apt-get=/usr/bin/apt-get\n{offers}os={os}"));
+                assert_eq!(got == OLD, old, "{os:?} {offers:?} {got:?}");
+                assert_eq!(got.is_ok(), !old, "{os:?} {offers:?} {got:?}");
+            }
+        }
+        assert_eq!(on("brew=/x/brew\napt-get=/usr/bin/apt-get\noffers=1.3.2").as_deref(), Ok("/x/brew install mosh"), "Homebrew has a newer one");
+    }
+
+    #[test]
+    fn a_name_cannot_change_the_lines_around_it() {
+        assert_eq!(plain("b\u{1b}[2K\r\no\u{9b}x\u{202e} \u{e9}\u{4e2d}"), "b[2Kox \u{e9}\u{4e2d}");
+    }
+
+    #[test]
+    fn a_folder_that_others_can_change_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let own = private_dir().unwrap();
+        let (open, closed) = (own.join("o"), own.join("c"));
+        for (d, mode) in [(&open, 0o777), (&closed, 0o700)] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let made = private_dir_in([open.clone(), closed.clone()]).unwrap();
+        assert_eq!(made.parent(), Some(closed.as_path()));
+        assert!(private_dir_in([open]).is_err());
+        std::fs::remove_dir_all(own).unwrap();
     }
 
     #[test]
@@ -601,6 +771,8 @@ mod tests {
         let said = crate::system::run_capped("sh", &["-c", LOOK_SCRIPT], 10).unwrap();
         assert!(said.contains("@@tuiui\n") && said.contains("\nuser=") && said.trim_end().ends_with("@@end"), "{said}");
         assert!(there(&said) != Err(Why::NoAnswer), "{said}");
+        assert_eq!(said.matches("\noffers=").count(), 1, "{said}");
+        assert_eq!(said.contains("\nos="), std::path::Path::new("/etc/os-release").exists(), "{said}");
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub enum PowerOutcome {
     /// — the inverse of the key copy that adding it performed).
     Forget { name: String, revoke: Option<RemoteSystem> },
     /// Keep whether a saved system is always connected to with ssh.
-    SshOnly { name: String, ssh_only: bool },
+    SshOnly { name: String, host: String, port: Option<u16>, ssh_only: bool },
 }
 
 /// Result of routing a click into an open power menu. While the menu is open it
@@ -471,7 +471,7 @@ impl PowerMenu {
                 self.close();
                 return PowerClick::Act(PowerOutcome::Switch(spec));
             }
-            let saved = save.contains(p).then(|| PowerOutcome::SshOnly { name: l.sys.name.clone(), ssh_only: l.ssh_only });
+            let saved = save.contains(p).then(|| PowerOutcome::SshOnly { name: l.sys.name.clone(), host: l.sys.host.clone(), port: l.sys.port, ssh_only: l.ssh_only });
             if saved.is_some() || cancel.contains(p) {
                 self.link = None;
                 self.open = true;
@@ -971,7 +971,7 @@ mod tests {
         let (cancel, save) = link_buttons(w, h);
         let mut m = link_dialog(w, h, &s);
         m.on_click(center(link_checkbox_rect(w, h)), w, h, &s);
-        assert_eq!(m.on_click(center(save), w, h, &s), PowerClick::Act(PowerOutcome::SshOnly { name: "pi".into(), ssh_only: true }));
+        assert_eq!(m.on_click(center(save), w, h, &s), PowerClick::Act(PowerOutcome::SshOnly { name: "pi".into(), host: "pi@10.0.0.2".into(), port: None, ssh_only: true }));
         assert!(m.systems_open && m.link.is_none(), "back in the list");
         let mut m = link_dialog(w, h, &s);
         m.on_click(center(link_checkbox_rect(w, h)), w, h, &s);

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::time::{Duration, Instant};
-use tuiui::mosh::{connect, Person, Programs};
+use tuiui::mosh::{connect, AtTerminal, Person, Programs};
 use tuiui::systems::{attach_script, RemoteSystem, SwitchSpec};
 
 struct Dir(PathBuf);
@@ -25,14 +25,12 @@ impl Dir {
     fn script(&self, name: &str, text: &str) -> String {
         let p = self.0.join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, format!("#!/bin/sh\n{text}")).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by another process: a file this one has open for writing
+        // cannot be started while a test beside it forks ("text file busy").
+        let mut c = Command::new("sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(&p).stdin(Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut c.stdin.take().unwrap(), format!("#!/bin/sh\n{text}").as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
         p.display().to_string()
-    }
-    fn keep(&self, name: &str, text: &str) {
-        let p = self.0.join(name);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, text).unwrap();
     }
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.0.join(name)).unwrap_or_default()
@@ -68,22 +66,43 @@ fn wait(secs: u64, mut done: impl FnMut() -> bool) -> bool {
 
 const FOUND: &str = "mosh=/usr/bin/mosh-server\nmosh-server (mosh 1.4.0) [build x]";
 
-/// Somebody who reads the lines and gives the answers in turn, then none.
+/// How the questions name the machine of [`spec`], and this one.
+const BOX: &str = "Install mosh on box (me@box:2222)?";
+const HERE: &str = "Install mosh on this machine?";
+
+/// Somebody who reads the lines and gives the answers in turn, then none. Each
+/// answer is for one question; to any other they say nothing.
 #[derive(Default)]
 struct Somebody {
     read: Vec<String>,
-    answers: Vec<bool>,
-    asked: usize,
+    answers: Vec<(&'static str, bool)>,
+    asked: Vec<String>,
+    used: Vec<String>,
 }
 
 impl Person for Somebody {
     fn tell(&mut self, line: &str) {
         self.read.push(line.into());
     }
-    fn agrees(&mut self, _: &str) -> Option<bool> {
-        self.asked += 1;
-        (!self.answers.is_empty()).then(|| self.answers.remove(0))
+    fn agrees(&mut self, question: &str) -> Option<bool> {
+        self.asked.push(question.into());
+        let (to, answer) = *self.answers.first()?;
+        (to == question).then(|| {
+            self.answers.remove(0);
+            answer
+        })
     }
+    fn uses_mosh(&mut self, spec: &SwitchSpec) {
+        self.used.push(spec.host.clone());
+    }
+}
+
+/// The shell of this machine as [`Programs::sh`]: the look finds `lines`, and an
+/// installation is a line in the log and `installs`. Nothing else ever runs, so
+/// no test can install anything here.
+fn this_machine(d: &Dir, lines: &str, installs: &str) -> String {
+    let log = d.path("log");
+    d.script("sh", &format!("case \"$2\" in *@@tuiui*) printf '%s\\n' @@tuiui '{lines}' @@end;; *) echo \"here $2\" >> {log}; {installs};; esac\n"))
 }
 
 /// Connect with an ssh that opens a shared connection as `open` says and
@@ -117,11 +136,7 @@ echo \"mosh $*\" | tr '\\n' ' ' >> {log}; echo >> {log}\n"
         None => d.path("no-mosh"),
     };
     let mut person = Somebody::default();
-    let programs = Programs { ssh, mosh, not_wanted: Some(d.0.join("conf/not-wanted")) };
-    // Nothing on this machine may be installed from a test: say no from before.
-    if version.is_none() {
-        d.keep("conf/not-wanted", "this machine\n");
-    }
+    let programs = Programs { ssh, mosh, sh: this_machine(d, "", "true"), not_wanted: Some(d.0.join("conf/not-wanted")) };
     let status = connect(spec, &programs, true, &mut person).unwrap();
     let said = person.read;
     let started = d.read("log").lines().map(str::to_string).collect();
@@ -254,21 +269,23 @@ fn a_session_left_behind_is_ended_and_another_program_is_not() {
     living.wait().unwrap();
 }
 
+/// With `TUIUI_TEST_YES` the answer to the question about the machine it names.
 struct Printed;
 
 impl Person for Printed {
     fn tell(&mut self, line: &str) {
         println!("SAID {line}");
     }
-    fn agrees(&mut self, _: &str) -> Option<bool> {
-        std::env::var_os("TUIUI_TEST_YES").map(|_| true)
+    fn agrees(&mut self, question: &str) -> Option<bool> {
+        println!("ASKED {question}");
+        std::env::var("TUIUI_TEST_YES").is_ok_and(|q| q == question).then_some(true)
     }
 }
 
 /// mosh is here and not there, where apt-get can install it. Each case is one
 /// person who switches as often as it has specs; `installs` is what the
-/// installation there does. Returns the lines, the questions and what ran.
-fn offered(name: &str, specs: &[SwitchSpec], answers: &[bool], installs: &str) -> (Vec<String>, usize, Vec<String>) {
+/// installation there does. Returns the person and what ran.
+fn offered(name: &str, specs: &[SwitchSpec], answers: &[(&'static str, bool)], offers: &str, installs: &str) -> (Somebody, Vec<String>) {
     utf8();
     let d = Dir::new(name);
     let (log, there) = (d.path("log"), d.path("installed"));
@@ -279,26 +296,27 @@ fn offered(name: &str, specs: &[SwitchSpec], answers: &[bool], installs: &str) -
 *ControlMaster=yes*) touch \"$2\";;\n\
 *'-O exit'*) rm -f \"$2\";;\n\
 *@@tuiui*) echo @@tuiui; [ -e {there} ] && printf '%s\\n' 'mosh=/usr/bin/mosh-server' 'mosh-server (mosh 1.4.0)'; \
-printf '%s\\n' user=1000 sudo=yes apt-get=/usr/bin/apt-get @@end;;\n\
+printf '%s\\n' user=1000 sudo=yes apt-get=/usr/bin/apt-get 'offers={offers}' @@end;;\n\
 *'install -y mosh'*) echo \"install $*\" >> {log}; {installs};;\n\
 *) echo ssh >> {log};;\n\
 esac\n"
         ),
     );
     let mosh = d.script("mosh", &format!("[ \"$1\" = --version ] && {{ echo 'mosh 1.4.0'; exit 0; }}\nfor last; do :; done\n[ \"$last\" = true ] || echo mosh >> {log}\n"));
-    let programs = Programs { ssh, mosh, not_wanted: Some(d.0.join("conf/not-wanted")) };
+    let programs = Programs { ssh, mosh, sh: this_machine(&d, "", "true"), not_wanted: Some(d.0.join("conf/not-wanted")) };
     let mut person = Somebody { answers: answers.to_vec(), ..Default::default() };
     for s in specs {
         connect(s, &programs, true, &mut person).unwrap();
     }
     let ran = d.read("log").replace(&there, "THERE").lines().map(str::to_string).collect();
-    (person.read, person.asked, ran)
+    (person, ran)
 }
 
 #[test]
 fn a_yes_installs_mosh_in_the_terminal_and_uses_it() {
-    let (read, asked, ran) = offered("yes", &[spec(false)], &[true], "touch \"$(dirname \"$0\")/installed\"");
-    assert_eq!(asked, 1);
+    let (Somebody { read, asked, used, .. }, ran) = offered("yes", &[spec(false)], &[(BOX, true)], "1.4.0-1+b2", "touch \"$(dirname \"$0\")/installed\"");
+    assert_eq!(asked, [BOX]);
+    assert_eq!(used, ["me@box"]);
     assert!(read[1].ends_with("sudo apt-get update && sudo apt-get install -y mosh"), "the exact command is shown: {read:?}");
     assert!(read[2].starts_with("using mosh"), "{read:?}");
     assert!(ran.len() == 2 && ran[0].contains(" -t ") && ran[0].contains("sudo apt-get update && sudo apt-get install -y mosh") && ran[1] == "mosh", "{ran:?}");
@@ -308,17 +326,18 @@ fn a_yes_installs_mosh_in_the_terminal_and_uses_it() {
 fn a_no_is_kept_until_the_person_asks_in_the_menu() {
     let menu = SwitchSpec { offer_mosh: true, ..spec(false) };
     let other = SwitchSpec { host: "me@other".into(), ..spec(false) };
-    let (read, asked, ran) = offered("no", &[spec(false), spec(false), menu, other], &[false], "true");
-    assert_eq!(asked, 3, "not the second time, but from the menu and for another machine");
+    let (Somebody { read, asked, used, .. }, ran) = offered("no", &[spec(false), spec(false), menu, other], &[(BOX, false), (BOX, false)], "1.4.0", "true");
+    assert_eq!(asked, [BOX, BOX, "Install mosh on box (me@other:2222)?"], "not the second time, but from the menu and for another machine");
+    assert!(used.is_empty(), "so an ssh setting that was saved stays: {used:?}");
     assert_eq!(ran, ["ssh"; 4]);
     assert_eq!(read.iter().filter(|l| *l == "mosh is not installed there, using ssh").count(), 4, "{read:?}");
 }
 
 #[test]
 fn without_an_answer_or_after_a_failure_it_is_ssh_and_nothing_is_kept() {
-    let (_, asked, ran) = offered("silent", &[spec(false), spec(false)], &[], "true");
-    assert_eq!((asked, ran.as_slice()), (2, &["ssh".to_string(), "ssh".to_string()][..]));
-    let (read, _, ran) = offered("failed", &[spec(false)], &[true], "exit 100");
+    let (Somebody { asked, .. }, ran) = offered("silent", &[spec(false), spec(false)], &[], "1.4.0", "true");
+    assert_eq!((asked, ran), (vec![BOX.to_string(); 2], vec!["ssh".to_string(); 2]));
+    let (Somebody { read, .. }, ran) = offered("failed", &[spec(false)], &[(BOX, true)], "1.4.0", "exit 100");
     assert_eq!(read[2..], ["mosh was not installed", "mosh is not installed there, using ssh"]);
     assert!(ran.len() == 2 && ran[1] == "ssh", "{ran:?}");
 }
@@ -327,14 +346,153 @@ fn without_an_answer_or_after_a_failure_it_is_ssh_and_nothing_is_kept() {
 fn a_no_for_this_machine_counts_wherever_the_person_goes() {
     utf8();
     let d = Dir::new("here");
-    // A machine without a known package manager makes no offer at all.
-    let programs = Programs { ssh: d.script("ssh", "exit 0\n"), mosh: d.path("none"), not_wanted: Some(d.0.join("not-wanted")) };
-    let mut person = Somebody { answers: vec![false, false], ..Default::default() };
+    let programs = Programs { ssh: d.script("ssh", "exit 0\n"), mosh: d.path("none"), sh: this_machine(&d, APT, "true"), not_wanted: Some(d.0.join("not-wanted")) };
+    let mut person = Somebody { answers: vec![(HERE, false); 2], ..Default::default() };
     for host in ["me@one", "me@two"] {
         connect(&SwitchSpec { host: host.into(), ..spec(false) }, &programs, true, &mut person).unwrap();
     }
-    let kept = d.read("not-wanted");
-    assert!(matches!((person.asked, kept.as_str()), (1, "this machine\n") | (0, "")), "{} {kept}", person.asked);
+    assert_eq!(person.asked, [HERE], "asked, and only once");
+    assert_eq!(d.read("not-wanted"), "this machine\n");
+    assert_eq!(d.read("log"), "", "nothing was installed");
+}
+
+/// What the look finds on a machine with apt and a mosh that is new enough.
+const APT: &str = "user=1000\nsudo=yes\napt-get=/usr/bin/apt-get\noffers=1.4.0-1";
+
+#[test]
+fn a_yes_for_this_machine_installs_it_here_and_uses_it() {
+    utf8();
+    let d = Dir::new("yeshere");
+    let mosh = d.path("mosh");
+    // The installation brings a mosh.
+    d.script("later", "[ \"$1\" = --version ] && echo 'mosh 1.4.0'; exit 0\n");
+    let ssh = d.script("ssh", &format!("case \"$*\" in *ControlMaster=yes*) touch \"$2\";; *'-O exit'*) rm -f \"$2\";; *@@tuiui*) printf '%s\\n' @@tuiui '{FOUND}' @@end;; esac\n"));
+    let sh = this_machine(&d, APT, &format!("mv {} {mosh}", d.path("later")));
+    let mut person = Somebody { answers: vec![(HERE, true)], ..Default::default() };
+    connect(&spec(false), &Programs { ssh, mosh, sh, not_wanted: None }, true, &mut person).unwrap();
+    assert_eq!(person.asked, [HERE]);
+    assert_eq!(d.read("log"), "here sudo apt-get update && sudo apt-get install -y mosh\n");
+    assert!(person.read.last().unwrap().starts_with("using mosh"), "{:?}", person.read);
+}
+
+/// It is there, so no offer, whatever went wrong.
+#[test]
+fn a_mosh_here_that_fails_is_not_called_missing() {
+    utf8();
+    for (name, text, mode) in [("exits", "exit 1\n", 0o755), ("hangs", "exec sleep 60\n", 0o755), ("cannot", "exit 0\n", 0o644)] {
+        let d = Dir::new(name);
+        let mosh = d.script("mosh", text);
+        fs::set_permissions(&mosh, fs::Permissions::from_mode(mode)).unwrap();
+        let programs = Programs { ssh: d.script("ssh", "exit 7\n"), mosh, sh: this_machine(&d, APT, "true"), not_wanted: None };
+        let mut person = Somebody { answers: vec![(HERE, true)], ..Default::default() };
+        let status = connect(&spec(false), &programs, true, &mut person).unwrap();
+        assert_eq!(person.read, ["mosh on this machine did not answer, using ssh"], "{name}");
+        assert!(person.asked.is_empty() && d.read("log").is_empty(), "{name}: {:?}", person.asked);
+        assert_eq!(status.code(), Some(7), "{name}");
+    }
+}
+
+#[test]
+fn a_mosh_that_would_be_too_old_is_not_offered() {
+    let menu = SwitchSpec { offer_mosh: true, ..spec(false) };
+    let why = "mosh is not installed there and the version its packages have is older than 1.4, using ssh";
+    let (Somebody { read, asked, .. }, ran) = offered("oldoffer", &[spec(false), menu], &[(BOX, true)], "1.3.2-2.1build2", "true");
+    assert_eq!((read, asked.len()), (vec![why.to_string(); 2], 0));
+    assert_eq!(ran, ["ssh"; 2]);
+
+    let d = Dir::new("oldofferhere");
+    let sh = this_machine(&d, &APT.replace("1.4.0", "1.3.2"), "true");
+    let programs = Programs { ssh: d.script("ssh", "exit 7\n"), mosh: d.path("none"), sh, not_wanted: None };
+    let mut person = Somebody { answers: vec![(HERE, true)], ..Default::default() };
+    connect(&spec(false), &programs, true, &mut person).unwrap();
+    assert_eq!(person.read, [why.replace("installed there", "installed on this machine")]);
+    assert!(person.asked.is_empty() && d.read("log").is_empty());
+}
+
+#[test]
+fn the_question_says_which_machine_whatever_it_is_called() {
+    let odd = SwitchSpec { name: "this machine\u{1b}[2K\r".into(), ..spec(false) };
+    let (Somebody { read, asked, .. }, _) = offered("odd", &[odd], &[], "1.4.0", "true");
+    assert_eq!(asked, ["Install mosh on this machine[2K (me@box:2222)?"]);
+    assert!(!read.iter().any(|l| l.contains(char::is_control)), "{read:?}");
+}
+
+/// Not a test: a process of its own for the two below, with what it prints.
+#[test]
+#[ignore]
+fn a_trial_that_shows_a_key() {
+    if std::env::var_os("TUIUI_DEBUG").is_none() {
+        return;
+    }
+    let d = Dir::new("key");
+    let (said, _, _) = run(&d, &spec(false), OPENS, FOUND, Some("1.4.0"), "echo 'bad MOSH CONNECT 60001 c2VjcmV0'; exit 10");
+    println!("{said:?}");
+}
+
+#[test]
+fn the_key_of_a_session_is_not_in_what_is_logged_about_a_trial() {
+    let d = Dir::new("keylog");
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args(["--ignored", "--exact", "a_trial_that_shows_a_key", "--nocapture"]);
+    let o = c.env("TUIUI_DEBUG", "1").env("HOME", &d.0).output().unwrap();
+    let text = format!("{}{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr), d.read("tuiui-debug.log"));
+    assert!(o.status.success() && text.matches("bad MOSH CONNECT ...").count() == 2, "on the terminal and in the file: {text}");
+    // The stand-in itself names the key only in its own file.
+    assert!(!text.contains("c2VjcmV0"), "{text}");
+}
+
+/// Not a test: the process that [`only_an_answer_after_the_question_counts`]
+/// runs in a terminal.
+#[test]
+#[ignore]
+fn asks_in_a_terminal() {
+    if std::env::var_os("TUIUI_TEST_ASK").is_none() {
+        return;
+    }
+    println!("READY");
+    std::thread::sleep(Duration::from_millis(700));
+    println!("ANSWER {:?}", AtTerminal { uses_mosh: |_| {} }.agrees("Sure?"));
+}
+
+#[test]
+fn only_an_answer_after_the_question_counts() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let pty = native_pty_system().openpty(PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
+    let mut c = CommandBuilder::new(std::env::current_exe().unwrap());
+    c.args(["--ignored", "--exact", "asks_in_a_terminal", "--nocapture"]);
+    c.env("TUIUI_TEST_ASK", "1");
+    c.env("HOME", std::env::temp_dir());
+    let mut child = pty.slave.spawn_command(c).unwrap();
+    drop(pty.slave);
+    let mut out = pty.master.try_clone_reader().unwrap();
+    let mut keys = pty.master.take_writer().unwrap();
+    let (tell, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut some = [0; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut out, &mut some) {
+            let _ = tell.send(String::from_utf8_lossy(&some[..n]).into_owned());
+        }
+    });
+    let mut all = String::new();
+    let mut until = |what: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !all.contains(what) {
+            match heard.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(s) => all.push_str(&s),
+                Err(e) => panic!("no {what:?} ({e}): {all}"),
+            }
+        }
+        all.clone()
+    };
+    until("READY");
+    std::io::Write::write_all(&mut keys, b"y\n").unwrap();
+    until("Sure? [y/n]");
+    std::thread::sleep(Duration::from_millis(300));
+    std::io::Write::write_all(&mut keys, b"n\n").unwrap();
+    let all = until("ANSWER ");
+    let all = if all.contains("ANSWER Some(") { all } else { until("ANSWER Some(") };
+    assert!(!all.contains("Some(true)"), "typed before the question: {all}");
+    child.wait().unwrap();
 }
 
 /// Not a test: the process that [`the_real_programs`] runs in a terminal.
@@ -343,7 +501,7 @@ fn a_no_for_this_machine_counts_wherever_the_person_goes() {
 fn connects_in_a_terminal() {
     let Ok(ssh) = std::env::var("TUIUI_TEST_SSH") else { return };
     let system = RemoteSystem { name: "box".into(), host: "box".into(), port: None, theme: Some("nord".into()), ssh_only: false };
-    let status = connect(&SwitchSpec::connect(&system), &Programs { ssh, mosh: "mosh".into(), not_wanted: None }, true, &mut Printed).unwrap();
+    let status = connect(&SwitchSpec::connect(&system), &Programs { ssh, mosh: "mosh".into(), sh: std::env::var("TUIUI_TEST_SH").unwrap(), not_wanted: None }, true, &mut Printed).unwrap();
     println!("ENDED {:?}", status.code());
 }
 
@@ -383,6 +541,7 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
         ),
     )
     .unwrap();
+    let sh = this_machine(&d, "", "true");
     let ssh = d.script("myssh", &format!("exec ssh -F {} \"$@\"\n", p("config")));
     let mut sshd = Command::new("/usr/sbin/sshd")
         .args(["-D", "-e", "-f", &p("sshd_config")])
@@ -398,9 +557,10 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
         let mut c = CommandBuilder::new(std::env::current_exe().unwrap());
         c.args(["--ignored", "--exact", "connects_in_a_terminal", "--nocapture"]);
         c.env("TUIUI_TEST_SSH", &ssh);
+        c.env("TUIUI_TEST_SH", &sh);
         c.env("TERM", "xterm-256color");
         if types.is_some() {
-            c.env("TUIUI_TEST_YES", "1");
+            c.env("TUIUI_TEST_YES", "Install mosh on box (box:22)?");
         }
         let mut child = pty.slave.spawn_command(c).unwrap();
         drop(pty.slave);
@@ -471,6 +631,7 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
     if let Some(((ended, text, there), logins, apt)) = install {
         assert!(ended && text.contains("SAID This would install it there: sudo apt-get update && sudo apt-get install -y mosh"), "{text}\n{log}");
         assert_eq!(apt, "update\ninstall -y mosh\n", "{text}");
+        assert_eq!(d.read("log"), "", "nothing was installed on this machine");
         assert!(text.contains("SAID using mosh") && there.contains("mosh-server"), "{text}\n{there}");
         assert!(!text.contains("secret"), "a password does not show: {text}");
         assert_eq!(logins, 1, "installing needs no second login\n{log}");
