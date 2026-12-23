@@ -93,16 +93,15 @@ class Brew:
                 for n in [f[key], *(f.get("aliases") or []), *(f.get("old_tokens") or []), *(f.get("oldnames") or [])]:
                     self.known.setdefault(n, (f, kind))
 
-    def ask(self, app, args, taps, said):
+    def ask(self, app, args, taps, said, needed):
         for name in plain_args(args):
             if name.count("/") == 2:
-                yield from self.tap(name)
+                # A tap may have been added with an address of its own.
+                yield from self.tap(next((f"{t}/{name.split('/')[-1]}" for t in taps if "://" in t), name))
                 continue
             if taps and name not in self.known:
-                # One of the taps the recipe added has to have it.
-                answers = [list(self.tap(f"{t}/{name}")) for t in taps]
-                if all(answers):
-                    yield from answers[-1]
+                # Homebrew loads a formula of somebody's tap only by its whole name.
+                yield (BROKEN, f"Homebrew refuses `{name}` by its short name: write `{'/'.join(taps[0].split('/')[-2:])}/{name}`")
                 continue
             f, _ = self.known.get(name, (None, None))
             if f is None:
@@ -112,6 +111,8 @@ class Brew:
             else:
                 if f.get("deprecated"):
                     yield (DOUBT, f"Homebrew deprecated `{name}`: {f.get('deprecation_reason')}")
+                if needed:
+                    continue
                 urls = [f.get("homepage"), f.get("url"), *((u or {}).get("url") for u in (f.get("urls") or {}).values())]
                 yield from right_repo(app, urls, f"Homebrew's `{name}`", said)
 
@@ -299,12 +300,13 @@ def ask(app, recipe, brew, names, said):
     taps = [t for p in parts if p[:2] == ["brew", "tap"] for t in plain_args(p[2:])[-1:]]
     # What the recipe gives another name afterwards.
     moved = {p[1].split("/")[-1]: p[2].split("/")[-1] for p in parts if p[0] == "mv" and len(p) == 3}
-    for p in parts:
+    for at, p in enumerate(parts):
         while p and p[0] in ("sudo", "env") or p and re.match(r"\w+=", p[0]):
             p = p[1:]
         match p:
             case ["brew", "install", *args]:
-                take(brew.ask(app, args, taps, said))
+                # With more to come it installs what the app needs, not the app.
+                take(brew.ask(app, args, taps, said, at + 1 < len(parts)))
             case ["npm", "install" | "i", *args]:
                 take(npm(app, args, said))
             case ["cargo", "install", *args]:

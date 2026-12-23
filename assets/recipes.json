@@ -41,7 +41,7 @@
   "verified": true
  },
  "Argonaut": {
-  "install": "brew tap darksworm/homebrew-tap && brew install darksworm/homebrew-tap/argonaut",
+  "install": "brew install darksworm/tap/argonaut",
   "method": "brew",
   "os": [
    "macos",
@@ -106,7 +106,7 @@
   "verified": true
  },
  "Caligula": {
-  "install": "brew tap philocalyst/tap && brew install caligula",
+  "install": "brew install philocalyst/tap/caligula",
   "method": "brew",
   "os": [
    "macos",
@@ -124,8 +124,8 @@
   "verified": true
  },
  "Captain's log": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/NikolaDucak/caps-log . && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && cmake --install build --prefix ~/.local",
-  "method": "source",
+  "install": "brew install cmake boost libgit2 openssl@3 && b=\"$(brew --prefix)\" && cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/NikolaDucak/caps-log . && cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=\"$b;$b/opt/openssl@3\" -DCMAKE_INSTALL_RPATH=\"$b/lib\" && cmake --build build && cmake --install build --prefix ~/.local",
+  "method": "brew",
   "os": [
    "linux",
    "macos"
@@ -251,7 +251,7 @@
   "verified": true
  },
  "DOOM-ASCII": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wojciech-graj/doom-ascii . && make && mkdir -p ~/.local/bin && cp _*/game/doom_ascii ~/.local/bin/",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wojciech-graj/doom-ascii . && make && mkdir -p ~/.local/bin && cp _*/game/doom-ascii ~/.local/bin/",
   "method": "source",
   "os": [
    "macos",
@@ -587,7 +587,7 @@
   "verified": true
  },
  "LogLens": {
-  "install": "brew tap Caelrith/loglens && brew install loglens",
+  "install": "brew install Caelrith/loglens/loglens",
   "method": "brew",
   "os": [
    "macos",
@@ -1093,8 +1093,8 @@
   "verified": true
  },
  "Zigtris": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/ringtailsoftware/zigtris . && zig build -Doptimize=ReleaseSafe && mkdir -p ~/.local/bin && cp zig-out/bin/zigtris ~/.local/bin/",
-  "method": "source",
+  "install": "brew install zig@0.15 && z=\"$(brew --prefix zig@0.15)/bin/zig\" && cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/ringtailsoftware/zigtris . && \"$z\" build -Doptimize=ReleaseSafe && mkdir -p ~/.local/bin && cp zig-out/bin/zigtris ~/.local/bin/",
+  "method": "brew",
   "os": [
    "macos",
    "linux"
@@ -1174,7 +1174,7 @@
   "verified": true
  },
  "amtui": {
-  "install": "brew tap pehlicd/tap && brew install amtui",
+  "install": "brew install pehlicd/tap/amtui",
   "method": "brew",
   "os": [
    "macos",
@@ -1183,7 +1183,7 @@
   "verified": true
  },
  "amux": {
-  "install": "brew tap andyrewlee/amux && brew install amux",
+  "install": "brew install andyrewlee/amux/amux",
   "method": "brew",
   "os": [
    "macos",
@@ -1447,7 +1447,7 @@
   "verified": true
  },
  "brows": {
-  "install": "brew tap rubysolo/tools && brew install brows",
+  "install": "brew install rubysolo/tools/brows",
   "method": "brew",
   "os": [
    "macos",
@@ -1542,7 +1542,7 @@
   "verified": true
  },
  "catalyst": {
-  "install": "brew tap PraveenGongada/tap && brew install catalyst",
+  "install": "brew install PraveenGongada/tap/catalyst",
   "method": "brew",
   "os": [
    "macos",
@@ -1716,7 +1716,7 @@
   "verified": true
  },
  "cruise": {
-  "install": "brew tap cruise-org/homebrew-tap && brew install --cask cruise",
+  "install": "brew install --cask cruise-org/tap/cruise",
   "method": "brew",
   "os": [
    "macos",
@@ -1726,7 +1726,7 @@
   "verified": true
  },
  "csol": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/nielssp/csol . && cmake . && make && sudo make install",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/nielssp/csol . && cmake -DCMAKE_INSTALL_PREFIX=\"$HOME/.local\" $([ \"$(uname)\" = Darwin ] && echo \"-DCURSES_INCLUDE_PATH=$(xcrun --show-sdk-path)/usr/include\") . && make && make install",
   "method": "source",
   "os": [
    "linux",
@@ -1735,8 +1735,8 @@
   "verified": true
  },
  "csope": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/agvxov/csope . && make && make install PREFIX=\"$HOME/.local\"",
-  "method": "source",
+  "install": "brew install readline ncurses pkgconf flex bison && b=\"$(brew --prefix)\" && cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/agvxov/csope . && export PATH=\"$b/opt/flex/bin:$b/opt/bison/bin:$PATH\" PKG_CONFIG_PATH=\"$b/opt/readline/lib/pkgconfig:$b/opt/ncurses/lib/pkgconfig\" LDFLAGS=\"-Wl,-rpath,$b/opt/readline/lib -Wl,-rpath,$b/opt/ncurses/lib\" && make && make install PREFIX=\"$HOME/.local\"",
+  "method": "brew",
   "os": [
    "macos",
    "linux"
@@ -1808,7 +1808,7 @@
   "verified": true
  },
  "dbee": {
-  "install": "d=\"$(mktemp -d)\" && GOBIN=\"$d\" go install github.com/murat-cileli/dbee/src@latest && mkdir -p ~/.local/bin && mv \"$d/src\" ~/.local/bin/dbee",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/murat-cileli/dbee . && mkdir -p ~/.local/bin && cd src && go build -o ~/.local/bin/dbee .",
   "method": "go",
   "os": [
    "macos",
@@ -2078,7 +2078,7 @@
   "verified": true
  },
  "ec2-instance-selector": {
-  "install": "brew tap aws/tap && brew install ec2-instance-selector",
+  "install": "brew install aws/tap/ec2-instance-selector",
   "method": "brew",
   "os": [
    "macos",
@@ -2087,7 +2087,7 @@
   "verified": true
  },
  "eilmeldung": {
-  "install": "brew tap christo-auer/eilmeldung https://github.com/christo-auer/eilmeldung && brew install eilmeldung",
+  "install": "brew tap christo-auer/eilmeldung https://github.com/christo-auer/eilmeldung && brew install christo-auer/eilmeldung/eilmeldung",
   "method": "brew",
   "os": [
    "macos",
@@ -2106,7 +2106,7 @@
   "verified": true
  },
  "eks-node-viewer": {
-  "install": "brew tap aws/tap && brew install eks-node-viewer",
+  "install": "brew install aws/tap/eks-node-viewer",
   "method": "brew",
   "os": [
    "macos",
@@ -2190,7 +2190,7 @@
   "verified": true
  },
  "fast-resume": {
-  "install": "brew tap angristan/tap && brew install fast-resume",
+  "install": "brew install angristan/tap/fast-resume",
   "method": "brew",
   "os": [
    "macos",
@@ -2392,7 +2392,7 @@
   "verified": true
  },
  "git-scope": {
-  "install": "brew tap Bharath-code/tap && brew install git-scope",
+  "install": "brew install Bharath-code/tap/git-scope",
   "method": "brew",
   "os": [
    "macos",
@@ -2763,7 +2763,7 @@
   "verified": true
  },
  "instagram-cli": {
-  "install": "brew tap supreme-gg-gg/tap && brew install instagram-cli",
+  "install": "brew install supreme-gg-gg/tap/instagram-cli",
   "method": "brew",
   "os": [
    "macos",
@@ -2809,8 +2809,8 @@
   "verified": true
  },
  "jellyfin-tui": {
-  "install": "cargo install --git https://github.com/dhonus/jellyfin-tui",
-  "method": "cargo",
+  "install": "brew install mpv rust && b=\"$(brew --prefix)\" && RUSTFLAGS=\"-L $b/lib -C link-arg=-Wl,-rpath,$b/lib\" cargo install --git https://github.com/dhonus/jellyfin-tui",
+  "method": "brew",
   "os": [
    "macos",
    "linux"
@@ -2919,7 +2919,7 @@
   "verified": true
  },
  "kdash": {
-  "install": "brew tap kdash-rs/kdash && brew install kdash",
+  "install": "brew install kdash-rs/kdash/kdash",
   "method": "brew",
   "os": [
    "macos",
@@ -3084,7 +3084,7 @@
   "verified": true
  },
  "lazytrivy": {
-  "install": "brew tap owenrumney/tools && brew install lazytrivy",
+  "install": "brew install owenrumney/tools/lazytrivy",
   "method": "brew",
   "os": [
    "macos",
@@ -3232,7 +3232,7 @@
   "verified": true
  },
  "managarr": {
-  "install": "brew tap Dark-Alex-17/managarr && brew install managarr",
+  "install": "brew install Dark-Alex-17/managarr/managarr",
   "method": "brew",
   "os": [
    "macos",
@@ -3537,7 +3537,7 @@
   "verified": true
  },
  "nchat": {
-  "install": "brew tap d99kris/nchat && brew install nchat",
+  "install": "brew install d99kris/nchat/nchat",
   "method": "brew",
   "os": [
    "macos",
@@ -3572,7 +3572,7 @@
   "verified": true
  },
  "neo": {
-  "install": "cd \"$(mktemp -d)\" && curl -fsSL https://github.com/st3w/neo/releases/download/v0.6.1/neo-0.6.1.tar.gz | tar xz --strip-components 1 && ./configure --prefix=\"$HOME/.local\" && make && make install",
+  "install": "cd \"$(mktemp -d)\" && curl -fsSL https://github.com/st3w/neo/releases/download/v0.6.1/neo-0.6.1.tar.gz | tar xz --strip-components 1 && ./configure --prefix=\"$HOME/.local\" $([ \"$(uname)\" = Darwin ] && echo LIBS=-lncurses) && make && make install",
   "method": "source",
   "os": [
    "macos",
@@ -3718,7 +3718,7 @@
   "verified": true
  },
  "numr": {
-  "install": "brew tap nasedkinpv/tap && brew install numr",
+  "install": "brew install nasedkinpv/tap/numr",
   "method": "brew",
   "os": [
    "macos",
@@ -3879,7 +3879,7 @@
   "verified": true
  },
  "pass-cli": {
-  "install": "brew tap arimxyer/homebrew-tap && brew install pass-cli",
+  "install": "brew install arimxyer/tap/pass-cli",
   "method": "brew",
   "os": [
    "macos",
@@ -4799,7 +4799,7 @@
   "verified": true
  },
  "tblogs": {
-  "install": "brew tap ezeoleaf/tap && brew install tblogs",
+  "install": "brew install ezeoleaf/tap/tblogs",
   "method": "brew",
   "os": [
    "macos",
@@ -5498,7 +5498,7 @@
   "verified": true
  },
  "valveFM": {
-  "install": "brew tap zorig/tap && brew install valvefm",
+  "install": "brew install zorig/tap/valvefm",
   "method": "brew",
   "os": [
    "macos",
@@ -5553,7 +5553,7 @@
   "verified": true
  },
  "viu": {
-  "install": "pipx install \"viu-media[standard]\"",
+  "install": "pipx install \"viu-media[download,lxml]\"",
   "method": "pipx",
   "os": [
    "macos",
@@ -5581,8 +5581,8 @@
   "verified": true
  },
  "vv": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wolfpld/vv . && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && mkdir -p ~/.local/bin && cp build/vv ~/.local/bin/",
-  "method": "source",
+  "install": "brew install cmake pkgconf cairo libexif openexr libheif jpeg-turbo jpeg-xl little-cms2 lz4 libpng pugixml libraw librsvg libsixel libtiff webp && b=\"$(brew --prefix)\" && cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/wolfpld/vv . && PKG_CONFIG_PATH=\"$b/lib/pkgconfig:$b/opt/jpeg-turbo/lib/pkgconfig\" cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=\"$b\" && cmake --build build && mkdir -p ~/.local/bin && cp build/vv ~/.local/bin/",
+  "method": "brew",
   "os": [
    "macos",
    "linux"
@@ -6134,8 +6134,7 @@
   "install": "cargo install rtg-tui --locked",
   "method": "cargo",
   "os": [
-   "macos",
-   "linux"
+   "macos"
   ],
   "verified": true
  },
@@ -6221,7 +6220,7 @@
   "verified": true
  },
  "marchat": {
-  "install": "brew tap cod-e-codes/marchat && brew install marchat",
+  "install": "brew install cod-e-codes/marchat/marchat",
   "method": "brew",
   "os": [
    "macos",

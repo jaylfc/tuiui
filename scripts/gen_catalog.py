@@ -58,7 +58,7 @@ BIN_OVERRIDES = {
     "TUI_ProjectManager": "project_manager",
     "twitch-tui": "twt",
     "surge": "Surge",
-    "DOOM-ASCII": "doom_ascii",
+    "DOOM-ASCII": "doom-ascii",
     "terminalperiodictable": "tptable",
     "Mole": "mo",
     "budget-tracker-tui": "budget-tracker",

@@ -2159,7 +2159,7 @@
  },
  {
   "name": "DOOM-ASCII",
-  "bin": "doom_ascii",
+  "bin": "doom-ascii",
   "category": "Games",
   "description": "Text-based DOOM running in terminal.",
   "homepage": "https://github.com/wojciech-graj/doom-ascii"
