@@ -429,6 +429,65 @@ fn a_key_a_command_and_the_echo_do_not_wait_for_the_next_look() {
     }
 }
 
+/// The tray's numbers come from programs such as `date` and `nmcli`. Nobody sees
+/// them while no desktop is attached, and the time changes once a minute.
+/// Stand-ins that come first on the search path write down each start.
+#[test]
+fn a_detached_desktop_starts_no_programs_and_an_attached_one_rarely_date() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Root::new("qt");
+    let (bin, log) = (r.dir.join("bin"), r.dir.join("starts"));
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["date", "nmcli", "wpctl", "bluetoothctl", "khal", "pmset", "osascript", "networksetup", "blueutil"] {
+        let then = if name == "date" { "exec /bin/date \"$@\"" } else { "" };
+        std::fs::write(bin.join(name), format!("#!/bin/sh\necho {name} >> '{}'\n{then}\n", log.display())).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // How often `date` was started, and the others.
+    let starts = || {
+        let all = std::fs::read_to_string(&log).unwrap_or_default();
+        let date = all.lines().filter(|l| *l == "date").count();
+        (date, all.lines().count() - date)
+    };
+    let apphost = r.cmd(&["--apphost"]).env("PATH", &path).spawn().expect("spawn apphost");
+    wait_socket(r.inst().join("apphost.sock"), 8);
+    let daemon = r.cmd(&["--daemon"]).env("PATH", &path).spawn().expect("spawn daemon");
+    wait_socket(r.inst().join("daemon-ctl.sock"), 8);
+    let servers = Servers { apphost, daemon };
+
+    std::thread::sleep(Duration::from_secs(3));
+    let never_attached = starts();
+    let mut seen = vec![];
+    for _ in 0..2 {
+        let (date, others) = starts();
+        let mut c = Client::attach(&r, 100, 30);
+        let end = Instant::now() + Duration::from_secs(20);
+        while starts().1 == others {
+            assert!(Instant::now() < end, "an attached desktop has to ask for the volume and the network");
+            c.frames(Duration::from_millis(50));
+        }
+        c.frames(Duration::from_secs(4));
+        let while_attached = starts().0 - date;
+        let _ = c.sock.shutdown(std::net::Shutdown::Both);
+        drop(c);
+        // A round that was on its way may end.
+        std::thread::sleep(Duration::from_secs(3));
+        let left = starts();
+        std::thread::sleep(Duration::from_secs(4));
+        seen.push((while_attached, left, starts()));
+    }
+    drop(servers);
+    let _ = std::fs::remove_dir_all(&r.dir);
+    println!("never attached: {never_attached:?}; attached twice (date, after leaving, 4 s later): {seen:?}");
+    assert_eq!(never_attached, (0, 0), "nobody was attached");
+    for (date, left, later) in seen {
+        // Three for each new minute, and a slow machine may see two of them.
+        assert!(date <= 9, "`date` was started {date} times in about 4 s");
+        assert_eq!(left, later, "programs were started after the desktop had left");
+    }
+}
+
 /// A measurement, not a check:
 /// `cargo test --release --test idle_guard_tests measure -- --ignored --nocapture`
 #[test]

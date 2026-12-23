@@ -1,27 +1,88 @@
 //! Background poller that refreshes a shared [`SystemState`] on throttled
 //! cadences. Clock + CPU/memory update ~every second; the shell-backed metrics
 //! (WiFi/volume/Bluetooth) refresh ~every three seconds. All shell-outs are
-//! timeout-guarded, so the poller can never hang the desktop.
+//! timeout-guarded, so the poller can never hang the desktop. While no desktop is
+//! attached nobody sees any of it, and nothing is polled.
 
 use crate::apphost::wake::Wakers;
 use crate::system::{backend, BatteryInfo, ClockInfo, SystemState};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Owns a background thread that periodically refreshes a shared snapshot.
 pub struct SystemPoller {
     state: Arc<RwLock<SystemState>>,
+    clock: Arc<Mutex<Clock>>,
+    gate: Arc<Gate>,
+}
+
+/// Shut while no desktop is attached. The poller's threads pass it before each round.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn set(&self, open: bool) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = open;
+        self.opened.notify_all();
+    }
+
+    fn pass(&self) {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let _open = self.opened.wait_while(open, |open| !*open).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// The clock starts `date` only when the minute has changed: every time zone is
+/// a whole number of minutes away from UTC. Another time zone, or another
+/// language, shows with the next minute.
+#[derive(Default)]
+struct Clock {
+    minute: Option<u64>,
+    shown: ClockInfo,
+}
+
+impl Clock {
+    fn now(&mut self) -> ClockInfo {
+        let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.at(since_1970.map_or(0, |d| d.as_secs() / 60), ask_date);
+        ClockInfo { uptime_secs: sysinfo::System::uptime(), ..self.shown.clone() }
+    }
+
+    fn at(&mut self, minute: u64, ask: impl FnOnce() -> ClockInfo) {
+        // Without an answer it asks again the next time.
+        if self.minute != Some(minute) || self.shown.time.is_empty() {
+            self.shown = ask();
+            self.minute = Some(minute);
+        }
+    }
 }
 
 impl SystemPoller {
     /// Spawn the poller thread and return a handle whose `state()` is updated in
-    /// place. The thread runs for the lifetime of the process (daemon).
+    /// place. The thread runs for the lifetime of the process (daemon), and rests
+    /// until [`Self::set_attached`] says that somebody looks.
     /// It wakes `wakers` when something in the snapshot changed.
     pub fn start(wakers: Wakers) -> Self {
         let state = Arc::new(RwLock::new(SystemState::default()));
-        let worker = state.clone();
-        std::thread::spawn(move || run(worker, wakers));
-        SystemPoller { state }
+        let (clock, gate) = (Arc::<Mutex<Clock>>::default(), Arc::<Gate>::default());
+        let (worker, its_clock, its_gate) = (state.clone(), clock.clone(), gate.clone());
+        std::thread::spawn(move || run(worker, wakers, its_clock, its_gate));
+        SystemPoller { state, clock, gate }
+    }
+
+    /// Whether a desktop is attached. Call it before the first look for a new
+    /// one: that look writes the time next to the bells that rang meanwhile.
+    pub fn set_attached(&self, attached: bool) {
+        if attached {
+            let clock = self.clock.lock().unwrap_or_else(|e| e.into_inner()).now();
+            if let Ok(mut s) = self.state.write() {
+                s.clock = clock;
+            }
+        }
+        self.gate.set(attached);
     }
 
     /// The shared snapshot handle (cloned into the session).
@@ -43,7 +104,8 @@ fn update(state: &RwLock<SystemState>, wakers: &Wakers, change: impl FnOnce(&mut
     }
 }
 
-fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers) {
+fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers, clock: Arc<Mutex<Clock>>, gate: Arc<Gate>) {
+    gate.pass();
     let backend = backend();
     let mut sys = sysinfo::System::new_all();
     let mut last_slow = Instant::now()
@@ -56,7 +118,9 @@ fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers) {
     {
         let state = state.clone();
         let wakers = wakers.clone();
+        let gate = gate.clone();
         std::thread::spawn(move || loop {
+            gate.pass();
             let online = probe_remotes();
             let events = read_khal_events();
             update(&state, &wakers, |s| {
@@ -68,11 +132,12 @@ fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers) {
     }
 
     loop {
+        gate.pass();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
         let cpu_pct = sys.global_cpu_usage();
         let (used, total) = (sys.used_memory(), sys.total_memory());
-        let clock = now_clock();
+        let clock = clock.lock().unwrap_or_else(|e| e.into_inner()).now();
         let battery = read_battery();
 
         // The shell-backed metrics refresh less often than CPU/clock.
@@ -103,12 +168,14 @@ fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers) {
     }
 }
 
-fn now_clock() -> ClockInfo {
-    // Local time via `date` (cheap, avoids a chrono dependency); uptime via sysinfo.
-    let time = crate::system::run_capped("date", &["+%H:%M"], 1)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+/// The local time, asked for now: the snapshot stands still while no desktop is attached.
+pub fn local_time() -> String {
+    crate::system::run_capped("date", &["+%H:%M"], 1).unwrap_or_default().trim().to_string()
+}
+
+/// Local time via `date`: it knows the time zone and the language, without a dependency.
+fn ask_date() -> ClockInfo {
+    let time = local_time();
     let date = crate::system::run_capped("date", &["+%a %d %b"], 1)
         .unwrap_or_default()
         .trim()
@@ -119,7 +186,7 @@ fn now_clock() -> ClockInfo {
     let year = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let month = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let day = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    ClockInfo { time, date, uptime_secs: sysinfo::System::uptime(), year, month, day }
+    ClockInfo { time, date, uptime_secs: 0, year, month, day }
 }
 
 /// Battery is reported only on hosts that have one; `None` hides the segment.
@@ -259,6 +326,33 @@ mod tests {
         assert!(!waiter.is_set(), "nothing changed");
         update(&state, &wakers, |s| s.cpu_pct = 12.0);
         assert!(waiter.is_set(), "a new number");
+    }
+
+    #[test]
+    fn the_clock_asks_only_when_the_minute_changed() {
+        let mut clock = Clock::default();
+        let mut asked = 0;
+        let mut at = |minute, answer: &str| {
+            clock.at(minute, || {
+                asked += 1;
+                ClockInfo { time: answer.into(), ..Default::default() }
+            });
+            (clock.shown.time.clone(), asked)
+        };
+        assert_eq!(at(7, ""), (String::new(), 1));
+        assert_eq!(at(7, "10:07"), ("10:07".into(), 2), "no answer before");
+        assert_eq!(at(7, "wrong"), ("10:07".into(), 2));
+        assert_eq!(at(8, "10:08"), ("10:08".into(), 3));
+        assert_eq!(at(3, "10:03"), ("10:03".into(), 4), "somebody set the clock back");
+    }
+
+    #[test]
+    fn a_new_desktop_has_the_time_before_the_first_round() {
+        // Without its threads, so that nothing else can write the time.
+        let poller = SystemPoller { state: Default::default(), clock: Default::default(), gate: Default::default() };
+        poller.set_attached(true);
+        let clock = poller.state().read().unwrap().clock.clone();
+        assert!(clock.time.len() == 5 && clock.year >= 2026, "{clock:?}");
     }
 
     #[test]

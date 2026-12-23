@@ -35,6 +35,12 @@ carry user-visible feature work and the occasional breaking config change.
   - **How:** nothing to set.
   - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
   - **Limitations:** the program in your terminal still looks for keys and pictures in steps of up to 16 ms. While no terminal is attached nothing changes.
+- **The menu bar starts far fewer programs, and none while no terminal is attached.**
+  - **Why:** the clock started the program `date` three times a second, and the numbers for the network, the volume and Bluetooth were asked for all day, also when nobody was looking.
+  - **What:** the clock asks only when a new minute begins. While no terminal is attached the menu bar asks for nothing; when you attach, the time is right at once and the rest follows within a moment.
+  - **How:** nothing to set.
+  - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
+  - **Limitations:** another time zone shows with the next minute, not the next second. For about a second after you attach, the processor number is the average of the time you were away. While a terminal is attached, the network, volume and Bluetooth tools still run every three seconds, and on macOS the battery is asked for every second.
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**
   - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A typed letter waited for the next of these steps.
   - **What:** it sleeps until an app or you do something, then sends only the apps that changed, once they have been silent for 2 ms, or for 8 ms while a larger part of a screen is being drawn, and after 16 ms at the latest; at most about 60 times a second. So a page that an app draws in several steps is shown whole in most cases. A key goes to the app at once. `tuiui ps` no longer copies screens to learn their size.

@@ -117,10 +117,10 @@ pub fn run() -> std::io::Result<()> {
     // item 2). Only the daemon does this; in-process cores stay empty.
     core.load_seat_watch(&dir);
     // Start the background system poller and feed its shared snapshot to the
-    // session so the menubar tray reflects live host state. Keep `_poller` bound
-    // for the daemon's lifetime so its thread is not detached/dropped.
-    let _poller = crate::poller::SystemPoller::start(wakers.clone());
-    core.attach_tray_state(_poller.state());
+    // session so the menubar tray reflects live host state. It rests until a
+    // client attaches.
+    let poller = crate::poller::SystemPoller::start(wakers.clone());
+    core.attach_tray_state(poller.state());
     // Rebuild windows for any apps the apphost already owns (reload / crash
     // recovery). Only auto-launch the configured apps on a truly fresh start.
     // Auto-launch the configured apps ONLY on a genuinely fresh apphost. If the
@@ -249,7 +249,9 @@ pub fn run() -> std::io::Result<()> {
             // not bounce the client that is attaching now.
             core.clear_quit();
             attached.store(true, Ordering::SeqCst);
+            poller.set_attached(true);
             serve_client(&mut core, &mut comp, stream, &ctl, &ctl_queue, &wakers);
+            poller.set_attached(false);
             attached.store(false, Ordering::SeqCst);
             // A CLI that saw us attached skipped its wake poke; apply anything
             // it queued now rather than waiting for the next connection.
