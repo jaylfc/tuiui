@@ -44,7 +44,7 @@ try:
     print("-- control: the shell there reads the name"); case(evil, legacy, True, None)
     print("-- with -s")
     for name in (evil, "a b", "it's; x", 'q"&|x', "f`id`"): case(name, ["-s"], False, has_s)
-    print("-- plain names, as before"); case("plain-1.2_Übung", [], False, True)
+    print("-- plain names, as before"); case("plain-1.2_Übung", [], False, True); case("x[1].png", [], False, True)
     if has_s:
         print("-- names that look like a pattern (report only)")
         for name in ("x[1]", "x*", "a\\b"):
