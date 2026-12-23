@@ -97,6 +97,14 @@ fn v02_unit(exe: &str, env: &[(String, String)]) -> String {
     )
 }
 
+/// What an earlier build wrote for a unit of today: 0.3.0 to 0.3.3 left
+/// `OOMPolicy=` to systemd, which stops the whole unit.
+fn v03(unit: String) -> String {
+    let old = unit.replace("OOMPolicy=continue\n", "");
+    assert_ne!(old, unit, "the unit of today sets OOMPolicy");
+    old
+}
+
 /// The LaunchAgent `service install` wrote from v0.2.0 to v0.2.19.
 fn v02_plist(exe: &str) -> String {
     format!(
@@ -220,6 +228,35 @@ fn a_current_unit_without_a_seats_unit_gets_one() {
         let expected = systemd_seats_unit(d.exe(), &e);
         let old = !before.contains("UnsetEnvironment=");
         assert_eq!(d.read(SEATS), if old { carried(expected) } else { expected });
+    }
+}
+
+/// One program that runs out of memory must not end every window, so units of
+/// 0.3.0 to 0.3.3 are brought up to date, whether v0.2 wrote them first or not.
+/// Nothing is enabled or started: the running app server keeps its old policy.
+#[test]
+fn both_units_of_0_3_are_brought_up_to_date() {
+    for from_v02 in [false, true] {
+        let d = Dir::new(if from_v02 { "v03-carried" } else { "v03" });
+        let mut e = env(&[("PATH", AWKWARD), ("HOME", "/h")]);
+        if !from_v02 {
+            e.push(("USER".into(), "me".into()));
+        }
+        let form = |unit: String| if from_v02 { carried(unit) } else { unit };
+        let (app, seats) = (form(systemd_unit(d.exe(), &e)), form(systemd_seats_unit(d.exe(), &e)));
+        for (kind, now) in [(FileKind::AppUnit, &app), (FileKind::SeatsUnit, &seats)] {
+            assert!(now.contains("\nOOMPolicy=continue\n"), "{now}");
+            assert_eq!(verdict(kind, &v03(now.clone())), Verdict::Older);
+            assert_eq!(verdict(kind, now), Verdict::Current);
+        }
+        d.write(APP, &v03(app.clone()));
+        d.write(SEATS, &v03(seats.clone()));
+        d.enable(APP);
+        assert!(edited_files(&d.units()).is_empty());
+        let (out, calls) = d.run(&d.units(), true);
+        assert_eq!(actions(&out), [acted(APP, Action::Updated), acted(SEATS, Action::Updated)]);
+        assert_eq!(calls, ["daemon-reload"]);
+        assert_eq!((d.read(APP), d.read(SEATS)), (app, seats));
     }
 }
 
