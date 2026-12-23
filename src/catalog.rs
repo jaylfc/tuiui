@@ -8,7 +8,7 @@
 
 use crate::config::AppEntry;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// One catalogued terminal application.
@@ -144,30 +144,81 @@ pub fn is_cli(name_or_bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Cached set of `$PATH` executable names. `None` until first use; replaced by
-/// [`refresh_installed`] after an install so newly-added binaries are detected
-/// without restarting the daemon.
-static BINS: std::sync::RwLock<Option<HashSet<String>>> = std::sync::RwLock::new(None);
+/// What is installed here.
+#[derive(Default)]
+struct Installed {
+    /// `$PATH` executable names, lowercased.
+    bins: HashSet<String>,
+    /// Apps of [`crate::installs`] whose program is proven to be theirs: the
+    /// app's name and what starts it.
+    proven: HashMap<&'static str, String>,
+    /// Program names that start one of these apps, so no other app of the
+    /// same program name.
+    taken: HashSet<&'static str>,
+}
 
-/// Snapshot of the current `$PATH` executables (scanning + caching on first use).
-fn path_bins() -> HashSet<String> {
-    if let Some(set) = BINS.read().unwrap().clone() {
-        return set;
+impl Installed {
+    fn scan() -> Installed {
+        let mut found = Installed { bins: path_executables(), ..Default::default() };
+        let dirs = crate::system::exec_search_dirs();
+        for app in crate::installs::all() {
+            let crate::installs::Found::Proven(path) = app.find() else { continue };
+            let bin = app.programs[0].as_str();
+            // The bare name where it starts the right program, as for all other
+            // apps. Else the whole path: the program is in a folder of its own,
+            // or behind another one of the same name.
+            let command = if crate::installs::first_in(&dirs, bin).is_some_and(|first| first == path) {
+                found.taken.insert(bin);
+                bin.to_string()
+            } else {
+                path.to_string_lossy().into_owned()
+            };
+            found.proven.insert(&app.name, command);
+        }
+        found
     }
-    let set = path_executables();
-    *BINS.write().unwrap() = Some(set.clone());
-    set
+
+    /// The command that starts `app`, if it is installed.
+    fn command(&self, app: &CatalogApp) -> Option<String> {
+        if let Some(command) = self.proven.get(app.name.as_str()) {
+            return Some(command.clone());
+        }
+        let there = self.bins.contains(&app.bin.to_lowercase()) || self.bins.contains(&app.name.to_lowercase());
+        (there && !self.taken.contains(app.bin.as_str())).then(|| app.bin.clone())
+    }
+}
+
+/// Cached scan. `None` until first use; replaced by [`refresh_installed`] after
+/// an install so newly-added binaries are detected without restarting the daemon.
+static INSTALLED: std::sync::RwLock<Option<Installed>> = std::sync::RwLock::new(None);
+
+/// Ask the cached scan (scanning on first use).
+fn with_installed<T>(ask: impl Fn(&Installed) -> T) -> T {
+    if let Some(found) = INSTALLED.read().unwrap().as_ref() {
+        return ask(found);
+    }
+    let found = Installed::scan();
+    let answer = ask(&found);
+    *INSTALLED.write().unwrap() = Some(found);
+    answer
 }
 
 /// Re-scan `$PATH`, replacing the cache. Call after an install completes so the
 /// store and launcher pick up the newly-installed binary.
 pub fn refresh_installed() {
-    *BINS.write().unwrap() = Some(path_executables());
+    let found = Installed::scan();
+    *INSTALLED.write().unwrap() = Some(found);
 }
 
 /// Whether an executable `bin` is present on `$PATH` (or `~/.local/bin`).
 pub fn is_installed(bin: &str) -> bool {
-    path_bins().contains(&bin.to_lowercase())
+    with_installed(|i| i.bins.contains(&bin.to_lowercase()))
+}
+
+/// The command that starts `app`, or `None` if it is not installed. Told apart
+/// from another app with the same program name where [`crate::installs`] can.
+pub fn command_of(app: &CatalogApp) -> Option<String> {
+    with_installed(|i| i.command(app))
 }
 
 /// Return catalog apps whose binary is present on the current `$PATH`, plus
@@ -175,13 +226,13 @@ pub fn is_installed(bin: &str) -> bool {
 /// Claude Code "⚠️" skip-permissions flavor) — data-driven, no per-app
 /// special-casing here.
 pub fn detect_installed() -> Vec<AppEntry> {
-    let bins = path_bins();
     let mut entries = Vec::new();
-    for c in catalog().iter().filter(|c| bins.contains(&c.bin) || bins.contains(&c.name.to_lowercase())) {
+    let installed = with_installed(|i| catalog().iter().filter_map(|c| Some((c, i.command(c)?))).collect::<Vec<_>>());
+    for (c, command) in installed {
         let requires_cwd = Some(recipe(&c.name).map(|r| r.requires_cwd).unwrap_or(false));
         entries.push(AppEntry {
             name: c.name.clone(),
-            command: c.bin.clone(),
+            command: command.clone(),
             args: Vec::new(),
             category: Some(c.category.clone()),
             requires_cwd,
@@ -192,7 +243,7 @@ pub fn detect_installed() -> Vec<AppEntry> {
         for v in &c.variants {
             entries.push(AppEntry {
                 name: format!("{} {}", c.name, v.suffix),
-                command: c.bin.clone(),
+                command: command.clone(),
                 args: v.args.clone(),
                 category: Some(c.category.clone()),
                 requires_cwd,
@@ -229,13 +280,12 @@ mod tests {
     /// `detect_installed` emits a base entry plus one extra entry per declared
     /// variant, carrying the variant's args/warn through and leaving `cli`
     /// unset (variants launch exactly as declared). Fakes the `$PATH` scan via
-    /// the private `BINS` cache — real `is_installed`/`detect_installed`
+    /// the private `INSTALLED` cache — real `is_installed`/`detect_installed`
     /// callers elsewhere have no inline tests, so this can't race them.
     #[test]
     fn detect_installed_emits_variant_entry_for_claude_code() {
-        let mut fake = HashSet::new();
-        fake.insert("claude".to_string());
-        *BINS.write().unwrap() = Some(fake);
+        let bins = HashSet::from(["claude".to_string()]);
+        *INSTALLED.write().unwrap() = Some(Installed { bins, ..Default::default() });
 
         let entries = detect_installed();
 
@@ -253,6 +303,29 @@ mod tests {
         assert!(variant.warn.as_deref().unwrap_or("").contains("--dangerously-skip-permissions"));
 
         // Leave the cache empty so a later real scan repopulates it lazily.
-        *BINS.write().unwrap() = None;
+        *INSTALLED.write().unwrap() = None;
+    }
+
+    fn app(name: &str) -> &'static CatalogApp {
+        catalog().iter().find(|c| c.name == name).unwrap()
+    }
+
+    /// Two apps, one program name: the proven one gets it, or its whole path if
+    /// the other one's program comes first. Nothing proven: both, as before.
+    #[test]
+    fn one_program_name_does_not_list_two_apps() {
+        let bins = HashSet::from(["kilo".to_string()]);
+        let mut i = Installed { bins, ..Default::default() };
+        assert_eq!(i.command(app("Kilo Code")).as_deref(), Some("kilo"));
+        assert_eq!(i.command(app("kilo")).as_deref(), Some("kilo"));
+        i.proven.insert("Kilo Code", "kilo".into());
+        i.taken.insert("kilo");
+        assert_eq!(i.command(app("Kilo Code")).as_deref(), Some("kilo"));
+        assert_eq!(i.command(app("kilo")), None);
+        i.proven.insert("Kilo Code", "/x/kilo".into());
+        i.taken.clear();
+        assert_eq!(i.command(app("Kilo Code")).as_deref(), Some("/x/kilo"));
+        assert_eq!(i.command(app("kilo")).as_deref(), Some("kilo"));
+        assert_eq!(i.command(app("btop++")), None);
     }
 }

@@ -143,7 +143,7 @@ impl Store {
             let idx = scroll + row;
             let y = 2 + row as i32;
             let sel = idx == self.selected;
-            let installed = catalog::is_installed(&app.bin);
+            let installed = catalog::command_of(app).is_some();
             let flags = ListRowFlags { installed, cli: app.cli, sel };
             draw_list_row(&mut buf, list_x, y, LIST_W, &app.name, flags);
         }
@@ -196,7 +196,7 @@ impl Store {
                 }
             }
             // Action hint.
-            let installed = catalog::is_installed(&app.bin);
+            let installed = catalog::command_of(app).is_some();
             let action = if installed { "[ Enter: Launch ]" } else { "[ Enter: Install ]" };
             let acol = if installed { GREEN } else { ACCENT };
             buf.write_str(dx + 1, h - 2, action, acol, PANEL);

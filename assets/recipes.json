@@ -30,8 +30,8 @@
   "verified": true
  },
  "Amp": {
-  "install": "brew install ampcode/tap/ampcode",
-  "method": "brew",
+  "install": "curl -fsSL https://ampcode.com/install.sh | bash",
+  "method": "script",
   "os": [
    "macos",
    "linux",
@@ -3850,8 +3850,8 @@
   "verified": true
  },
  "opencode": {
-  "install": "npm i -g opencode-ai",
-  "method": "npm",
+  "install": "curl -fsSL https://opencode.ai/install | bash",
+  "method": "script",
   "os": [
    "macos",
    "linux",
@@ -5879,6 +5879,86 @@
    "macos",
    "linux"
   ],
+  "verified": true
+ },
+ "Antigravity CLI": {
+  "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+  "method": "script",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Command Code": {
+  "install": "npm install -g command-code",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Cursor CLI": {
+  "install": "curl -fsSL https://cursor.com/install | bash",
+  "method": "script",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Devin": {
+  "install": "curl -fsSL https://cli.devin.ai/install.sh | bash",
+  "method": "script",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "GitHub Copilot": {
+  "install": "npm install -g @github/copilot",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Grok Build": {
+  "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+  "method": "script",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Muse Code": {
+  "install": "curl -fsSL https://dev.meta.ai/install.sh | bash",
+  "method": "script",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
+  "verified": true
+ },
+ "Pi": {
+  "install": "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
+  "method": "npm",
+  "os": [
+   "macos",
+   "linux"
+  ],
+  "requires_cwd": true,
   "verified": true
  }
 }

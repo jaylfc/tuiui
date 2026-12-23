@@ -30,6 +30,7 @@
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
 
 mod cli_seat;
+mod cli_store;
 
 use std::ffi::{CString, OsString};
 use std::io::Write;
@@ -294,6 +295,7 @@ fn run() -> std::io::Result<()> {
         Some("places") => places(&rest),
         Some("launch") => launch(&rest),
         Some("seat") => cli_seat::run(&rest),
+        Some("store") => cli_store::run(&rest),
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
         Some("theme") => match rest.first() {
             Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
@@ -317,7 +319,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, tile, theme, msg, service, --instance DIR <command>, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, store, tile, theme, msg, service, --instance DIR <command>, --daemon)"
             );
             std::process::exit(2);
         }

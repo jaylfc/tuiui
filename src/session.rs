@@ -3986,13 +3986,13 @@ or a remote-side error — its authorized_keys was left untouched)",
     fn store_activate(&mut self) {
         let app = self.focused_store_mut().and_then(|s| s.selected_app());
         let Some(app) = app else { return };
-        if crate::catalog::is_installed(&app.bin) {
+        if let Some(program) = crate::catalog::command_of(app) {
             // Coding agents (flagged, or in the AI category) prompt for a dir.
             let requires_cwd = crate::catalog::recipe(&app.name).map(|r| r.requires_cwd).unwrap_or(false)
                 || app.category == "AI";
             // CLI-flagged apps get the same `sh -lc … --help; exec $SHELL` wrapper
             // as launcher-driven launches (see `cli_wrap` / `launch_entry`).
-            let (command, args) = if app.cli { cli_wrap(&app.bin, &[]) } else { (app.bin.clone(), Vec::new()) };
+            let (command, args) = if app.cli { cli_wrap(&program, &[]) } else { (program, Vec::new()) };
             self.launch_maybe_cwd(app.name.clone(), command, args, requires_cwd, None);
         } else {
             // Run the install visibly, then drop into a shell so the output (and

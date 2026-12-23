@@ -15,6 +15,8 @@ pub mod window;
 pub mod wm;
 pub mod chrome;
 pub mod catalog;
+pub mod installs;
+pub mod installrun;
 pub mod store;
 pub mod settings;
 pub mod activity;
