@@ -5966,8 +5966,9 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// cores stay empty and write nothing (tsk-cednkh final review item A), so
     /// tests never pick up a developer's watch file and never clobber it.
     pub fn load_seat_watch(&mut self, dir: &std::path::Path) {
-        self.seat_watch = seatwatch::load(dir);
-        self.last_saved_watch = Some(self.seat_watch.clone());
+        let saved = seatwatch::load(dir);
+        self.seat_watch = saved.clone().of_start(crate::atstart::this_start());
+        self.last_saved_watch = Some(saved);
         self.daemon_seat_watch_dir = Some(dir.to_path_buf());
     }
 
@@ -6033,6 +6034,9 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.apphost.kill(aid);
         }
         self.contents.clear();
+        // Or the next desktop would open a seat that had just crashed.
+        self.seat_watch.entries.iter_mut().for_each(|e| e.entry.clear_restart());
+        self.persist_seat_watch();
         self.apphost.shutdown_host();
     }
 }
@@ -7390,6 +7394,40 @@ mod tests {
             core.contents.values().any(|c| matches!(c, WinContent::App(_))),
             "the relaunch opened a window for the seat"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A seat that had crashed and waits for its restart is not opened by the
+    /// desktop after `tuiui kill`, nor by one after a start of the machine.
+    #[test]
+    fn a_pending_restart_ends_with_the_desktop_and_with_the_machine() {
+        let dir = std::env::temp_dir().join(format!("seatwatch-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let desktop = || {
+            let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost::new()));
+            core.load_seat_watch(&dir);
+            core
+        };
+        let crashed = |start: Option<String>| {
+            let mut state = SeatWatchState { start, ..Default::default() };
+            let entry = state.entry_mut("s");
+            entry.watch.note_exit(100);
+            entry.restart_at = Some(105);
+            seatwatch::save(&dir, &state).unwrap();
+        };
+        let pending = |core: &SessionCore| core.seat_watch_for_test("s").and_then(|(at, _)| at);
+
+        crashed(crate::atstart::this_start());
+        let mut core = desktop();
+        assert_eq!(pending(&core), Some(105), "a reload keeps it");
+        core.shutdown();
+        let core = desktop();
+        assert_eq!(core.seat_watch_for_test("s"), Some((None, 1)), "the count stays, the restart does not");
+
+        crashed(None);
+        assert_eq!(pending(&desktop()), Some(105), "of an older tuiui");
+        crashed(Some("another:1".into()));
+        assert_eq!(pending(&desktop()), None, "the machine has started again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -120,7 +120,7 @@ impl Account {
     }
 
     fn stays_closed(&self, why: &str) {
-        let end = Instant::now() + Duration::from_secs(6);
+        let end = Instant::now() + Duration::from_secs(7);
         while Instant::now() < end {
             assert_eq!(self.live(), Vec::<String>::new(), "{why}\n{}", self.log());
             std::thread::sleep(Duration::from_millis(300));
@@ -267,6 +267,15 @@ fn saved_seats_open_after_a_start_as_taos_says(a: &Account) {
     assert_eq!((a.live(), a.closed()), (both.map(String::from).to_vec(), None));
 
     root(&format!("install -d -m 755 /etc/taos && touch {ASKS}"));
+    // A seat that crashed just before is due for a restart, which must not open it.
+    let pid = |name: &str| -> i64 {
+        let v: Value = serde_json::from_slice(&a.tuiui(&["ps", "--json"]).stdout).unwrap();
+        v["apps"].as_array().unwrap().iter().find(|r| r["launch_name"] == name && r["alive"] == true).unwrap()["pid"].as_i64().unwrap()
+    };
+    let one = pid("one");
+    // SAFETY: a program that this test has started.
+    unsafe { libc::kill(one as i32, libc::SIGKILL) };
+    a.until("the desktop has seen the crash", || a.live() == ["two"] && std::fs::read_to_string(a.dir().join("seatwatch.toml")).is_ok_and(|s| s.contains("restart_at")));
     say("a crash");
     a.boots(Some("wait"));
     a.stays_closed("taOS said wait");
