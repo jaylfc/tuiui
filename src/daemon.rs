@@ -333,7 +333,9 @@ fn start_apphost(ctl: &AtomicU8) -> std::io::Result<Option<(crate::apphost::Remo
     let starting = Arc::new(Mutex::new(Starting::default()));
     let (tx, rx) = mpsc::channel();
     let shared = Arc::clone(&starting);
-    std::thread::spawn(move || tx.send(ensure_apphost(&shared)));
+    std::thread::spawn(move || {
+        let _ = tx.send(ensure_apphost(&shared));
+    });
     let result = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Err(mpsc::RecvTimeoutError::Timeout) if ctl.load(Ordering::SeqCst) == CTL_SHUTDOWN => break None,
