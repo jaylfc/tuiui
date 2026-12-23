@@ -1,6 +1,8 @@
 //! `--instance <socket-dir>` tagging: every spawned daemon and apphost carries
 //! its instance's socket dir on argv so cleanup can never pkill a real seat.
 
+mod common;
+
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Child, Stdio};
@@ -188,10 +190,10 @@ impl Drop for Root {
     fn drop(&mut self) {
         for n in ["a", "b"] {
             let dir = self.inst(n);
-            let _ = self.run(&["--instance", &dir, "kill"]);
+            let _ = common::stop(&["--instance", &dir, "kill"], |a| self.run(a));
         }
         // The default instance of this private environment: root/xdg/tuiui-it.
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
     }
 }
 
@@ -232,7 +234,7 @@ fn explicit_instance_never_reaches_another_host() {
     assert_eq!(r.pids(&on_a).expect("host a survived").1, a_pids);
 
     // Positive control: the same kill aimed at a stops a, and only a.
-    ok(&r.run(&["--instance", &a, "kill"]), "kill host a");
+    ok(&common::stop(&["--instance", &a, "kill"], |a| r.run(a)), "kill host a");
     let deadline = Instant::now() + Duration::from_secs(8);
     while r.pids(&on_a).is_some() {
         assert!(Instant::now() < deadline, "host a outlived its own kill");
@@ -341,7 +343,7 @@ fn servers_start_with_the_flag_in_front() {
         }
         // Stop the instance first: killing the daemon alone would orphan the
         // app server it started.
-        let _ = r.run(&["--instance", &dir, "kill"]);
+        let _ = common::stop(&["--instance", &dir, "kill"], |a| r.run(a));
         let _ = child.kill();
         let _ = child.wait();
         assert!(up, "{server} never listened on {sock:?}");

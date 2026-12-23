@@ -26,7 +26,8 @@ use std::path::PathBuf;
 /// its whole life (attached client or not), so every other connection queued.
 pub const BUSY_HINT: &str = "tuiui: the app server did not answer within 3s. It is probably an older \
 (pre-v3) apphost that serves one connection at a time and is busy with the desktop daemon. \
-Restart it to get the multi-client apphost (this closes its apps): `tuiui kill`, then `tuiui`.";
+On a busy machine, just try again. An older one stays like this until you restart it: `tuiui kill`, \
+then `tuiui`. That CLOSES ALL APPS, so it asks first.";
 
 /// Longest title, label and name in a row, in bytes. A program can set a title
 /// of any length, and every change of it is printed again.
