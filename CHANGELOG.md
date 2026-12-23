@@ -6,6 +6,15 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Security
+- **Store recipes use the current address of each project.**
+  - **What was wrong:** the recipes of bluetuith, BrogueCE, endcord, pass-cli, RadioGoGo, Slack-term, SuperChat, tui-shop and wb named an account the project has since left. The addresses of damon and valveFM were gone.
+  - **Now:** each names the account the project belongs to today, checked by GitHub's own number of the project and its history. **endcord is now called donacord**, in the store too; its installer puts it into `~/.local/bin` without asking for `sudo`. **tizonia is no longer in the store:** its installer needs a server that was shut down.
+  - **Also fixed:** BrogueCE is built for the terminal and put where the launcher finds it (before, its recipe built the version with its own window). SuperChat installs the program under the name the store starts; its own installer called it `sc`.
+  - **What to do:** nothing for apps you have installed; they stay. endcord no longer shows up in the launcher by itself: install donacord from the store. valveFM can be installed on macOS only.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
+- **A saved machine whose address starts with `-` is refused.** `ssh` read such an address as an option, and an option can start a program on your own machine. It could only get there through `~/.config/tuiui/systems.toml` or the "Add Remote" form. Now the form does not accept it, switching to it says so, and the file manager's `ssh` and `scp` no longer take it for an option. No real machine name starts with `-`, so nothing else changes. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
+
 ### Added
 - **`tuiui store list` and `tuiui store install <id>`: the store for scripts and other programs.** Why: a program that starts coding agents on your machines, such as taOS, had no way to see which ones are there or to install a missing one. For 14 coding agents: Claude Code, Codex, opencode, Hermes, Kilo Code, Antigravity, Amp, Grok Build, Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot.
   - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.

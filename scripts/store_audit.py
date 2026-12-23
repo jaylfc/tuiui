@@ -8,6 +8,9 @@ crates.io, PyPI, the Go module proxy and GitHub about each app, and writes what
 a maintainer has to look at. It installs and runs nothing, and it changes no
 file but the report. Needs the `gh` program, signed in, for GitHub.
 
+It does not see a program that is gone from a Go module that still exists, nor
+one that installs and does not start: scripts/recipe_check.py finds those.
+
 Prints "<broken> <doubtful>". A question that got no answer is listed as such:
 it says nothing about the app.
 """
@@ -66,6 +69,9 @@ def words(command):
             cur = []
         else:
             cur.append(w)
+    for p in parts + [cur]:
+        while p and p[0] in ("if", "then", "else", "elif", "do", "!", "{"):
+            del p[0]
     return [p for p in [*parts, cur] if p]
 
 
@@ -87,9 +93,13 @@ def needs_source(p):
 
 class Brew:
     def __init__(self):
-        self.known = {}
+        self.known, self.silent = {}, None
         for kind, key in (("formula", "name"), ("cask", "token")):
-            for f in get_json(f"https://formulae.brew.sh/api/{kind}.json"):
+            try:
+                index = get_json(f"https://formulae.brew.sh/api/{kind}.json") or []
+            except (NoAnswer, ValueError) as e:
+                self.silent, index = str(e)[:160], []
+            for f in index:
                 for n in [f[key], *(f.get("aliases") or []), *(f.get("old_tokens") or []), *(f.get("oldnames") or [])]:
                     self.known.setdefault(n, (f, kind))
 
@@ -98,6 +108,9 @@ class Brew:
             if name.count("/") == 2:
                 # A tap may have been added with an address of its own.
                 yield from self.tap(next((f"{t}/{name.split('/')[-1]}" for t in taps if "://" in t), name))
+                continue
+            if self.silent and name not in self.known:
+                yield (UNKNOWN, f"Homebrew's list did not come: {self.silent}")
                 continue
             if taps and name not in self.known:
                 # Homebrew loads a formula of somebody's tap only by its whole name.
@@ -144,6 +157,8 @@ def npm(app, args, said):
         if re.match(r"(github:|git\+|https?:)", spec):
             continue
         name = re.sub(r"(?<=.)@[^@/]*$", "", spec)
+        if name == "bun" != app["bin"]:
+            continue  # what the app runs on
         d = get_json("https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@") + "/latest")
         if d is None:
             yield (BROKEN, f"npm has no `{name}`")
@@ -244,10 +259,18 @@ def links(command):
                 yield (BROKEN, f"{url} is gone")
 
 
+def repos_named(text):
+    """Every repository on GitHub that a text names, the taps of Homebrew too."""
+    found = re.findall(r"(?:github\.com[/:]|raw\.githubusercontent\.com/)(?!features/)([\w.-]+/[\w.-]+)", text)
+    for args in re.findall(r"\bbrew (?:install|tap) ([^;&|]+)", text):
+        for user, tap in re.findall(r"(?<!\S)([\w-]+)/([\w-]+)(?:/[\w@.+-]+)?(?!\S)(?! +https?:)", args):
+            found.append(f"{user}/homebrew-{tap.removeprefix('homebrew-')}")
+    return [f.removesuffix(".git") for f in found]
+
+
 def github_repos(texts):
     """What GitHub says about every repository named in `texts`."""
-    names = sorted({m.lower() for t in texts for m in re.findall(r"github\.com[/:](?!features/)([\w.-]+/[\w.-]+)", t)})
-    names = sorted({n.removesuffix(".git") for n in names})
+    names = sorted({m.lower() for t in texts for m in repos_named(t)})
     said = {}
     for i in range(0, len(names), 50):
         part = names[i : i + 50]
@@ -256,10 +279,10 @@ def github_repos(texts):
             "{ nameWithOwner isArchived pushedAt } "
             for k, n in enumerate(part)
         )
-        p = subprocess.run(["gh", "api", "graphql", "-f", f"query={{ {q} }}"], capture_output=True, text=True, timeout=90)
         try:
+            p = subprocess.run(["gh", "api", "graphql", "-f", f"query={{ {q} }}"], capture_output=True, text=True, timeout=90)
             data = json.loads(p.stdout)
-        except ValueError:
+        except (ValueError, subprocess.TimeoutExpired):
             continue
         lost = {e["path"][0] for e in data.get("errors", []) if e.get("type") == "NOT_FOUND" and e.get("path")}
         for k, n in enumerate(part):
@@ -271,14 +294,19 @@ def github_repos(texts):
 
 def ask_repos(app, recipe, names, said):
     for where, text in (("homepage", app["homepage"]), ("recipe", recipe)):
-        for m in re.findall(r"github\.com[/:](?!features/)([\w.-]+/[\w.-]+)", text):
-            n = m.lower().removesuffix(".git")
+        for m in repos_named(text):
+            n = m.lower()
             if n not in said:
                 yield (UNKNOWN, f"GitHub said nothing about {m}")
             elif said[n] is None:
                 yield (BROKEN if where == "recipe" else DOUBT, f"the {where} names {m}, which is gone")
-            elif said[n]["isArchived"]:
-                yield (DOUBT, f"{m} is archived, last change {said[n]['pushedAt'][:10]}")
+            else:
+                now = said[n]["nameWithOwner"]
+                if now.split("/")[0].lower() != n.split("/")[0]:
+                    # The store names the account a project belongs to today.
+                    yield (BROKEN if where == "recipe" else DOUBT, f"the {where} names {m}, which belongs to {now} now")
+                if said[n]["isArchived"]:
+                    yield (DOUBT, f"{m} is archived, last change {said[n]['pushedAt'][:10]}")
 
 
 def ask(app, recipe, brew, names, said):
@@ -339,7 +367,7 @@ def main():
         answers = dict([*slow.map(one, crates), *fast.map(one, rest)])
     lines, count = [f"{len(apps)} apps asked about, nothing was installed.\n"], {}
     for kind, title in ((BROKEN, "Cannot be installed as written"), (DOUBT, "To look at"), (UNKNOWN, "No answer")):
-        rows = [f"- **{n}**: {t}" for n in sorted(answers, key=str.lower) for k, t in answers[n] if k == kind]
+        rows = [f"- **{n}**: {' '.join(t.split())}" for n in sorted(answers, key=str.lower) for k, t in answers[n] if k == kind]
         count[kind] = sum(any(k == kind for k, _ in v) for v in answers.values())
         if rows:
             lines += [f"## {title} ({count[kind]})\n", *rows, ""]

@@ -34,6 +34,8 @@ EXCLUDE_APPS = {
     "catenavetus",       # has no command to start
     "csol",              # finds its games only in a system folder, which needs root
     "productivity-timer", # does not build with the current Node.js
+    "endcord",        # listed under its new name, "donacord"
+    "tizonia-openmax-il", # its installer checks no certificate and needs a server that is gone
 }
 
 # The list names a fork, the store installs the original.
@@ -41,6 +43,31 @@ HOMEPAGES = {
     "ekphos": "https://github.com/nostacks/ekphos",
     # The old repository is archived and names this one.
     "vv": "https://github.com/wolfpld/moderncore",
+    # The project moved to another account, the list still names the old one.
+    "arttime": "https://github.com/poetaman/arttime",
+    "bmon": "https://github.com/Jafaral/bmon",
+    "claude code bridge": "https://github.com/SeemSeam/claude_codex_bridge",
+    "discordo": "https://github.com/ayn2op/discordo",
+    "durdraw": "https://github.com/durdraw/durdraw",
+    "gitui": "https://github.com/gitui-org/gitui",
+    "gomuks": "https://github.com/gomuks/gomuks",
+    "hledger-ui": "https://github.com/hledgerorg/hledger",
+    "hygg": "https://github.com/kruseio/hygg",
+    "kanban": "https://github.com/kanban-rs/kanban",
+    "micro": "https://github.com/micro-editor/micro",
+    "models": "https://github.com/reyamira/models",
+    "onx": "https://github.com/jerkyworks/onx",
+    "openhands": "https://github.com/OpenHands/OpenHands",
+    "psmux": "https://github.com/psmux/psmux",
+    "psnet": "https://github.com/psmux/psnet",
+    "pstop": "https://github.com/psmux/pstop",
+    "runme": "https://github.com/runmedev/runme",
+    "sls-dev-tools": "https://github.com/aleios-cloud/sls-dev-tools",
+    "superfile": "https://github.com/yorukot/superfile",
+    "surge": "https://github.com/SurgeDM/Surge",
+    "tab-pal": "https://github.com/ben-nour/tab-pal",
+    "thokr": "https://github.com/jrnxf/thokr",
+    "wtf": "https://github.com/wtfutil/wtf",
 }
 
 # Binary names that differ from the project name (improves detection).

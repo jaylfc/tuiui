@@ -29,7 +29,7 @@ OS = "macos" if platform.system() == "Darwin" else "linux"
 def facts(recipes, catalog):
     """What the store does for each app: how it installs and what it starts."""
     recipes = json.loads(recipes)
-    return {a["name"]: (recipes[a["name"]]["install"], a["bin"]) for a in json.loads(catalog) if a["name"] in recipes}
+    return {a["name"]: (recipes[a["name"]]["install"], a["bin"], recipes[a["name"]].get("os")) for a in json.loads(catalog) if a["name"] in recipes}
 
 
 def at(ref, path):
@@ -55,8 +55,11 @@ def loads(path):
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             out, _ = p.communicate()
-    bad = re.search(r".*(error while loading shared libraries|Library not loaded|version `GLIBC|symbol lookup error|Symbol not found).*", out)
-    return bad and bad[0]
+    bad = re.search(r".*(error while loading shared libraries|Library not loaded|env: .*No such file|not installed|bad interpreter|version `GLIBC|symbol lookup error|Symbol not found).*", out)
+    if bad:
+        return bad[0]
+    # 126 and 127: the system or the start script found nothing to run.
+    return f"code {p.returncode}: {out.strip()[-200:]}" if p.returncode in (126, 127) else None
 
 
 def check(install, name):

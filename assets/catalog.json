@@ -206,7 +206,7 @@
   "bin": "openhands",
   "category": "AI",
   "description": "AI-driven software development agent that runs interactively in your terminal to write and execute code on your behalf.",
-  "homepage": "https://github.com/All-Hands-AI/OpenHands"
+  "homepage": "https://github.com/OpenHands/OpenHands"
  },
  {
   "name": "Pi",
@@ -298,7 +298,7 @@
   "bin": "bmon",
   "category": "Dashboards",
   "description": "A monitoring and debugging tool to capture networking related statistics and prepare them visually.",
-  "homepage": "https://github.com/tgraf/bmon"
+  "homepage": "https://github.com/Jafaral/bmon"
  },
  {
   "name": "bottom",
@@ -627,21 +627,21 @@
   "bin": "psmux",
   "category": "Dashboards",
   "description": "tmux-compatible terminal multiplexer for Windows built in Rust with ratatui.",
-  "homepage": "https://github.com/marlocarlo/psmux"
+  "homepage": "https://github.com/psmux/psmux"
  },
  {
   "name": "psnet",
   "bin": "psnet",
   "category": "Dashboards",
   "description": "Real-time TUI network monitor for Windows with speed graphs, DNS resolution, and packet inspection.",
-  "homepage": "https://github.com/marlocarlo/psnet"
+  "homepage": "https://github.com/psmux/psnet"
  },
  {
   "name": "pstop",
   "bin": "pstop",
   "category": "Dashboards",
   "description": "htop-style system monitor for Windows with per-core CPU bars, tree view, and 7 color schemes.",
-  "homepage": "https://github.com/marlocarlo/pstop"
+  "homepage": "https://github.com/psmux/pstop"
  },
  {
   "name": "Puffin",
@@ -809,7 +809,7 @@
   "bin": "wtf",
   "category": "Dashboards",
   "description": "The personal information dashboard for your terminal.",
-  "homepage": "https://github.com/senorprogrammer/wtf"
+  "homepage": "https://github.com/wtfutil/wtf"
  },
  {
   "name": "Yozefu",
@@ -908,7 +908,7 @@
   "bin": "ccb",
   "category": "Development",
   "description": "Real-time multi-AI collaboration between Claude, Codex and Gemini in terminal",
-  "homepage": "https://github.com/bfly123/claude_code_bridge"
+  "homepage": "https://github.com/SeemSeam/claude_codex_bridge"
  },
  {
   "name": "Claude Code Usage Monitor",
@@ -1094,7 +1094,7 @@
   "bin": "gitui",
   "category": "Development",
   "description": "blazing fast terminal-ui for git written in rust",
-  "homepage": "https://github.com/extrawurst/gitui"
+  "homepage": "https://github.com/gitui-org/gitui"
  },
  {
   "name": "gitv",
@@ -1236,7 +1236,7 @@
   "bin": "models",
   "category": "Development",
   "description": "TUI for browsing AI models and coding agents",
-  "homepage": "https://github.com/arimxyer/models"
+  "homepage": "https://github.com/reyamira/models"
  },
  {
   "name": "mycli",
@@ -1391,7 +1391,7 @@
   "cli": true,
   "category": "Development",
   "description": "Discover and run code snippets directly from your README.md or other markdowns",
-  "homepage": "https://github.com/stateful/runme"
+  "homepage": "https://github.com/runmedev/runme"
  },
  {
   "name": "sabiql",
@@ -1419,7 +1419,7 @@
   "bin": "sls-dev-tools",
   "category": "Development",
   "description": "Dev Tools for the Serverless World",
-  "homepage": "https://github.com/Theodo-UK/sls-dev-tools"
+  "homepage": "https://github.com/aleios-cloud/sls-dev-tools"
  },
  {
   "name": "snips.sh",
@@ -1820,7 +1820,7 @@
   "bin": "durdraw",
   "category": "Editors",
   "description": "An ASCII, Unicode and ANSI art editor",
-  "homepage": "https://github.com/cmang/durdraw"
+  "homepage": "https://github.com/durdraw/durdraw"
  },
  {
   "name": "edamame",
@@ -1904,7 +1904,7 @@
   "bin": "micro",
   "category": "Editors",
   "description": "A modern and intuitive terminal-based text editor",
-  "homepage": "https://github.com/zyedidia/micro"
+  "homepage": "https://github.com/micro-editor/micro"
  },
  {
   "name": "microNeo",
@@ -2100,7 +2100,7 @@
   "bin": "spf",
   "category": "File Managers",
   "description": "Pretty fancy and modern terminal file manager.",
-  "homepage": "https://github.com/MHNightCat/superfile"
+  "homepage": "https://github.com/yorukot/superfile"
  },
  {
   "name": "TUIFIManager",
@@ -2170,7 +2170,7 @@
   "bin": "brogue",
   "category": "Games",
   "description": "Beautiful roguelike dungeon crawler",
-  "homepage": "https://github.com/tmewett/BrogueCE"
+  "homepage": "https://github.com/BrogueCE/BrogueCE"
  },
  {
   "name": "cbonsai",
@@ -2346,7 +2346,7 @@
   "bin": "onx",
   "category": "Games",
   "description": "Noughts & Crosses client-server game with your partner. Based on textual and python.",
-  "homepage": "https://github.com/vyalovvldmr/onx"
+  "homepage": "https://github.com/jerkyworks/onx"
  },
  {
   "name": "pokete",
@@ -2563,14 +2563,14 @@
   "bin": "discordo",
   "category": "Messaging",
   "description": "A lightweight, secure, and feature-rich Discord terminal client",
-  "homepage": "https://github.com/ayntgl/discordo"
+  "homepage": "https://github.com/ayn2op/discordo"
  },
  {
-  "name": "endcord",
-  "bin": "endcord",
+  "name": "donacord",
+  "bin": "donacord",
   "category": "Messaging",
-  "description": "Feature rich Discord TUI client.",
-  "homepage": "https://github.com/mzivic7/endcord"
+  "description": "Feature rich Discord TUI client, formerly called endcord.",
+  "homepage": "https://github.com/donacord/donacord"
  },
  {
   "name": "Gomphotherium",
@@ -2585,7 +2585,7 @@
   "bin": "gomuks",
   "category": "Messaging",
   "description": "Matrix client",
-  "homepage": "https://github.com/tulir/gomuks"
+  "homepage": "https://github.com/gomuks/gomuks"
  },
  {
   "name": "gurk-rs",
@@ -2741,7 +2741,7 @@
   "bin": "slack-term",
   "category": "Messaging",
   "description": "Slack client for your terminal",
-  "homepage": "https://github.com/erroneousboat/slack-term"
+  "homepage": "https://github.com/jpbruinsslot/slack-term"
  },
  {
   "name": "sup",
@@ -2833,7 +2833,7 @@
   "bin": "arttime",
   "category": "Miscellaneous",
   "description": "An app that brings beauty of text-art together with functionality of clock, timer, and pattern-based time manager.",
-  "homepage": "https://github.com/reportaman/arttime"
+  "homepage": "https://github.com/poetaman/arttime"
  },
  {
   "name": "asciiMol",
@@ -2854,7 +2854,7 @@
   "bin": "bluetuith",
   "category": "Miscellaneous",
   "description": "A TUI-based bluetooth connection manager, which can interact with bluetooth adapters and devices.",
-  "homepage": "https://github.com/darkhz/bluetuith"
+  "homepage": "https://github.com/bluetuith-org/bluetuith"
  },
  {
   "name": "Caligula",
@@ -3190,7 +3190,7 @@
   "bin": "pass-cli",
   "category": "Miscellaneous",
   "description": "A TUI and CLI password manager with rclone cloud syncing support",
-  "homepage": "https://github.com/arimxyer/pass-cli"
+  "homepage": "https://github.com/reyamira/pass-cli"
  },
  {
   "name": "PesterExplorer",
@@ -3268,7 +3268,7 @@
   "cli": true,
   "category": "Miscellaneous",
   "description": "Add and edit custom colour palettes in Tableau from the command-line.",
-  "homepage": "https://github.com/ben-n93/tab-pal"
+  "homepage": "https://github.com/ben-nour/tab-pal"
  },
  {
   "name": "tcpterm",
@@ -3303,7 +3303,7 @@
   "bin": "thokr",
   "category": "Miscellaneous",
   "description": "a sleek typing tui written in rust",
-  "homepage": "https://github.com/coloradocolby/thokr"
+  "homepage": "https://github.com/jrnxf/thokr"
  },
  {
   "name": "tlock",
@@ -3345,7 +3345,7 @@
   "bin": "tui-shop",
   "category": "Miscellaneous",
   "description": "Something between a CLI and a GUI way of downloading TUIs/CLIs",
-  "homepage": "https://github.com/Gcat101/tui-shop"
+  "homepage": "https://github.com/rainbow-sh/tui-shop"
  },
  {
   "name": "tweakcc",
@@ -3380,7 +3380,7 @@
   "bin": "wb",
   "category": "Miscellaneous",
   "description": "A TUI vocabulary notebook app for Linux based devices.",
-  "homepage": "https://github.com/MertGunduz/wb"
+  "homepage": "https://github.com/mmertgunduz/wb"
  },
  {
   "name": "wego",
@@ -3672,7 +3672,7 @@
   "bin": "radiogogo",
   "category": "Multimedia",
   "description": "Go-powered CLI to surf global radio waves via a sleek TUI.",
-  "homepage": "https://github.com/Zi0P4tch0/RadioGoGo"
+  "homepage": "https://github.com/matteo-pacini/RadioGoGo"
  },
  {
   "name": "Relax-player",
@@ -3772,14 +3772,6 @@
   "category": "Multimedia",
   "description": "A terminal image viewer",
   "homepage": "https://github.com/hzeller/timg"
- },
- {
-  "name": "tizonia-openmax-il",
-  "bin": "tizonia-openmax-il",
-  "cli": true,
-  "category": "Multimedia",
-  "description": "Command-line cloud music player for Linux with support for Spotify, Google Play Music, YouTube, SoundCloud, Dirble, Plex servers and Chromecast devices",
-  "homepage": "https://github.com/tizonia/tizonia-openmax-il"
  },
  {
   "name": "tortuise",
@@ -4055,7 +4047,7 @@
   "bin": "hledger-ui",
   "category": "Productivity",
   "description": "A fast TUI for browsing double entry bookkeeping data",
-  "homepage": "https://github.com/simonmichael/hledger"
+  "homepage": "https://github.com/hledgerorg/hledger"
  },
  {
   "name": "hnjobs",
@@ -4084,7 +4076,7 @@
   "bin": "hygg",
   "category": "Productivity",
   "description": "📚 Simplifying the way you read. Minimalistic Vim-like TUI document reader.",
-  "homepage": "https://github.com/kruserr/hygg"
+  "homepage": "https://github.com/kruseio/hygg"
  },
  {
   "name": "intelli-shell",
@@ -4120,7 +4112,7 @@
   "bin": "kanban",
   "category": "Productivity",
   "description": "TUI kanban board for projects management with sprint tracking and task prioritization.",
-  "homepage": "https://github.com/fulsomenko/kanban"
+  "homepage": "https://github.com/kanban-rs/kanban"
  },
  {
   "name": "kanban-python",
@@ -4790,7 +4782,7 @@
   "bin": "Surge",
   "category": "Web",
   "description": "A blazing fast, beautiful TUI download manager built in Go.",
-  "homepage": "https://github.com/surge-downloader/surge"
+  "homepage": "https://github.com/SurgeDM/Surge"
  },
  {
   "name": "tblogs",

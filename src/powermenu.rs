@@ -105,10 +105,10 @@ impl AddForm {
     /// target is the only required field; the name defaults to the host).
     fn commit(&self) -> Option<PowerOutcome> {
         let ssh = self.ssh.trim();
-        if ssh.is_empty() {
+        let (host, port) = crate::systems::parse_target(ssh);
+        if !crate::systems::is_target(&host) {
             return None;
         }
-        let (host, port) = crate::systems::parse_target(ssh);
         let name = if self.name.trim().is_empty() {
             host.rsplit('@').next().unwrap_or(&host).to_string()
         } else {
@@ -937,5 +937,12 @@ mod tests {
         m.form_cancel();
         assert!(!m.form_open());
         assert!(m.systems_open, "cancel goes back to the Systems list");
+    }
+
+    #[test]
+    fn a_target_that_ssh_would_read_as_an_option_cannot_submit() {
+        let form = |ssh: &str| AddForm { ssh: ssh.into(), ..AddForm::default() };
+        assert_eq!(form("-oProxyCommand=true").commit(), None);
+        assert!(form("pi@my-host:2222").commit().is_some());
     }
 }
