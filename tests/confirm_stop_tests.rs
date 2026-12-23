@@ -55,14 +55,20 @@ impl Env {
         ]
     }
 
-    /// Ends by itself after 12 s: a command that should only have printed its
+    /// Ends by itself after 20 s: a command that should only have printed its
     /// help could be a server that stays.
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[])
+    }
+
+    /// [`Env::run`] with other values for some variables.
+    fn run_with(&self, args: &[&str], vars: &[(&str, &Path)]) -> Output {
         let mut c = Command::new(BIN);
         if args[0] != "service" {
             c.arg("--instance").arg(self.inst());
         }
         c.args(args).env_clear().envs(self.vars()).current_dir(self.root.join("w"));
+        c.envs(vars.iter().copied());
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run tuiui");
         let end = Instant::now() + Duration::from_secs(20);
         while child.try_wait().unwrap().is_none() {
@@ -585,4 +591,165 @@ fn removing_the_service_asks_first() {
     }
     assert!(plist.exists());
     assert!(!e.root.join("calls").exists(), "launchctl was called");
+}
+
+/// While the question is open or another command holds the seats, a seat can
+/// come up again as another process. Nobody was asked about that one.
+#[test]
+fn seat_stop_ends_only_what_was_confirmed() {
+    let e = Env::new("r");
+    e.ok(&["start"]);
+    e.ok(&["seat", "add", "seat", "--cwd", "/", "--", "sleep", "300"]);
+    e.ok(&["seat", "start", "seat"]);
+    let (stop, restart) = (["seat", "stop", "seat"], ["restart", "seat", "--", "sleep", "301"]);
+    let (yes, again) = (e.refused(&stop), e.refused(&restart));
+    let old = e.live();
+    let held = std::fs::File::open(e.root.join("home/config/tuiui/seats.lock")).unwrap();
+    held.lock().unwrap();
+    let o = std::thread::scope(|s| {
+        let stopping = s.spawn(|| e.confirm(&stop, &yes));
+        e.until("the stop was not confirmed", || e.log().contains("stop: `tuiui seat stop`"));
+        assert!(e.confirm(&restart, &again).status.success());
+        held.unlock().unwrap();
+        stopping.join().unwrap()
+    });
+    assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+    let now = e.live();
+    assert!(now.len() == 1 && now != old, "the new process stays: {old:?} -> {now:?}");
+    let seats: Value = serde_json::from_str(&e.ok(&["seat", "list", "--json"])).unwrap();
+    assert_eq!(seats[0]["enabled"], true, "nothing was stopped, so nothing is switched off: {seats}");
+}
+
+/// Nothing ends when the list cannot be had, but the seat is switched off: it
+/// must not open again later, after somebody has asked for its end.
+#[test]
+fn seat_stop_switches_the_seat_off_also_when_the_app_server_is_silent() {
+    let e = Env::new("o");
+    e.ok(&["seat", "add", "seat", "--cwd", "/", "--", "sleep", "300"]);
+    let server = std::os::unix::net::UnixListener::bind(e.inst().join("apphost.sock")).unwrap();
+    std::thread::spawn(move || server.incoming().collect::<Vec<_>>());
+    let o = e.run(&["seat", "stop", "seat"]);
+    assert_eq!(o.status.code(), Some(1), "{}", show(&o));
+    assert!(show(&o).contains("off"), "it says what it did: {}", show(&o));
+    let file = std::fs::read_to_string(e.root.join("home/config/tuiui/seats.toml")).unwrap();
+    assert!(file.contains("enabled = false"), "{file}");
+}
+
+/// `"stopped": true` is a fact, not a request that was sent.
+#[test]
+fn kill_app_says_stopped_once_the_app_is_gone() {
+    let e = Env::new("g");
+    e.ok(&["start"]);
+    // It takes no notice of the first signal.
+    e.ok(&["launch", "--name", "slow", "sh", "-c", "trap '' HUP; while :; do sleep 0.2; done"]);
+    e.until("the app has no name", || e.live().iter().any(|(n, _)| n == "slow"));
+    let pid = e.live()[0].1 as u32;
+    let o = e.refused(&["kill-app", "slow"]);
+    let o = e.confirm(&["kill-app", "slow", "--json"], &o);
+    let there = tuiui::procs::proc(pid).is_some_and(|p| !p.zombie);
+    assert!(o.status.success() && show(&o).contains("\"stopped\":true"), "{}", show(&o));
+    assert!(!there, "it said stopped, and pid {pid} still ran");
+}
+
+/// Between the yes and the restart the app may have become another process.
+#[test]
+fn restart_ends_only_the_process_that_was_confirmed() {
+    use tuiui::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq, PROTO_VERSION};
+    let e = Env::new("p");
+    let server = std::os::unix::net::UnixListener::bind(e.inst().join("apphost.sock")).unwrap();
+    // Two connections ask and two confirm; from the fifth on, the one that
+    // would restart it, the app is another process.
+    let (me, parent) = (std::process::id(), tuiui::procs::proc(std::process::id()).unwrap().ppid);
+    let restarted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = restarted.clone();
+    std::thread::spawn(move || {
+        for (n, c) in server.incoming().map_while(Result::ok).enumerate() {
+            let (seen, pid) = (seen.clone(), if n < 4 { me } else { parent });
+            std::thread::spawn(move || {
+                let mut w = c.try_clone().unwrap();
+                let mut r = std::io::BufReader::new(c);
+                let _ = send(&mut w, &HostEvt::Roster { apps: vec![], proto: PROTO_VERSION, build: None });
+                while let Ok(Some(req)) = recv::<HostReq, _>(&mut r) {
+                    let answer = match req {
+                        HostReq::ListApps => HostEvt::AppList {
+                            apps: vec![AppListEntry {
+                                app: 1,
+                                cmd: "sleep".into(),
+                                args: vec![],
+                                pid: Some(pid),
+                                cols: 80,
+                                rows: 24,
+                                age_secs: 1,
+                                alive: true,
+                                meta: vec![],
+                                title: None,
+                                cwd: None,
+                            }],
+                        },
+                        HostReq::Respawn { req_id, app, .. } => {
+                            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                            HostEvt::Respawned { req_id, app, pid: Some(pid) }
+                        }
+                        _ => continue,
+                    };
+                    let _ = send(&mut w, &answer);
+                }
+            });
+        }
+    });
+    let o = e.run(&["restart", "1"]);
+    assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+    let o = e.confirm(&["restart", "1"], &o);
+    assert!(!restarted.load(std::sync::atomic::Ordering::SeqCst), "it restarted a process nobody was asked about: {}", show(&o));
+    assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+}
+
+/// The service may have been installed from a shell with another runtime
+/// folder. Its app server is the one that ends, so its sessions are listed.
+#[test]
+fn removing_the_service_asks_about_the_app_server_it_runs() {
+    let e = Env::new("v");
+    e.ok(&["start"]);
+    e.launch("one");
+    let elsewhere = e.root.join("other");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let vars = [("XDG_RUNTIME_DIR", elsewhere.as_path()), ("TMPDIR", elsewhere.as_path())];
+    let env: Vec<(String, String)> =
+        e.vars().into_iter().filter(|(k, _)| ["USER", "XDG_RUNTIME_DIR"].contains(k)).map(|(k, v)| (k.to_string(), v)).collect();
+    let mac = cfg!(target_os = "macos");
+    let (file, text) = if mac {
+        ("home/Library/LaunchAgents/co.uk.janlabs.tuiui-apphost.plist", tuiui::service::launchd_plist("co.uk.janlabs.tuiui-apphost", BIN, &env))
+    } else {
+        ("home/config/systemd/user/tuiui-apphost.service", tuiui::service::systemd_unit(BIN, &env))
+    };
+    let file = e.root.join(file);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    // Which process the unit runs, as systemd says it.
+    let says = |pid: u32| {
+        let p = e.root.join("bin/systemctl");
+        let text = format!("#!/bin/sh\necho \"systemctl $*\" >> '{}'\ncase \"$*\" in *MainPID*) echo MainPID={pid};; esac\n", e.root.join("calls").display());
+        std::fs::write(p, text).unwrap();
+    };
+    let calls = || std::fs::read_to_string(e.root.join("calls")).unwrap_or_default();
+    let ended = || calls().contains("disable") || calls().contains("bootout");
+    says(e.servers()[1].unwrap() as u32);
+    let o = e.run_with(&["service", "uninstall"], &vars);
+    assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+    assert!(show(&o).contains("  one  ") && show(&o).contains(&e.inst().display().to_string()), "{}", show(&o));
+    assert!(!ended() && file.exists(), "{}", calls());
+    if !mac {
+        // It runs something that is no app server this command can reach.
+        says(std::process::id());
+        let o = e.run_with(&["service", "uninstall"], &vars);
+        assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+        assert!(show(&o).contains("cannot be listed"), "{}", show(&o));
+        assert!(!ended() && file.exists(), "{}", calls());
+        // Nothing runs, so nothing would end.
+        says(0);
+    }
+    let all = if mac { confirmed(&["service", "uninstall"], &code(&o).unwrap()) } else { vec!["service".into(), "uninstall".into()] };
+    let o = e.run_with(&all.iter().map(String::as_str).collect::<Vec<_>>(), &vars);
+    assert!(o.status.success() && ended() && !file.exists(), "{}\n{}", show(&o), calls());
 }

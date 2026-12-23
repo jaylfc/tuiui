@@ -867,6 +867,21 @@ mod tests {
     }
 
     #[test]
+    fn cancel_is_never_the_other_button_on_a_narrow_screen() {
+        for w in 16..90 {
+            for (what, d, (no, yes)) in [
+                ("power", dialog_rect(w, 30), dialog_buttons(w, 30)),
+                ("forget", forget_dialog_rect(w, 30), forget_buttons(w, 30)),
+                ("form", form_rect(w, 30), form_buttons(w, 30)),
+                ("link", link_dialog_rect(w, 30), link_buttons(w, 30)),
+            ] {
+                assert!(no.x + no.w <= yes.x, "{what}, {w} columns: {no:?} {yes:?}");
+                assert!(no.x > d.x && yes.x + yes.w < d.x + d.w && no.w >= 6, "{what}, {w} columns: {no:?} {yes:?} in {d:?}");
+            }
+        }
+    }
+
+    #[test]
     fn toggle_opens_and_closes() {
         let mut m = PowerMenu::new();
         assert!(!m.is_open());

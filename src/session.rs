@@ -6531,12 +6531,25 @@ mod tests {
         }
     }
 
+    /// The question names the apps of the server that is gone.
+    #[test]
+    fn another_app_server_closes_the_restart_question() {
+        let mut core = SessionCore::new(100, 30, Config::default());
+        core.open_compat_dialog();
+        core.set_apphost(Box::new(LocalAppHost::new()));
+        assert!(!core.compat_dialog_open());
+        core.shutdown();
+    }
+
     /// Whoever runs these tests has settings and a desktop of their own.
     #[test]
     fn unit_tests_do_not_write_into_the_real_settings_or_desktop() {
         let tmp = std::env::temp_dir();
         let config = Config::path().unwrap();
         assert!(config.starts_with(&tmp), "{config:?}");
+        // Made for this run, by this run: nobody else's files are in it.
+        let dir = config.parent().unwrap().metadata().unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&dir.permissions()) & 0o777, 0o700);
         assert_ne!(reopen_hint_path().parent(), Some(crate::protocol::socket_dir().as_path()));
     }
 
