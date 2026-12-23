@@ -47,7 +47,7 @@ try:
     print("-- plain names, as before"); case("plain-1.2_Übung", [], False, True); case("x[1].png", [], False, True)
     print("-- pattern characters with a backslash before them, next to files the bare pattern also matches")
     # name -> neighbours that a pattern would match too; "neighbour" must neither arrive nor be written
-    near = {"a*": ["abc"], "q?": ["qx"], "x[1] y": ["x1 y"], "x[1].png": ["x1.png"], "a\\b": ["ab"], "a\\*c": ["a\\xc", "axc"], "[ab]": ["a", "b"], "z[!a]*": ["zbc"], "it's [1]*": ["it's 1x"]}
+    near = {"a*": ["abc"], "q?": ["qx"], "x[1] y": ["x1 y"], "x[1].png": ["x1.png"], "a\\b": ["ab"], "a\\*c": ["a\\xc", "axc"], "[ab]": ["a", "b"], "z[!a]*": ["zbc"], "it's [1]*": ["it's 1x"], "{a,b}": ["a", "b"], "k[1]": ["k1"]}
     esc = lambda t: "".join("\\" + c if c in "*?[]\\" else c for c in t)
     plain = lambda t: all(c.isalnum() or c in "/._-+,@%=:~#[]" for c in t)
     if has_s:
@@ -56,13 +56,13 @@ try:
         rc, e = scp("-s", "-r", "--", f"box:{w}/src/a*", f"{w}/dst/")
         check(f"control: without the backslash the neighbour comes too: {sorted(os.listdir(w + '/dst'))} rc={rc}", "abc" in os.listdir(w + "/dst"), e)
     for name, others in near.items():
-        for way in ("from there", "between two", "folder from there", "to there"):
-            n += 1; w = f"{d}/w{n}"; os.makedirs(w + "/src"); os.makedirs(w + "/dst"); how = [] if plain(name) and not (way == "to there" and "[" in name) else ["-s"]
+        for way in ("from there", "between two", "folder from there", "to there", "to there between two"):
+            n += 1; w = f"{d}/w{n}"; os.makedirs(w + "/src"); os.makedirs(w + "/dst"); how = [] if plain(name) and not (way.startswith("to there") and "[" in name) else ["-s"]
             isdir = way == "folder from there"
-            if way == "to there":
+            if way.startswith("to there"):
                 open(f"{w}/src/p", "w").write("data")
                 for o in [name] + others: os.makedirs(f"{w}/{o}")
-                rc, e = scp(*how, "-r", "--", f"{w}/src/p", f"box:{w}/{name}/")
+                rc, e = scp(*how, *(["-3"] if "between" in way else []), "-r", "--", ("box:" if "between" in way else "") + f"{w}/src/p", f"box:{w}/{name}/")
                 right = os.path.isfile(f"{w}/{name}/p"); wrong = [o for o in others if os.listdir(f"{w}/{o}")]
             else:
                 for o in [name] + others:
