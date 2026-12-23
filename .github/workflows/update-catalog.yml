@@ -2,8 +2,8 @@ name: Catalog check
 
 # Checks awesome-tuis weekly for newly-added TUIs, and asks the package
 # registries about every app of the store (scripts/store_audit.py). Both lists
-# go into the summary of the run, for a maintainer to read. It never commits:
-# updates stay under human control.
+# go into the summary of the run and its log, for a maintainer to read. It never
+# commits: updates stay under human control.
 
 on:
   schedule:
@@ -34,7 +34,7 @@ jobs:
           COUNT="$(python3 scripts/new_apps_report.py new_apps.md)"
           echo "New apps detected: $COUNT"
           if [ "$COUNT" -gt 0 ]; then
-            cat new_apps.md >> "$GITHUB_STEP_SUMMARY"
+            tee -a "$GITHUB_STEP_SUMMARY" < new_apps.md
           else
             echo "No new apps in awesome-tuis." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -51,4 +51,4 @@ jobs:
         run: |
           python3 scripts/store_audit.py audit.md
           # A summary holds 1 MiB.
-          head -c 1000000 audit.md >> "$GITHUB_STEP_SUMMARY"
+          head -c 1000000 audit.md | tee -a "$GITHUB_STEP_SUMMARY"
