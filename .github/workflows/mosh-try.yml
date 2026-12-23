@@ -25,4 +25,5 @@ jobs:
         run: brew install mosh
       - if: matrix.udp != 'open'
         run: sudo iptables -I INPUT -p udp --dport 60000:61000 -j ${{ matrix.udp }}
-      - run: python3 scripts/try/mosh_lines.py ${{ matrix.udp != 'open' && 'blocked' || '' }}
+      - env: { TERM: xterm-256color }
+        run: python3 scripts/try/mosh_lines.py ${{ matrix.udp != 'open' && 'blocked' || '' }}
