@@ -35,6 +35,14 @@ pub struct Install {
     /// The program is the right one if its real path (links followed) contains
     /// one of these. It is never run to find out.
     pub proof: Vec<String>,
+    /// For a program that is a script the installer wrote: it is also the right
+    /// one if it is a script and has this text in it.
+    #[serde(default)]
+    pub starts: Option<String>,
+    /// The vendor's installer ends with a sign-in, which nobody can do while it
+    /// runs unattended: its failure says nothing if the program is there.
+    #[serde(default)]
+    pub signs_in: bool,
     pub source: Source,
     /// The lowest Node.js version (major, minor) the package names.
     #[serde(default)]
@@ -96,9 +104,17 @@ impl Install {
 
     fn proves(&self, path: &Path) -> bool {
         let Ok(real) = std::fs::canonicalize(path) else { return false };
-        let real = real.to_string_lossy();
-        self.proof.iter().any(|p| real.contains(p.as_str()))
+        let name = real.to_string_lossy();
+        self.proof.iter().any(|p| name.contains(p.as_str())) || self.starts.as_ref().is_some_and(|s| script_has(&real, s))
     }
+}
+
+/// Whether the file is a script with `text` in its first 64 KiB.
+fn script_has(path: &Path, text: &str) -> bool {
+    use std::io::Read;
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut start));
+    read.is_ok() && start.starts_with(b"#!") && start.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
 #[cfg(test)]

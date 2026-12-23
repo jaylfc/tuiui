@@ -160,3 +160,48 @@ ln -s "$d/codex.js" "$HOME/.local/bin/codex""#,
     assert_eq!(end["path"], h.0.join(".local/bin/codex").to_str().unwrap());
     assert!(first.status.success());
 }
+
+/// Hermes' command is a small script of its own at a place that proves
+/// nothing; it names the package it starts.
+#[test]
+fn a_command_that_is_a_script_is_known_by_what_it_starts() {
+    let h = Home::new("script");
+    h.program(".local/bin/hermes", "touch \"$HOME/was-run\"; echo 9.9.9");
+    assert!(app(&h.list(&[]), "hermes")["installed"].is_null());
+    assert!(!h.0.join("was-run").exists());
+    h.program(".local/bin/hermes", ": 'from hermes_cli.main import main'; printf 'Hermes 1.0.8.\\nRun it\\n'");
+    let l = h.list(&[]);
+    assert_eq!(app(&l, "hermes")["installed"], true);
+    assert_eq!(app(&l, "hermes")["version"], "1.0.8");
+}
+
+/// Devin's installer ends with a sign-in, which nobody can do here: installed
+/// all the same. Any other installer that fails has failed.
+#[test]
+fn a_sign_in_at_the_end_of_an_installer_is_not_a_failure() {
+    let h = Home::new("sign-in");
+    for tool in ["mkdir", "ln", "chmod", "bash", "cat"] {
+        let real = ["/bin", "/usr/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.exists()).unwrap();
+        std::os::unix::fs::symlink(real, h.0.join("bin").join(tool)).unwrap();
+    }
+    // A stand-in for curl: the "installer" is the file `vendor`.
+    h.program("bin/curl", "while [ \"$1\" != -o ]; do shift; done; cat \"$HOME/vendor\" > \"$2\"");
+    std::fs::write(h.0.join("vendor"), "echo Error: no network; exit 1\n").unwrap();
+    let (e, code) = h.install("devin");
+    assert_eq!((e["error"]["code"].as_str(), code), (Some("command_failed"), 1), "{e}");
+
+    let puts = |at: &str| {
+        format!(
+            "d=\"$HOME/{at}\"; mkdir -p \"$d\"; printf '#!/bin/sh\\necho 1.2.3\\n' > \"$d/prog\"; chmod +x \"$d/prog\"; mkdir -p \"$HOME/.local/bin\"\n"
+        )
+    };
+    let devin = puts(".local/share/devin/cli/_versions/1") + "ln -s \"$d/prog\" \"$HOME/.local/bin/devin\"; echo Error: Login canceled; exit 1\n";
+    std::fs::write(h.0.join("vendor"), devin).unwrap();
+    let (e, code) = h.install("devin");
+    assert_eq!((e["result"].as_str(), e["version"].as_str(), code), (Some("installed"), Some("1.2.3"), 0), "{e}");
+
+    let amp = puts(".amp/bin") + "ln -s \"$d/prog\" \"$HOME/.local/bin/amp\"; exit 1\n";
+    std::fs::write(h.0.join("vendor"), amp).unwrap();
+    let (e, code) = h.install("amp-code");
+    assert_eq!((e["error"]["code"].as_str(), code), (Some("command_failed"), 1), "{e}");
+}

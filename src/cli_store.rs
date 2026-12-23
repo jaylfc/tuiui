@@ -48,14 +48,14 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
     }
 }
 
-/// The version a proven program names. Only a proven one is ever run.
+/// The version a proven program names. Only a proven one is ever run. The first
+/// start after an install can take seconds.
 fn version(path: &std::path::Path) -> Option<String> {
-    let out = tuiui::system::run_capped(path.to_str()?, &["--version"], 5)?;
-    tuiui::installrun::plain(&out)
-        .split_whitespace()
-        .map(|w| w.trim_start_matches('v').trim_end_matches([',', ')', '.']))
+    let out = tuiui::system::run_capped(path.to_str()?, &["--version"], 10)?;
+    out.split_whitespace()
+        .map(installrun::plain)
+        .map(|w| w.trim_start_matches('v').trim_end_matches([',', ')', '.']).to_string())
         .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.') && w.len() <= 40)
-        .map(str::to_string)
 }
 
 fn row(app: &Install, dirs: &[PathBuf]) -> Value {
@@ -213,10 +213,18 @@ fn try_install(id: &str, as_json: bool) -> Ended {
         Ok(()) => {}
         Err(Stopped::Timeout) => return Err(("timeout", format!("not done after {} minutes", installrun::LIMIT.as_secs() / 60))),
         Err(Stopped::Gone) => return Err(("command_failed", "ended, because the caller went away or asked for it".into())),
-        Err(Stopped::Failed(text)) => return Err(("command_failed", text)),
+        // It was not there before, so this run has put it there.
+        Err(Stopped::Failed(text)) => {
+            return match app.find() {
+                Found::Proven(path) if app.signs_in && version(&path).is_some() => Ok(("installed", path)),
+                _ => Err(("command_failed", text)),
+            };
+        }
     }
+    let name = &app.programs[0];
     match app.find() {
         Found::Proven(path) => Ok(("installed", path)),
-        _ => Err(("not_found_after", format!("the installer ended well, but {} is not where it should be", app.programs[0]))),
+        Found::Unproven(path) => Err(("not_found_after", format!("the installer ended well, but {} does not look like {}", path.display(), app.name))),
+        Found::No => Err(("not_found_after", format!("the installer ended well, but {name} is not where it should be"))),
     }
 }
