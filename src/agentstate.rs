@@ -29,7 +29,7 @@ pub enum State {
 
 impl State {
     /// The lowercase string `tuiui ps --json` prints.
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             State::Working => "working",
             State::Idle => "idle",

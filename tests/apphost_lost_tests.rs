@@ -3,6 +3,8 @@
 //! ran and takes launches again, without being restarted. Runs the real binary
 //! in a private instance; the only processes signalled are that instance's own.
 
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -43,7 +45,7 @@ impl Root {
     }
 
     fn ok(&self, args: &[&str]) {
-        let o = self.run(args);
+        let o = common::stop(args, |a| self.run(a));
         assert!(o.status.success(), "{args:?} failed: {o:?}\n{}", self.log());
     }
 
@@ -102,7 +104,7 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
     }
 }
 
@@ -158,7 +160,7 @@ fn nothing_comes_back_after_a_kill() {
     r.seat("one");
     r.ok(&["start"]);
     r.kill_app_server();
-    let _ = r.run(&["kill"]);
+    let _ = common::stop(&["kill"], |a| r.run(a));
     std::thread::sleep(Duration::from_secs(9));
     assert_eq!(r.runs("one"), 1, "{}", r.log());
     for sock in ["daemon.sock", "apphost.sock"] {

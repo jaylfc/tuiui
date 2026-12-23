@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use tuiui::installrun::{self, Event, Stopped, Work};
 use tuiui::installs::{self, Found, Install};
 
-const USAGE: &str = "usage: tuiui store list [--json] [--category NAME] [--allow-root]
-       tuiui store install <id> [--json] [--allow-root]";
+const USAGE: &str = tuiui::clihelp::STORE_USAGE;
 
 /// How long an unread event may wait before the caller counts as gone.
 const UNREAD: Duration = Duration::from_secs(30);
