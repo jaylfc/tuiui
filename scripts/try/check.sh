@@ -110,7 +110,8 @@ if [ ! -d $STATE ]; then
         if [ "$new" != "$host" ] && running "$new"; then ok "$U: a new app server ($new)"; else bad "$U: no new app server ($host, $new)"; fi
         is "$U: it runs the new program" "$(readlink "/proc/$new/exe")" "/home/$U/.local/bin/tuiui"
         running "$pid" && bad "$U: the old app outlived its server" || ok "$U: the restart ended the old app"
-        yes_ "$U: $SEATS starts" as "systemctl --user start $SEATS"
+        # It may have run already (then a plain start does nothing); tuiui also uses restart.
+        yes_ "$U: $SEATS runs again" as "systemctl --user restart $SEATS"
         within 15 test -s /home/$U/seat.pid
         if running "$(app_pid seat)"; then ok "$U: the seat runs"; else bad "$U: the seat does not run"; fi
     done
