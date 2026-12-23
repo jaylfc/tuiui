@@ -187,8 +187,9 @@ Widgets and panels:
 - `LogsUp/Down`, `LogsPageUp/PageDown`, `LogsCopy`, `LogsRefresh`,
   `LogsClose`: the Logs viewer.
 - `ConfirmCloseYes`, `ConfirmCloseNo`: the close-window dialog's keyboard
-  answers. `ConfirmCloseYes` is Detach (the window is minimized, the app
-  keeps running); Kill has no message and is a click on the dialog's button.
+  answers. `ConfirmCloseYes` carries out the selected button: Detach at first
+  (the window is minimized, the app keeps running), but Kill ends the app when
+  that is selected. `ConfirmCloseNo` cancels.
 - `LaunchWarnYes`, `LaunchWarnNo`: launch or cancel an entry behind a warning.
 - `PowerFormChar(char)`, `PowerFormBackspace`, `PowerFormNext/Prev`,
   `PowerFormLeft/Right`, `PowerFormCommit`, `PowerFormCancel`: the Systems

@@ -1655,7 +1655,8 @@ impl SessionCore {
         let (keep_c, restart_c) =
             if self.compat_yes { ((t.text, t.active_bg), t.picked_button()) } else { (t.picked_button(), (t.close_fg, t.active_bg)) };
         buf.write_str(keep.x - d.x, keep.y - d.y, &keep_s, keep_c.0, keep_c.1);
-        let restart_s = format!("{:^width$}", "Restart app server", width = restart.w as usize);
+        let restart_l = if restart.w < 20 { "Restart" } else { "Restart app server" };
+        let restart_s = format!("{:^width$}", restart_l, width = restart.w as usize);
         buf.write_str(restart.x - d.x, restart.y - d.y, &restart_s, restart_c.0, restart_c.1);
         vec![crate::compositor::Layer { z: 6500, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None }]
     }
@@ -6059,13 +6060,16 @@ const Ui_SETTINGS_UPDATES: u8 = 1;
 
 /// Path of the reopen-hint file (per-user socket dir, so it's reload-scoped).
 fn reopen_hint_path() -> std::path::PathBuf {
-    crate::protocol::socket_dir().join("reopen-hint")
+    // A unit test must not write into the desktop of whoever runs it.
+    let dir = if cfg!(test) { Config::path().unwrap().with_file_name("run") } else { crate::protocol::socket_dir() };
+    dir.join("reopen-hint")
 }
 
 /// Persist a one-shot UI reopen hint for the next frontend start.
 fn write_reopen_hint(code: u8) {
-    let _ = std::fs::create_dir_all(crate::protocol::socket_dir());
-    let _ = std::fs::write(reopen_hint_path(), [code]);
+    let path = reopen_hint_path();
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(path, [code]);
 }
 
 /// Read and consume the reopen hint (deleted after reading).
@@ -6250,8 +6254,10 @@ fn compat_dialog_rect(w: i32, h: i32) -> Rect {
 fn compat_dialog_buttons(w: i32, h: i32) -> (Rect, Rect) {
     let d = compat_dialog_rect(w, h);
     let by = d.y + d.h - 2;
-    let keep = Rect::new(d.x + 2, by, 16, 1);
-    let restart_w = 24;
+    // In a dialog narrower than 46 columns they are shorter, so that a
+    // click on one is never one on the other.
+    let (keep_w, restart_w) = if d.w >= 46 { (16, 24) } else { (11, 9) };
+    let keep = Rect::new(d.x + 2, by, keep_w, 1);
     let restart = Rect::new(d.x + d.w - 2 - restart_w, by, restart_w, 1);
     (keep, restart)
 }
@@ -6454,6 +6460,27 @@ mod tests {
                 assert!(crate::apphost::proto::PROTO_VERSION >= crate::apphost::proto::MIN_COMPAT);
             }
         }
+    }
+
+    #[test]
+    fn keep_apps_never_restarts_the_app_server_on_a_narrow_screen() {
+        for w in 20..120 {
+            let (keep, restart) = compat_dialog_buttons(w, 30);
+            for x in keep.x..keep.x + keep.w {
+                assert!(!restart.contains(Point::new(x, keep.y)), "{w} columns: {keep:?} {restart:?}");
+            }
+            let d = compat_dialog_rect(w, 30);
+            assert!(keep.x > d.x && restart.x + restart.w < d.x + d.w, "{w} columns: {keep:?} {restart:?} in {d:?}");
+        }
+    }
+
+    /// Whoever runs these tests has settings and a desktop of their own.
+    #[test]
+    fn unit_tests_do_not_write_into_the_real_settings_or_desktop() {
+        let tmp = std::env::temp_dir();
+        let config = Config::path().unwrap();
+        assert!(config.starts_with(&tmp), "{config:?}");
+        assert_ne!(reopen_hint_path().parent(), Some(crate::protocol::socket_dir().as_path()));
     }
 
     #[test]

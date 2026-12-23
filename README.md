@@ -300,7 +300,7 @@ The code is only for this list. If it changes, tuiui asks again.
 
 The code fits these sessions only: when one starts or ends in between, tuiui
 refuses again and shows the new list. For scripts, `--json` gives the same as one
-line of JSON:
+line of JSON (not for `service`, which has no `--json`):
 
 ```bash
 code=$(tuiui kill-app work --json | jq -r '.confirm // empty')    # .sessions lists what would end

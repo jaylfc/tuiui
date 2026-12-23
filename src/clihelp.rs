@@ -84,8 +84,10 @@ pub fn wants_help(name: &str, rest: &[String]) -> bool {
         }
         "send" => {
             let own: Vec<&String> = rest.iter().take_while(|a| *a != "--").collect();
-            // The app, then the first word of the text.
-            let text = own.iter().enumerate().filter(|(_, a)| !a.starts_with('-')).nth(1).map_or(own.len(), |(i, _)| i);
+            // What follows the app and is no option of `send` is the text.
+            let app = own.iter().position(|a| !a.starts_with('-')).unwrap_or(own.len());
+            let option = |a: &str| is_help(a) || matches!(a, "--enter" | "--keys" | "--json");
+            let text = (app + 1..own.len()).find(|&i| !option(own[i])).unwrap_or(own.len());
             own.iter().any(|a| *a == "--help") || own[..text].iter().any(|a| *a == "-h")
         }
         _ => own(rest),
@@ -170,7 +172,7 @@ mod tests {
         for line in [
             "launch claude --help", "launch --max claude -h", "launch --cwd /x -- claude --help", "launch -- --help",
             "restart one -- claude --help", "seat add one -- claude --help", "seat add one --cwd /x claude -h",
-            "send one -- --help", "send one ls -h", "msg {\"SendText\":\"--help\"}",
+            "send one -- --help", "send one ls -h", "send one -n -h", "send --enter one -n -h", "send one --enter -n -h", "msg {\"SendText\":\"--help\"}",
         ] {
             assert!(!asks(line), "{line}");
         }

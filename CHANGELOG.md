@@ -15,12 +15,12 @@ Upgrade notes:
 - **Until you have updated,** do not run `tuiui kill --help` or `tuiui reload --help`: 0.4.0 and older carry the command out. `tuiui --help` is safe.
 - **If a script or an agent of yours ends apps,** read "Breaking" below.
 - Roll back by reinstalling 0.4.0 over the binary you run (`command -v tuiui`), then `tuiui reload`. Nothing is stored that 0.4.0 cannot read. The commands act without a question again then.
-- **Tested for this release:** the automatic tests on Linux and macOS, among them every command with `--help`, with an unknown flag and with a word too many, next to a running app that had to stay. **Not tested:** `tuiui service uninstall` with a really installed service, and the question on screen in every terminal program.
+- **Tested for this release:** the automatic tests on Linux and macOS, among them every command with `--help`, with an unknown flag and with a word too many, next to a running app that had to stay. **Known gap:** `tuiui service uninstall` asks about the app server of the folder your shell uses (`XDG_RUNTIME_DIR`). If the service was installed with another one, it ends that app server without a question. **Not tested:** `tuiui service uninstall` with a really installed service, and the question on screen in every terminal program.
 
 ### Breaking
 - **Scripts have to confirm a stop.** `tuiui kill`, `kill-app`, `restart` and `seat stop` no longer end a running app at once when nobody can be asked: without a terminal, or inside a tuiui window. Nothing is stopped then and the exit code is 6. The same goes for `tuiui service uninstall`, and on macOS `tuiui service install`, when that would end the app server.
   - **What to do:** ask first with `--json`, look at `sessions`, then pass on the code: `code=$(tuiui kill-app work --json | jq -r '.confirm // empty')`, then `[ -z "$code" ] || tuiui kill-app --confirm "$code" work`. An empty code means that nothing was running. `--confirm` goes right after the command. The code fits only the sessions that were listed, so it cannot be written into a script once and for all.
-  - **No question** where nothing would end: no app runs, `kill-app all` (it only clears away apps that have ended), `tuiui reload`.
+  - **No question** where nothing would end: `kill-app`, `restart` or `seat stop` when that app does not run, `kill-app all` (it only clears away apps that have ended), `tuiui reload`. `tuiui kill` also asks when no app runs, because it ends the app server.
 - **Unknown flags and extra words are refused** with exit code 2, by every command. Many ignored them before, so `tuiui reload now` reloaded.
 - **`tuiui msg` no longer passes on** `Shutdown`, `ConfirmCloseYes`, `ActivityKill` and `ActivityConfirmKill`, which end apps or answer a question on somebody's screen. Use `tuiui kill` or `tuiui kill-app`.
 
