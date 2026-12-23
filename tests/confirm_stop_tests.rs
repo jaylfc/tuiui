@@ -541,6 +541,39 @@ fn a_confirmed_kill_is_done_when_it_returns() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+/// The process that opened the socket is gone and its child serves on, so the
+/// system names one that nobody can look up. Without a note for it the server
+/// refuses the stop.
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_does_not_say_stopped_while_a_server_it_cannot_name_answers() {
+    let e = Env::new("nn");
+    let sock = e.inst().join("apphost.sock");
+    let serve = "import os, socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(16)
+pid = os.fork()
+if pid:
+    print(pid, flush=True); os._exit(0)
+os.close(1); os.close(2)
+while True:
+    c, _ = s.accept(); c.settimeout(0.2)
+    try:
+        while c.recv(4096): pass
+    except OSError: pass
+    c.close()";
+    let o = Command::new("python3").args(["-c", serve]).arg(&sock).output().expect("python3");
+    let server: i32 = String::from_utf8_lossy(&o.stdout).trim().parse().expect("its pid");
+    let asked = e.refused(&["kill"]);
+    let text = e.confirm(&["kill"], &asked);
+    let json = e.confirm(&["kill", "--json"], &asked);
+    // SAFETY: the child that this test started, still running or not yet reused.
+    unsafe { libc::kill(server, libc::SIGKILL) };
+    let said = String::from_utf8_lossy(&text.stderr);
+    assert!(text.status.code() == Some(1) && said.contains("the app server still answers"), "{}", show(&text));
+    let v: Value = serde_json::from_slice(&json.stdout).expect("json");
+    assert!(json.status.code() == Some(1) && v["stopped"] == false && v["answering"] == serde_json::json!(["the app server"]), "{}", show(&json));
+}
+
 /// Whether these tests run inside a tuiui app: then nobody is asked `[y/N]`.
 fn inside_tuiui() -> bool {
     let mut at = tuiui::procs::proc(std::process::id());
