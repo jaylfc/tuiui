@@ -6059,8 +6059,7 @@ fn update_script(branch: &str, instance: Option<&std::path::Path>) -> String {
     // update is visible in the log the user pastes — the install runs in a
     // window whose output is otherwise lost.
     let log = "\"$HOME/tuiui-debug.log\"";
-    // A log that this window creates is for its owner only, as `dbg_log` does it.
-    let private = format!("(umask 077; : >> {log})");
+    let private = open_log_step(log);
     // Each message is quoted whole: a path in it must never reach the shell.
     let say = |m: String| format!("echo {} >> {log}", crate::systems::sh_quote(&m));
     let installing = say(format!("update: install -> {exe_dir}"));
@@ -6092,6 +6091,12 @@ if cargo install --git {repo} --branch {branch}{root_flag} --force; then \
 else echo \"update: FAILED (cargo branch {branch})\" >> {log}; echo 'Update failed — tuiui not reloaded.'; exec \"$SHELL\"; fi",
         )
     }
+}
+
+/// A log that the update window creates is for its owner only and begins as
+/// `dbg_log` begins it, or the reload at the end of the update empties it.
+fn open_log_step(log: &str) -> String {
+    format!("(umask 077; [ -s {log} ] || echo '{}' >> {log})", crate::DBG_LOG_HEADER)
 }
 
 /// The ` --root <dir>` flag that steers `cargo install` to the running
@@ -6659,12 +6664,29 @@ mod tests {
             let quoted = crate::systems::sh_quote(&dir.to_string_lossy());
             assert!(script.contains(&format!("/tuiui' --instance {quoted} reload")), "{script}");
             // Inside double quotes the shell would run the $(...).
-            assert!(script.contains("(umask 077; : >> \"$HOME/tuiui-debug.log\"); "), "{script}");
+            assert!(script.contains(&format!("{}; ", open_log_step("\"$HOME/tuiui-debug.log\""))), "{script}");
             assert!(!script.contains("echo \"update: install.sh ok") && !script.contains("echo \"update: cargo ok"), "{script}");
             // Parse only (-n): nothing in the script runs.
             let o = std::process::Command::new("sh").args(["-n", "-c", &script]).output().unwrap();
             assert!(o.status.success(), "{branch}: {o:?}\n{script}");
         }
+    }
+
+    #[test]
+    fn the_update_window_begins_a_new_log_with_the_header_and_leaves_another_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("tuiui-uplog-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let step = || {
+            let o = std::process::Command::new("sh").args(["-c", &open_log_step("\"$L\"")]).env("L", &path).output().unwrap();
+            assert!(o.status.success(), "{o:?}");
+            std::fs::read_to_string(&path).unwrap()
+        };
+        let header = format!("{}\n", crate::DBG_LOG_HEADER);
+        assert_eq!(step(), header);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(step(), header, "once");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A reload that fails (say the installed build is too old to know
