@@ -9,6 +9,7 @@ use alacritty_terminal::vte::ansi::{Color as AColor, NamedColor, Processor, StdS
 use alacritty_terminal::Term;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{Read, Write};
+use crate::apphost::wake::Wakers;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -154,6 +155,30 @@ impl EventListener for PtyResponder {
     }
 }
 
+/// Wake `wakers` when the child `pid` has exited. The end of its output does not
+/// tell: another program may hold the terminal open. This only waits, the exit
+/// code stays for [`AppInstance::is_alive`] to collect.
+fn wake_at_exit(pid: u32, wakers: Wakers) {
+    let wait = move || {
+        loop {
+            // SAFETY: `info` is a valid siginfo_t to write to, and unused.
+            let done = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            // Any other error: it was collected already, which is an exit too.
+            if done == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        wakers.wake_all();
+    };
+    // Without the thread the exit is still seen, up to a second later.
+    if let Err(e) = std::thread::Builder::new().name("exit".into()).stack_size(64 * 1024).spawn(wait) {
+        crate::dbg_log(&format!("ptyhost: no thread to wait for pid {pid}: {e}"));
+    }
+}
+
 /// Says whether anything that a frame shows has changed since a look at it.
 ///
 /// Each change stores a number never used before in this process, so a new
@@ -162,22 +187,27 @@ impl EventListener for PtyResponder {
 /// copies reads [`get`](Self::get) BEFORE the copy. A change in between is then
 /// at worst copied twice, never missed.
 #[derive(Clone)]
-struct ChangeStamp(Arc<AtomicU64>);
+struct ChangeStamp {
+    number: Arc<AtomicU64>,
+    /// The connection threads to wake after each change.
+    wakers: Wakers,
+}
 
 impl ChangeStamp {
-    fn new() -> ChangeStamp {
-        let stamp = ChangeStamp(Arc::new(AtomicU64::new(0)));
+    fn new(wakers: Wakers) -> ChangeStamp {
+        let stamp = ChangeStamp { number: Arc::new(AtomicU64::new(0)), wakers };
         stamp.mark();
         stamp
     }
 
     fn mark(&self) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.0.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+        self.number.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+        self.wakers.wake_all();
     }
 
     fn get(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.number.load(Ordering::Acquire)
     }
 }
 
@@ -271,6 +301,18 @@ impl AppInstance {
         rows: i32,
         cwd: Option<&std::path::Path>,
     ) -> std::io::Result<AppInstance> {
+        AppInstance::spawn_waking(cmd, args, cols, rows, cwd, Wakers::default())
+    }
+
+    /// Like [`spawn`](Self::spawn); every change to the app also wakes `wakers`.
+    pub fn spawn_waking(
+        cmd: &str,
+        args: &[String],
+        cols: i32,
+        rows: i32,
+        cwd: Option<&std::path::Path>,
+        wakers: Wakers,
+    ) -> std::io::Result<AppInstance> {
         let (cols, rows) = (cols.max(1) as u16, rows.max(1) as u16);
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -350,8 +392,11 @@ impl AppInstance {
         let tclone = term.clone();
         let gclone = graphics.clone();
         let wclone = writer.clone();
-        let changes = ChangeStamp::new();
+        let changes = ChangeStamp::new(wakers);
         let changed = changes.clone();
+        if let Some(pid) = child.process_id() {
+            wake_at_exit(pid, changes.wakers.clone());
+        }
         std::thread::spawn(move || {
             let mut parser = Processor::<StdSyncHandler>::new();
             let mut tap = crate::kittygfx::GraphicsTap::new();

@@ -1,4 +1,5 @@
 use crate::apphost::proto::InputOutcome;
+use crate::apphost::wake::Wakers;
 use crate::apphost::AppHost;
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
@@ -50,11 +51,19 @@ pub struct LocalAppHost {
     /// Apps whose dropped input is in the log already (once per app).
     full_logged: HashSet<AppId>,
     next: u64,
+    /// The connection threads that wait for a change to any app.
+    wakers: Wakers,
+    /// How long a connection thread waits at most before it looks at the apps
+    /// without having been woken. Only a safety net; tests make it very long.
+    pub(crate) look_anyway: std::time::Duration,
+    /// How often a connection thread looked at the apps.
+    #[cfg(test)]
+    pub(crate) looks: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), #[cfg(test)] looks: 0 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
@@ -99,6 +108,11 @@ impl LocalAppHost {
     /// The working directory the app was spawned in, if known.
     pub fn cwd(&self, id: AppId) -> Option<&str> {
         self.cwds.get(&id).map(String::as_str)
+    }
+
+    /// Whoever waits for changes registers here.
+    pub fn wakers(&self) -> &Wakers {
+        &self.wakers
     }
 
     /// See [`AppInstance::change_stamp`].
@@ -165,7 +179,7 @@ impl AppHost for LocalAppHost {
         rows: i32,
     ) -> std::io::Result<AppId> {
         // AppInstance::spawn signature: (cmd, args, cols, rows, cwd)
-        let app = AppInstance::spawn(cmd, args, cols, rows, cwd)?;
+        let app = AppInstance::spawn_waking(cmd, args, cols, rows, cwd, self.wakers.clone())?;
         let id = AppId(self.next);
         self.next += 1;
         self.apps.insert(id, app);
@@ -199,7 +213,7 @@ impl AppHost for LocalAppHost {
         let cwd = cwd.map(Path::to_path_buf).or_else(|| self.cwds.get(&id).map(std::path::PathBuf::from));
         // Spawn the new child FIRST, at the app's current size. A failure
         // returns here with the old child and all bookkeeping untouched.
-        let new_app = AppInstance::spawn(&cmd, &args, cols as i32, rows as i32, cwd.as_deref())?;
+        let new_app = AppInstance::spawn_waking(&cmd, &args, cols as i32, rows as i32, cwd.as_deref(), self.wakers.clone())?;
         let pid = new_app.process_id();
         // Swap the new PTY and a fresh emulator into the SAME slot in one
         // map operation, then retire the old child. The window meta is not
@@ -324,6 +338,8 @@ impl AppHost for LocalAppHost {
         self.cmds.remove(&id);
         self.cwds.remove(&id);
         self.respawns.remove(&id);
+        // Every other connection still has to tell its frontend.
+        self.wakers.wake_all();
     }
 
     fn pid(&self, id: AppId) -> Option<u32> {

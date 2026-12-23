@@ -19,7 +19,15 @@ use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The least time from one look at the apps to the next. An app that floods its
+/// screen is shown about 60 times a second.
+const PACE: Duration = Duration::from_millis(16);
+
+/// How long after a change to look: an app often draws its screen in several
+/// writes, and the first alone would be a torn or empty picture.
+const SETTLE: Duration = Duration::from_millis(2);
 
 /// The app table every frontend connection shares.
 pub type SharedHost = Arc<Mutex<LocalAppHost>>;
@@ -55,6 +63,7 @@ fn replace_if_idle(local: &Mutex<LocalAppHost>, shutdown: &AtomicBool, req_id: u
     }
     crate::dbg_log(&format!("apphost: ReplaceIfIdle {req_id}: idle, exiting for the replacement"));
     shutdown.store(true, Ordering::SeqCst);
+    host.wakers().wake_all();
     HostEvt::ReplaceResult { req_id, replaced: true, reason: None }
 }
 
@@ -196,15 +205,26 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     let Ok(reader_stream) = stream.try_clone() else { return false };
     let mut writer = stream;
 
+    // Registered before the roster is made, so that no change falls between.
+    let (waiter, look_anyway) = {
+        let host = lock(local);
+        (host.wakers().register(), host.look_anyway)
+    };
+
     // Frontend → channel on a reader thread.
     let (tx, rx) = mpsc::channel::<HostReq>();
+    let me = std::thread::current();
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader_stream);
         while let Ok(Some(req)) = recv_capped::<HostReq, _>(&mut r, crate::protocol::MAX_HOST_LINE) {
             if tx.send(req).is_err() {
                 break;
             }
+            me.unpark();
         }
+        // Hang up first, so that the woken thread sees it.
+        drop(tx);
+        me.unpark();
     });
 
     let mut st = ConnState::default();
@@ -237,6 +257,10 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     // exited). Keep APPLYING what it already sent, such as an `Input` queued
     // behind frames we were streaming, and stop writing.
     let mut peer_gone = false;
+    // When to look at the apps: after a change, and without one at `fallback`.
+    let mut due: Option<Instant> = None;
+    let mut fallback = Instant::now() + look_anyway;
+    let mut last_look: Option<Instant> = None;
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -255,6 +279,7 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             let reply = match req {
                 HostReq::Shutdown => {
                     shutdown.store(true, Ordering::SeqCst);
+                    lock(local).wakers().wake_all();
                     return false;
                 }
                 // tsk-b7wpsh: the daemon asks this app server to exit when it
@@ -279,6 +304,8 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     for id in drop {
                         st.forget(id);
                     }
+                    // The apps it asks for now are owed a picture.
+                    waiter.set();
                     None
                 }
                 HostReq::Input { app, bytes, req_id } => input(&mut lock(local), &mut st, AppId(app), &bytes, req_id),
@@ -315,17 +342,40 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
             }
         }
 
-        if !peer_gone {
-            let out = collect_frames(&mut lock(local), &mut st);
+        if peer_gone {
+            // Only what it sent before is left to do; its reader thread wakes us.
+            std::thread::park_timeout(look_anyway);
+            continue;
+        }
+
+        let now = Instant::now();
+        if due.is_none() && waiter.is_set() {
+            due = Some(last_look.map_or(now, |at| at + PACE).max(now + SETTLE));
+        }
+        if due.is_some_and(|at| at <= now) || fallback <= now {
+            due = None;
+            waiter.clear();
+            let out = {
+                let mut host = lock(local);
+                #[cfg(test)]
+                {
+                    host.looks += 1;
+                }
+                collect_frames(&mut host, &mut st)
+            };
             for evt in &out {
                 if send(&mut writer, evt).is_err() {
                     peer_gone = true;
                     break;
                 }
             }
+            let done = Instant::now();
+            last_look = Some(done);
+            fallback = done + look_anyway;
+            continue;
         }
-
-        std::thread::sleep(Duration::from_millis(16));
+        let until = due.map_or(fallback, |at| at.min(fallback));
+        std::thread::park_timeout(until - now);
     }
 }
 
@@ -554,7 +604,6 @@ pub fn server_serve_for_test(local: &SharedHost, stream: UnixStream, shutdown: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// One app of 20x5 cells and one connection that has its picture already.
     struct One {
@@ -719,5 +768,218 @@ mod tests {
         one.st.forget(one.id);
         let f = collect_frames(&mut one.host, &mut one.st);
         assert!(f.iter().any(|f| text(f).contains("ready")), "{f:?}");
+    }
+
+    // One test for each thing that wakes a connection. Without a wake it would
+    // look after a minute only, so a source that is forgotten fails here.
+
+    struct Served {
+        host: SharedHost,
+        shutdown: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<bool>>,
+    }
+
+    struct Peer {
+        stream: UnixStream,
+        events: mpsc::Receiver<HostEvt>,
+    }
+
+    impl Served {
+        fn new() -> Served {
+            let mut host = LocalAppHost::new();
+            host.look_anyway = Duration::from_secs(60);
+            Served { host: Arc::new(Mutex::new(host)), shutdown: Default::default(), threads: Vec::new() }
+        }
+
+        fn connect(&mut self) -> Peer {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (host, shutdown) = (self.host.clone(), self.shutdown.clone());
+            self.threads.push(std::thread::spawn(move || serve_frontend(&host, theirs, &shutdown)));
+            let mut lines = BufReader::new(ours.try_clone().unwrap());
+            let (tx, events) = mpsc::channel();
+            std::thread::spawn(move || {
+                while let Ok(Some(e)) = recv_capped::<HostEvt, _>(&mut lines, crate::protocol::MAX_HOST_LINE) {
+                    if tx.send(e).is_err() {
+                        break;
+                    }
+                }
+            });
+            let peer = Peer { stream: ours, events };
+            peer.sees("the roster", |e| matches!(e, HostEvt::Roster { .. }));
+            peer
+        }
+
+        fn sh(&self, script: &str) -> AppId {
+            lock(&self.host).spawn("sh", &["-c".into(), script.into()], None, 20, 5).unwrap()
+        }
+
+        /// One connection and one app that it has seen to be `ready`.
+        fn ready(script: &str) -> (Served, Peer, AppId) {
+            let mut served = Served::new();
+            let peer = served.connect();
+            let id = served.sh(script);
+            peer.sees("the start", |e| text(e).contains("ready"));
+            peer.quiet();
+            (served, peer, id)
+        }
+
+        /// All connection threads end soon.
+        fn threads_end(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.threads.iter().any(|t| !t.is_finished()) {
+                assert!(Instant::now() < deadline, "a connection thread did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let mut host = lock(&self.host);
+            for id in host.list() {
+                host.kill(id);
+            }
+        }
+    }
+
+    impl Peer {
+        fn sees(&self, what: &str, fits: impl Fn(&HostEvt) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(e) if fits(&e) => return,
+                    Ok(_) => {}
+                    Err(e) => panic!("{what}: not told ({e})"),
+                }
+            }
+        }
+
+        fn quiet(&self) {
+            while self.events.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        }
+
+        fn ask(&mut self, req: HostReq) {
+            send(&mut self.stream, &req).unwrap();
+        }
+    }
+
+    #[test]
+    fn typed_text_and_its_echo_wake_the_connection() {
+        let (_served, mut peer, id) = Served::ready("echo ready; exec cat");
+        peer.ask(HostReq::Input { app: id.0, bytes: b"word".to_vec(), req_id: 0 });
+        peer.sees("the echo", |e| text(e).contains("word"));
+    }
+
+    #[test]
+    fn a_resize_a_scroll_and_an_image_wake_the_connection() {
+        let (served, peer, id) = Served::ready("trap '' WINCH; seq 1 40; echo ready; exec sleep 60");
+        lock(&served.host).scroll(id, 3);
+        peer.sees("the scrolling", |e| matches!(e, HostEvt::Frame { scroll_offset: 3, .. }));
+        peer.quiet();
+        lock(&served.host).try_input(id, b"x");
+        peer.sees("the jump back", |e| matches!(e, HostEvt::Frame { scroll_offset: 0, .. }));
+        peer.quiet();
+        lock(&served.host).resize(id, 30, 7);
+        peer.sees("the new size", |e| matches!(e, HostEvt::Frame { grid, .. } if grid.width() == 30));
+        peer.quiet();
+        lock(&served.host).inject_test_image(id, b"png");
+        peer.sees("the image", |e| matches!(e, HostEvt::Frame { images, .. } if images.len() == 1));
+    }
+
+    #[test]
+    fn a_new_app_and_a_respawn_wake_the_connection() {
+        let mut served = Served::new();
+        let peer = served.connect();
+        peer.quiet();
+        let id = served.sh("exec sleep 60");
+        peer.sees("an app that prints nothing", |e| matches!(e, HostEvt::Frame { app, .. } if *app == id.0));
+        peer.quiet();
+        lock(&served.host).respawn(id, None, None, None).unwrap();
+        peer.sees("the respawn", |e| matches!(e, HostEvt::Respawned { app, .. } if *app == id.0));
+    }
+
+    #[test]
+    fn watching_another_app_wakes_the_connection() {
+        let (_served, mut peer, id) = Served::ready("echo ready; exec sleep 60");
+        peer.ask(HostReq::Watch { apps: vec![] });
+        peer.quiet();
+        peer.ask(HostReq::Watch { apps: vec![id.0] });
+        peer.sees("its picture", |e| text(e).contains("ready"));
+    }
+
+    #[test]
+    fn an_exit_without_output_wakes_every_connection() {
+        let mut served = Served::new();
+        let (one, two) = (served.connect(), served.connect());
+        let id = served.sh("sleep 0.5; exit 3");
+        for peer in [one, two] {
+            peer.sees("the exit", |e| matches!(e, HostEvt::Gone { app, exit: Some(3) } if *app == id.0));
+        }
+    }
+
+    #[test]
+    fn an_exit_is_seen_while_another_program_holds_the_terminal() {
+        let mut served = Served::new();
+        let peer = served.connect();
+        let id = served.sh("(trap '' HUP; exec sleep 8) & sleep 0.5; exit 3");
+        peer.sees("the exit", |e| matches!(e, HostEvt::Gone { app, exit: Some(3) } if *app == id.0));
+    }
+
+    #[test]
+    fn an_exit_is_seen_after_the_terminal_was_closed() {
+        let mut served = Served::new();
+        let peer = served.connect();
+        let id = served.sh("exec sleep 1 <&- >&- 2>&-");
+        peer.sees("the exit", |e| matches!(e, HostEvt::Gone { app, .. } if *app == id.0));
+    }
+
+    #[test]
+    fn an_app_removed_by_someone_else_wakes_the_connection() {
+        let (served, peer, id) = Served::ready("echo ready; exec sleep 60");
+        let mut host = lock(&served.host);
+        host.kill(id);
+        host.remove(id);
+        drop(host);
+        peer.sees("that it is gone", |e| matches!(e, HostEvt::Gone { app, .. } if *app == id.0));
+    }
+
+    #[test]
+    fn a_shutdown_ends_every_connection() {
+        let mut served = Served::new();
+        let (mut one, two) = (served.connect(), served.connect());
+        two.quiet();
+        one.ask(HostReq::Shutdown);
+        served.threads_end();
+    }
+
+    #[test]
+    fn a_replacement_ends_every_connection() {
+        let mut served = Served::new();
+        let (mut one, two) = (served.connect(), served.connect());
+        two.quiet();
+        one.ask(HostReq::ReplaceIfIdle { req_id: 1 });
+        served.threads_end();
+    }
+
+    #[test]
+    fn a_closed_connection_ends_its_thread() {
+        let (mut served, peer, _id) = Served::ready("echo ready; exec sleep 60");
+        peer.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        served.threads_end();
+    }
+
+    /// Nothing happens: no look. A flood: no more looks than frames can be shown.
+    #[test]
+    fn looks_are_rare_when_idle_and_limited_in_a_flood() {
+        let (served, _peer, _id) = Served::ready("echo ready; sleep 1; exec yes");
+        let looks = || lock(&served.host).looks;
+        let before = looks();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(looks() - before, 0, "looks while nothing happened");
+        std::thread::sleep(Duration::from_millis(1000));
+        let before = looks();
+        std::thread::sleep(Duration::from_millis(1000));
+        let flood = looks() - before;
+        assert!((5..=64).contains(&flood), "{flood} looks in a second of flood");
     }
 }
