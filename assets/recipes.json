@@ -88,7 +88,7 @@
   "verified": true
  },
  "BrogueCE": {
-  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/BrogueCE/BrogueCE . && make TERMINAL=YES GRAPHICS=NO bin/brogue && mkdir -p ~/.local/bin && cp bin/brogue ~/.local/bin/brogue",
+  "install": "if ! command -v git >/dev/null || ! command -v make >/dev/null || ! command -v cc >/dev/null; then echo \"BrogueCE is built on this machine and needs git, make and a C compiler (Debian/Ubuntu: git build-essential, Fedora: git make gcc, macOS: xcode-select --install).\"; false; elif ! printf '#include <ncurses.h>\\nint main(void) { return 0; }\\n' | cc -x c - -lncurses -o /dev/null 2>/dev/null; then echo \"BrogueCE needs the ncurses headers (Debian/Ubuntu: libncurses-dev, Fedora: ncurses-devel, Arch: ncurses, macOS: xcode-select --install). Install them, then install BrogueCE again.\"; false; else cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/BrogueCE/BrogueCE . && make TERMINAL=YES GRAPHICS=NO bin/brogue && mkdir -p ~/.local/bin && cp bin/brogue ~/.local/bin/brogue; fi",
   "method": "source",
   "os": [
    "macos",
@@ -896,7 +896,7 @@
   "verified": true
  },
  "SuperChat": {
-  "install": "cd \"$(mktemp -d)\" && curl -fsSL -o superchat \"https://github.com/serialexp/superchat/releases/latest/download/superchat-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')\" && chmod +x superchat && mkdir -p ~/.local/bin && mv superchat ~/.local/bin/superchat",
+  "install": "cd \"$(mktemp -d)\" && p=\"$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')\" && case \"$p\" in darwin-amd64) s=02c72d37a25c6d24e9523adb38407ebf4be282096339c4bd48483ad031470b31;; darwin-arm64) s=c6f0d98b5730f172b692fa977fc93b014304933a45eecacece81f77fbb7061e2;; linux-amd64) s=f6fb48fd3ea7e98ac581a2294f9fa31cccb6cfda3baed30f27d37d5a1496071f;; linux-arm64) s=0af629dcef132c5ef33c65b37b7abb500762fa681b06e3196c9595e2d452e64e;; *) echo \"SuperChat has no release file for $p\"; false;; esac && curl -fsSL -o superchat \"https://github.com/serialexp/superchat/releases/download/v0.6.1/superchat-$p\" && if command -v sha256sum >/dev/null; then g=\"$(sha256sum superchat)\"; else g=\"$(shasum -a 256 superchat)\"; fi && if [ \"${g%% *}\" != \"$s\" ]; then echo \"The downloaded file is not the SuperChat 0.6.1 this recipe knows, so it was not installed.\"; false; fi && mkdir -p ~/.local/bin && install -m 755 superchat ~/.local/bin/superchat",
   "method": "script",
   "os": [
    "macos",
@@ -1402,7 +1402,7 @@
   "verified": true
  },
  "bluetuith": {
-  "install": "cd \"$(mktemp -d)\" && v=\"$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/bluetuith-org/bluetuith/releases/latest)\" && v=\"${v##*/v}\" && curl -fsSL \"https://github.com/bluetuith-org/bluetuith/releases/download/v$v/bluetuith_${v}_$(uname -s)_$(uname -m | sed 's/aarch64/arm64/;s/armv7l/armv7/;s/armv6l/armv6/;s/i686/i386/').tar.gz\" | tar xz && mkdir -p ~/.local/bin && install -m 755 bluetuith ~/.local/bin/bluetuith",
+  "install": "cd \"$(mktemp -d)\" && p=\"$(uname -s)_$(uname -m | sed 's/aarch64/arm64/;s/armv7l/armv7/;s/armv6l/armv6/;s/armv5.*/armv5/;s/i686/i386/')\" && case \"$p\" in Darwin_arm64) s=45c001c0320306178c3fc17d0927b34c48886c4235b032ad9ca73f4b358c7237;; Darwin_x86_64) s=4278b185601b96a52d8d8c6dd5b2806dabb3c02e16463ed078c9eb520b75a95c;; Linux_arm64) s=81ec8bdbdf18ddabff0ce5fb11f478dfa8dccbd9efc8e14583d4cbb8ef0f8d84;; Linux_armv5) s=2c52000affdbdae7cdefe66edb8292429aec2bfb2f14d6f306d6a12d9089376e;; Linux_armv6) s=186d314023715a2c94b0a96ba1bc6829b93864de96a75f547fd74efecda9cce9;; Linux_armv7) s=bc2a86074d76bda44736d9ff9fbb91bf07857b962a5843a028a69c5bb7cc6e80;; Linux_i386) s=4d5577e3fa67f31951cb25137ce87b8ec3cb7ff17b78bbba9908f30126a046cb;; Linux_x86_64) s=145888f0e3959d29832c7395403c2327e0f03b9591e4cdd3f712741cf0f934e9;; *) echo \"bluetuith has no release file for $p\"; false;; esac && curl -fsSL -o bluetuith.tar.gz \"https://github.com/bluetuith-org/bluetuith/releases/download/v0.2.7/bluetuith_0.2.7_$p.tar.gz\" && if command -v sha256sum >/dev/null; then g=\"$(sha256sum bluetuith.tar.gz)\"; else g=\"$(shasum -a 256 bluetuith.tar.gz)\"; fi && if [ \"${g%% *}\" != \"$s\" ]; then echo \"The downloaded file is not the bluetuith 0.2.7 this recipe knows, so it was not installed.\"; false; fi && tar xzf bluetuith.tar.gz && mkdir -p ~/.local/bin && install -m 755 bluetuith ~/.local/bin/bluetuith",
   "method": "script",
   "os": [
    "macos",

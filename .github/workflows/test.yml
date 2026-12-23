@@ -30,6 +30,13 @@ jobs:
           rustup default stable
           rustc --version
       - uses: Swatinem/rust-cache@v2
+      # One test asks a real fish how it reads the file manager's commands.
+      - name: fish
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends fish
+          echo TUIUI_TEST_FISH=1 >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
       - name: Clippy
