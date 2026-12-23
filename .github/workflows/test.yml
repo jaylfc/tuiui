@@ -37,6 +37,16 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends fish
           echo TUIUI_TEST_FISH=1 >> "$GITHUB_ENV"
+      # Another one connects to this machine with the real sshd and mosh.
+      - name: mosh
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -qy --no-install-recommends mosh openssh-server
+            sudo mkdir -p /run/sshd
+          else
+            brew install --quiet mosh
+          fi
+          echo TUIUI_TEST_MOSH=1 >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
       - name: Clippy
