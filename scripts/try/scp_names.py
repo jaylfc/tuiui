@@ -57,7 +57,7 @@ try:
         check(f"control: without the backslash the neighbour comes too: {sorted(os.listdir(w + '/dst'))} rc={rc}", "abc" in os.listdir(w + "/dst"), e)
     for name, others in near.items():
         for way in ("from there", "between two", "folder from there", "to there"):
-            n += 1; w = f"{d}/w{n}"; os.makedirs(w + "/src"); os.makedirs(w + "/dst"); how = [] if plain(name) else ["-s"]
+            n += 1; w = f"{d}/w{n}"; os.makedirs(w + "/src"); os.makedirs(w + "/dst"); how = [] if plain(name) and not (way == "to there" and "[" in name) else ["-s"]
             isdir = way == "folder from there"
             if way == "to there":
                 open(f"{w}/src/p", "w").write("data")
@@ -73,8 +73,7 @@ try:
                 wrong = [o for o in os.listdir(w + "/dst") if o != name]
             must = has_s or not how
             good = not wrong and (right == must) and (right or rc != 0)
-            k = fails; check(f"{' '.join(how) or 'plain'} {way}: {name!r}: right={right} wrong={wrong} rc={rc}", good, e)
-            if way == "to there" and not how: fails = k  # accepted by the ruling on brackets, report only
+            check(f"{' '.join(how) or 'plain'} {way}: {name!r}: right={right} wrong={wrong} rc={rc}", good, e)
 finally:
     if srv: srv.terminate(); srv.wait()
     shutil.rmtree(d, ignore_errors=True)
