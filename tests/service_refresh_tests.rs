@@ -97,6 +97,14 @@ fn v02_unit(exe: &str, env: &[(String, String)]) -> String {
     )
 }
 
+/// What an earlier build wrote for a unit of today: 0.3.0 to 0.3.3 left
+/// `OOMPolicy=` to systemd, which stops the whole unit.
+fn v03(unit: String) -> String {
+    let old = unit.replace("OOMPolicy=continue\n", "");
+    assert_ne!(old, unit, "the unit of today sets OOMPolicy");
+    old
+}
+
 /// The LaunchAgent `service install` wrote from v0.2.0 to v0.2.19.
 fn v02_plist(exe: &str) -> String {
     format!(
@@ -160,8 +168,8 @@ fn older_templates_are_recognised() {
     let awkward = env(&[("PATH", AWKWARD), ("HOME", "/h")]);
     assert_eq!(verdict(FileKind::AppUnit, &v02_unit("/x/tuiui", &awkward)), Verdict::Older);
     assert_eq!(verdict(FileKind::Profile, &v02_block("/x/tuiui")), Verdict::Older);
+    assert_eq!(verdict(FileKind::AppUnit, &v02_unit("/x/tuiui", &plain_env())), Verdict::Older);
     // Where the text did not change, an old file is simply current.
-    assert_eq!(verdict(FileKind::AppUnit, &v02_unit("/x/tuiui", &plain_env())), Verdict::Current);
     assert_eq!(verdict(FileKind::AppAgent, &v02_plist("/x/tuiui")), Verdict::Current);
 }
 
@@ -207,19 +215,48 @@ fn an_old_unit_is_rewritten_with_its_own_values_and_gets_a_seats_unit() {
 
 #[test]
 fn a_current_unit_without_a_seats_unit_gets_one() {
-    for text_of in [v02_unit as fn(&str, &[(String, String)]) -> String, systemd_unit] {
+    // The second form is what an install from v0.2 becomes.
+    for form in [|unit: String| unit, carried] {
         let d = Dir::new("seats-missing");
         let e = plain_env();
-        d.write(APP, &text_of(d.exe(), &e));
+        d.write(APP, &form(systemd_unit(d.exe(), &e)));
         let before = d.read(APP);
         d.enable(APP);
         let (out, calls) = d.run(&d.units(), true);
         assert_eq!(actions(&out), [acted(SEATS, Action::Created)]);
         assert_eq!(calls, ["daemon-reload".to_string(), format!("enable {SEATS}")]);
         assert_eq!(d.read(APP), before);
-        let expected = systemd_seats_unit(d.exe(), &e);
-        let old = !before.contains("UnsetEnvironment=");
-        assert_eq!(d.read(SEATS), if old { carried(expected) } else { expected });
+        assert_eq!(d.read(SEATS), form(systemd_seats_unit(d.exe(), &e)));
+    }
+}
+
+/// One program that runs out of memory must not end every window, so units of
+/// 0.3.0 to 0.3.3 are brought up to date, whether v0.2 wrote them first or not.
+/// Nothing is enabled or started: the reload alone gives a running app server
+/// the new policy.
+#[test]
+fn both_units_of_0_3_are_brought_up_to_date() {
+    for from_v02 in [false, true] {
+        let d = Dir::new(if from_v02 { "v03-carried" } else { "v03" });
+        let mut e = env(&[("PATH", AWKWARD), ("HOME", "/h")]);
+        if !from_v02 {
+            e.push(("USER".into(), "me".into()));
+        }
+        let form = |unit: String| if from_v02 { carried(unit) } else { unit };
+        let (app, seats) = (form(systemd_unit(d.exe(), &e)), form(systemd_seats_unit(d.exe(), &e)));
+        for (kind, now) in [(FileKind::AppUnit, &app), (FileKind::SeatsUnit, &seats)] {
+            assert!(now.contains("\nOOMPolicy=continue\n"), "{now}");
+            assert_eq!(verdict(kind, &v03(now.clone())), Verdict::Older);
+            assert_eq!(verdict(kind, now), Verdict::Current);
+        }
+        d.write(APP, &v03(app.clone()));
+        d.write(SEATS, &v03(seats.clone()));
+        d.enable(APP);
+        assert!(edited_files(&d.units()).is_empty());
+        let (out, calls) = d.run(&d.units(), true);
+        assert_eq!(actions(&out), [acted(APP, Action::Updated), acted(SEATS, Action::Updated)]);
+        assert_eq!(calls, ["daemon-reload"]);
+        assert_eq!((d.read(APP), d.read(SEATS)), (app, seats));
     }
 }
 
@@ -228,7 +265,7 @@ fn a_disabled_app_server_gets_a_seats_unit_that_is_not_enabled() {
     let d = Dir::new("app-disabled");
     d.write(APP, &v02_unit(d.exe(), &plain_env()));
     let (out, calls) = d.run(&d.units(), true);
-    assert_eq!(actions(&out), [acted(SEATS, Action::Created)]);
+    assert_eq!(actions(&out), [acted(APP, Action::Updated), acted(SEATS, Action::Created)]);
     assert_eq!(calls, ["daemon-reload"]);
 }
 

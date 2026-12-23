@@ -68,6 +68,14 @@ pub trait AppHost: Send {
     /// when a busy one cannot be replaced yet.
     fn build_version(&self) -> Option<String> { None }
 
+    /// The connection to the app server has ended. Its apps are gone with it, or
+    /// at least out of reach: nothing this host answers is news any more.
+    fn connection_lost(&self) -> bool { false }
+
+    /// systemd runs this app server. It brings a crashed one back by itself; one
+    /// that stays away was stopped on purpose.
+    fn kept_by_service(&self) -> bool { false }
+
     /// Ask the app server to exit IF it owns no running app (tsk-b7wpsh). The
     /// decision is made inside the app server in one atomic step under its host
     /// lock, so an app launched at that exact moment is never closed. Does not

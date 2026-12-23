@@ -1,0 +1,16 @@
+[
+ {"id": "claude-code", "name": "Claude Code", "programs": ["claude"], "proof": ["/claude/versions/", "/@anthropic-ai/claude-code/", "/Caskroom/claude-code"], "source": {"script": "https://claude.ai/install.sh", "args": []}},
+ {"id": "codex", "name": "Codex", "programs": ["codex"], "proof": ["/@openai/codex/", "/Cellar/codex/", "/Caskroom/codex/"], "source": {"npm": "@openai/codex", "args": []}, "node": [16, 0]},
+ {"id": "opencode", "name": "opencode", "programs": ["opencode"], "dirs": [".opencode/bin"], "proof": ["/.opencode/bin/", "/opencode-ai/", "/Cellar/opencode/"], "source": {"script": "https://opencode.ai/install", "args": []}},
+ {"id": "hermes", "name": "Hermes", "programs": ["hermes"], "proof": ["/hermes-agent/"], "starts": "/hermes-agent/.hermes/bin/hermes", "source": {"script": "https://hermes-agent.nousresearch.com/install.sh", "args": ["--non-interactive", "--skip-browser", "--skip-computer-use"]}},
+ {"id": "kilo-code", "name": "Kilo Code", "programs": ["kilo", "kilocode"], "proof": ["/@kilocode/cli/"], "source": {"npm": "@kilocode/cli", "args": []}},
+ {"id": "antigravity", "name": "Antigravity CLI", "programs": ["agy"], "proof": ["/.local/bin/agy"], "source": {"script": "https://antigravity.google/cli/install.sh", "args": []}},
+ {"id": "amp-code", "name": "Amp", "programs": ["amp"], "dirs": [".amp/bin"], "proof": ["/.amp/", "/@ampcode/", "/@sourcegraph/amp/", "/Cellar/ampcode/"], "source": {"script": "https://ampcode.com/install.sh", "args": []}},
+ {"id": "grok-build", "name": "Grok Build", "programs": ["grok"], "dirs": [".grok/bin"], "replaces": ["agent"], "proof": ["/.grok/downloads/", "/@xai-official/"], "source": {"script": "https://x.ai/cli/install.sh", "args": []}},
+ {"id": "cursor-cli", "name": "Cursor CLI", "programs": ["cursor-agent"], "replaces": ["agent"], "proof": ["/cursor-agent/versions/"], "source": {"script": "https://cursor.com/install", "args": []}},
+ {"id": "pi", "name": "Pi", "programs": ["pi"], "proof": ["/pi-coding-agent/"], "source": {"npm": "@earendil-works/pi-coding-agent", "args": ["--ignore-scripts"]}, "node": [22, 19]},
+ {"id": "command-code", "name": "Command Code", "programs": ["command-code", "commandcode"], "proof": ["/node_modules/command-code/"], "source": {"npm": "command-code", "args": []}, "node": [22, 0]},
+ {"id": "devin", "name": "Devin", "programs": ["devin"], "proof": ["/devin/cli/_versions/"], "signs_in": true, "source": {"script": "https://cli.devin.ai/install.sh", "args": []}},
+ {"id": "muse-code", "name": "Muse Code", "programs": ["muse"], "proof": ["/.local/bin/muse"], "source": {"script": "https://dev.meta.ai/install.sh", "args": []}},
+ {"id": "github-copilot", "name": "GitHub Copilot", "programs": ["copilot"], "proof": ["/@github/copilot/"], "source": {"npm": "@github/copilot", "args": []}}
+]

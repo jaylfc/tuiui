@@ -190,10 +190,7 @@ impl Store {
     pub fn lock(&self) -> Result<File, String> {
         let path = self.path.with_extension("lock");
         let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(fail)?;
-        }
-        let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(fail)?;
+        let file = self.lock_file()?;
         let deadline = Instant::now() + EDIT_WAIT;
         loop {
             match file.try_lock() {
@@ -205,6 +202,25 @@ impl Store {
                 Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
             }
         }
+    }
+
+    /// [`Store::lock`] without waiting: `None` while another tuiui holds it.
+    pub fn try_lock(&self) -> Result<Option<File>, String> {
+        let file = self.lock_file()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", self.path.with_extension("lock").display())),
+        }
+    }
+
+    fn lock_file(&self) -> Result<File, String> {
+        let path = self.path.with_extension("lock");
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(fail)
     }
 
     /// Replace the file in one step, readable by this user only. Call with

@@ -6,6 +6,19 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Added
+- **`tuiui store list` and `tuiui store install <id>`: the store for scripts and other programs.** Why: a program that starts coding agents on your machines, such as taOS, had no way to see which ones are there or to install a missing one. For 14 coding agents: Claude Code, Codex, opencode, Hermes, Kilo Code, Antigravity, Amp, Grok Build, Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot.
+  - **How:** `tuiui store list` shows each one with its id, whether it is installed, its version, and what is missing if it cannot be installed here. `tuiui store install codex` installs it; the launcher shows it the next time you open it. With `--json` both answer in JSON (`list` one object, `install` one object per line); the README has the format. The desktop does not have to run.
+  - **What an install may do:** it runs the vendor's own installer, with your rights only. It cannot ask questions, gets no `sudo`, does not see the caller's other environment variables, ends after 15 minutes at the latest, and ends when the caller goes away. Only the ids of the built-in list are accepted, never a command.
+  - **As root it refuses,** also under `sudo`. `--allow-root` allows it, for a machine or container whose only user is root: the installer then runs as root, and the two protections (no `sudo`, and on Linux no way to more rights) do nothing.
+  - **It does not replace another program:** if the installer may write over one that is not a listed app, in its own folder or in `~/.local/bin`, the install is refused and names it.
+  - **The folder you stand in decides nothing:** empty and relative entries of `$PATH` are ignored when looking for these apps and when installing.
+  - **npm packages** go to npm's own folder if you may write to it, else to `~/.local`, so a Node.js that came with the system needs no root.
+  - **Limitations:** Linux and macOS. An installer may add a line to your shell's startup file, as it does when you run it by hand. `install` does not update an app that is already there. On macOS `sudo` is kept away by a stand-in that comes first on the search path, not by the system as on Linux.
+  - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version; installed apps stay.
+- **Seven more coding agents in the store:** Grok Build (xAI), Cursor CLI, Pi, Command Code, Devin, Muse Code and GitHub Copilot. Antigravity can now be installed from the store too.
+- **45 more apps in the store.** Newly listed in awesome-tuis, each with a recipe that brings what it needs. Among them the coding agents AgenC Core, Keen Code and SynapsCLI, the file managers elio and FileView, and Mole, sabiql, sshs, lfk, linear-tui and xleak. Find them in the store by name or category.
+
 ### Changed
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**
   - **Why:** it copied the whole screen of every app about 60 times a second, for every attached desktop and viewer, only to find out that nothing had changed. A typed letter waited for the next of these steps.
@@ -17,6 +30,16 @@ carry user-visible feature work and the occasional breaking config change.
 - **An attached desktop uses far less CPU while nothing happens.** Why: the desktop was drawn and sent to your terminal about 60 times a second, changed or not, and every open app made that dearer (about 20% of a core with 30 idle apps). What: it is drawn when an app, a key, the mouse, the menu bar or a `tuiui` command changes something, and at least once a second for the few things that only time changes; a frame that would change nothing on your screen is not sent. Nothing to set. Upgrade: `tuiui reload` is enough, your apps keep running. Rollback: reinstall the previous binary and `tuiui reload`.
 
 ### Fixed
+- **Store apps that could not be installed, or did not start afterwards, work again.**
+  - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 13 apps the store looked for a program of the wrong name, so they never showed as installed.
+  - **Now:** 65 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, dvtm, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
+  - **Not offered for Windows any more:** dbee, DOOM-ASCII, valveFM and vv, whose recipes need Linux or macOS.
+  - **Upgrade:** `tuiui reload` after the update. An app you already installed stays as it is. **Rollback:** reinstall the previous version, installed apps stay.
+- **An app is found also where its installer puts it, and is not mixed up with another one of the same name.**
+  - **What was wrong:** the launcher and the store looked only in the folders of `$PATH` and in `~/.local/bin`. opencode, Grok and Amp install into folders of their own and could be missing after the install. Kilo Code and the editor `kilo`, or the two different programs called `grok`, were listed for one another.
+  - **Now:** for the 14 agents above tuiui also looks in the installer's own folder, and tells them apart by where the program really lies. If it cannot tell, it lists them as before.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
+- **Amp installs without Homebrew**, and opencode without Node.js: the store uses the vendor's own installer for both.
 - **`tuiui kill`, `tuiui reload` and `tuiui launch` no longer depend on a second wake-up when nobody is attached.**
   - **What was wrong:** the daemon took up such a command only when a second, separate wake-up reached it. If that one got lost, the command had no effect: `reload` gave up after 5 seconds, and `kill` still said "shutdown requested".
   - **Now:** the daemon looks for waiting commands itself once a second. The wake-up still makes them work at once in the normal case.
@@ -31,6 +54,16 @@ carry user-visible feature work and the occasional breaking config change.
   - **Now:** the daemon gives up its start within about a second, and stops the app server it was starting. If the installed service (`tuiui service install`) is starting it, the daemon waits until it is up and stops it then, at most 15 seconds. If no app server comes up, `~/tuiui-debug.log` says why.
   - **Limitations:** an app server that the service needs more than about 5 seconds to start is not stopped; run `tuiui kill` again then. While the daemon waits, `tuiui start` can still say "already running".
   - **Upgrade:** nothing to do. **Rollback:** reinstall the previous version, nothing is stored.
+
+- **One program that runs out of memory no longer closes every window, and tuiui recovers by itself when its app server ends.**
+  - **What was wrong:** with `tuiui service install` on Linux, the system stopped the whole app server, with every window in it, as soon as one program in it ran out of memory. The app server came back empty, but the desktop stayed tied to the one that was gone: saved seats stayed closed, and `tuiui start` and `tuiui launch` said "no new app appeared within 5s" until you ran `tuiui kill`. The same happened on every system when the app server crashed.
+  - **Now:** only the program that ran out of memory ends (the units set `OOMPolicy=continue`). If the app server itself ends, the desktop closes the windows that went with it, says so in the message list of the menu bar, connects to the next app server and opens the saved seats that were running, once each. `tuiui launch` and `tuiui start` work again at once. On Linux with the service, the service brings the app server back; otherwise the desktop does, after 5 seconds (on macOS through the installed LaunchAgent, if there is one).
+  - **What stays as it was:** a seat you had stopped stays stopped, and nothing comes back after `tuiui kill` or `systemctl --user stop tuiui-apphost`. Opening an app or `tuiui start` brings tuiui back after such a stop.
+  - **Limitations:** apps that are not saved seats are not opened again, and a program starts anew: what it had not saved is lost. A seat that takes the app server down with it counts as crashed, and is given up after 5 times in 30 minutes. Some systems have a separate guard (`systemd-oomd`) that can still end the whole app server.
+  - **Upgrade:** `tuiui reload` after the update; your apps keep running. That also brings the installed units up to date, and the new memory rule holds for the app server that is already running. Units you edited are left alone: `tuiui service status` names them, and `tuiui service install` replaces them. **Rollback:** reinstall the previous version and run `tuiui reload`. It takes the new units for edited ones and leaves them alone; they work with it.
+
+### Removed
+- **Six apps left the store because they cannot be installed any more** or are no longer kept up: Plandex, cointop, ID-Spoofer, grv, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ## [0.3.3] - 2026-12-22
 

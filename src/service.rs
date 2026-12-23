@@ -108,11 +108,20 @@ fn unit_env(env: &[(String, String)]) -> String {
     lines
 }
 
+/// One program that runs out of memory ends alone. systemd's own default stops
+/// the whole unit then: the app server with every window, or the daemon.
+const OOM_POLICY: &str = "OOMPolicy=continue\n";
+
+/// A unit of today as v0.3.0 to v0.3.3 wrote it.
+fn v03_unit(unit: &str) -> String {
+    unit.replacen(OOM_POLICY, "", 1)
+}
+
 /// systemd user unit (Linux / WSL with systemd).
 pub fn systemd_unit(exe: &str, env: &[(String, String)]) -> String {
     format!(
         "[Unit]\nDescription=tuiui apphost (keeps your terminal apps alive)\nAfter=default.target\n\n\
-[Service]\nType=simple\nExecStart={exe} --apphost\nRestart=on-failure\nRestartSec=2\n{env}\n\
+[Service]\nType=simple\nExecStart={exe} --apphost\nRestart=on-failure\nRestartSec=2\n{OOM_POLICY}{env}\n\
 [Install]\nWantedBy=default.target\n",
         exe = unit_word(exe),
         env = unit_env(env)
@@ -141,7 +150,7 @@ fn v02_systemd_unit(exe: &str, env: &[(String, String)]) -> String {
 pub fn systemd_seats_unit(exe: &str, env: &[(String, String)]) -> String {
     format!(
         "[Unit]\nDescription=tuiui start (opens your saved seats)\nWants={SYSTEMD_UNIT}\nAfter=default.target {SYSTEMD_UNIT}\n\n\
-[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={exe} start\nKillMode=process\nTimeoutStartSec=infinity\n{env}\n\
+[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={exe} start\nKillMode=process\nTimeoutStartSec=infinity\n{OOM_POLICY}{env}\n\
 [Install]\nWantedBy=default.target\n",
         exe = unit_word(exe),
         env = unit_env(env)
@@ -362,10 +371,10 @@ fn load_agent(domain: &str, path: &str, run: &mut dyn FnMut(&[&str]) -> io::Resu
     Ok(())
 }
 
-/// The service's app server was just stopped. A daemon does not connect to a new
-/// one, so a daemon left without its app server could open no app or seat again:
-/// `end` it. While an app server still `answers` after `tries` looks, it is not
-/// the service's, and its apps and daemon are left alone.
+/// The service's app server was just stopped. The daemon that used it would wait
+/// for the next one, which may be another build's or never come: `end` it. While
+/// an app server still `answers` after `tries` looks, it is not the service's,
+/// and its apps and daemon are left alone.
 fn end_stale_daemon(tries: u32, mut answers: impl FnMut() -> bool, end: impl FnOnce()) {
     if (0..tries).any(|_| !answers()) {
         end();
@@ -561,6 +570,31 @@ pub fn ensure_started() -> bool {
         // starts it); and Unsupported has none at all. Fall back to a spawn.
         Backend::Profile | Backend::Unsupported => false,
     }
+}
+
+/// Whether systemd runs the app server at the other end of `s`. It serves the
+/// default instance only. Never so with launchd: it leaves an agent that ended
+/// cleanly alone, so waiting for it could last for ever. Asking it to start the
+/// agent ([`ensure_started`]) always works.
+pub fn runs_app_server(s: &std::os::unix::net::UnixStream) -> bool {
+    crate::protocol::is_default_instance() && systemd_runs_peer(s)
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_runs_peer(s: &std::os::unix::net::UnixStream) -> bool {
+    let Some(pid) = crate::peercred::peer_pid(s) else { return false };
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| in_app_unit(&text))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn systemd_runs_peer(_: &std::os::unix::net::UnixStream) -> bool {
+    false
+}
+
+/// Whether the text of a `/proc/<pid>/cgroup` names our app server's unit.
+#[cfg(target_os = "linux")]
+fn in_app_unit(cgroup: &str) -> bool {
+    cgroup.lines().any(|l| l.split('/').any(|part| part == SYSTEMD_UNIT))
 }
 
 /// Look at what is installed and running.
@@ -950,14 +984,21 @@ fn read_installed(kind: FileKind, text: &str) -> (Verdict, Option<Stored>) {
     };
     if let Some(mut s) = now {
         if stored_by_installer(&s.env, V02_ENV.into_iter().chain(INSTANCE_ENV)) {
-            if render(kind, &s) == text {
-                return (Verdict::Current, Some(s));
-            }
-            // A unit refreshed from v0.2 by an earlier start.
-            s.unset = false;
             let unit = matches!(kind, FileKind::AppUnit | FileKind::SeatsUnit);
-            if unit && !s.env.iter().any(|(k, _)| INSTANCE_ENV.contains(&k.as_str())) && render(kind, &s) == text {
-                return (Verdict::Current, Some(s));
+            // The second look is for a unit refreshed from v0.2 by an earlier start.
+            let carried = unit && !s.env.iter().any(|(k, _)| INSTANCE_ENV.contains(&k.as_str()));
+            for unset in [true, false] {
+                if !unset && !carried {
+                    break;
+                }
+                s.unset = unset;
+                let today = render(kind, &s);
+                if today == text {
+                    return (Verdict::Current, Some(s));
+                }
+                if unit && v03_unit(&today) == text {
+                    return (Verdict::Older, Some(s));
+                }
             }
         }
     }
@@ -1180,6 +1221,9 @@ fn refresh_pair(
         (Some(Err(why)), _) => out.push(Outcome::new(&seats, why)),
         (Some(Ok((_, s, _))), _) if !same_binary(&s.exe, running) => {
             out.push(Outcome::new(&seats, Action::LeftOtherBinary));
+        }
+        (Some(Ok((Verdict::Older, s, read))), _) => {
+            out.push(written(&seats, render(seats_kind, &s).as_bytes(), Some(&read), Action::Updated));
         }
         _ => {}
     }
@@ -1546,5 +1590,16 @@ mod tests {
         let with = format!("{base}{}", profile_block("/x/tuiui"));
         assert_eq!(strip_profile_block(&with), base);
         assert_eq!(strip_profile_block(base), base); // no-op when absent
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_service_is_told_from_an_app_server_started_by_hand() {
+        let base = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";
+        assert!(in_app_unit(&format!("{base}tuiui-apphost.service\n")));
+        assert!(in_app_unit(&format!("{base}tuiui-apphost.service/sub\n")));
+        for other in ["tuiui-seats.service", "my-tuiui-apphost.service", "session-3.scope"] {
+            assert!(!in_app_unit(&format!("{base}{other}\n")), "{other}");
+        }
     }
 }

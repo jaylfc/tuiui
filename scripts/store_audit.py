@@ -224,7 +224,7 @@ def right_bin(app, made, what):
 
 
 def repos_in(*texts):
-    found = re.findall(r"(?:github|gitlab|codeberg)\.(?:com|org)[/:]([\w.-]+/[\w.-]+)", " ".join(t for t in texts if t))
+    found = re.findall(r"(?:github|gitlab|codeberg)\.(?:com|org)[/:](?!features/)([\w.-]+/[\w.-]+)", " ".join(t for t in texts if t))
     return {f.lower().removesuffix(".git") for f in found}
 
 
@@ -246,7 +246,7 @@ def links(command):
 
 def github_repos(texts):
     """What GitHub says about every repository named in `texts`."""
-    names = sorted({m.lower() for t in texts for m in re.findall(r"github\.com[/:]([\w.-]+/[\w.-]+)", t)})
+    names = sorted({m.lower() for t in texts for m in re.findall(r"github\.com[/:](?!features/)([\w.-]+/[\w.-]+)", t)})
     names = sorted({n.removesuffix(".git") for n in names})
     said = {}
     for i in range(0, len(names), 50):
@@ -271,7 +271,7 @@ def github_repos(texts):
 
 def ask_repos(app, recipe, names, said):
     for where, text in (("homepage", app["homepage"]), ("recipe", recipe)):
-        for m in re.findall(r"github\.com[/:]([\w.-]+/[\w.-]+)", text):
+        for m in re.findall(r"github\.com[/:](?!features/)([\w.-]+/[\w.-]+)", text):
             n = m.lower().removesuffix(".git")
             if n not in said:
                 yield (UNKNOWN, f"GitHub said nothing about {m}")
@@ -323,6 +323,8 @@ def ask(app, recipe, brew, names, said):
 
 
 def main():
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        raise SystemExit(__doc__)
     out, only = Path(sys.argv[1]), set(sys.argv[2:])
     catalog = json.loads((ROOT / "assets/catalog.json").read_text(encoding="utf-8"))
     recipes = json.loads((ROOT / "assets/recipes.json").read_text(encoding="utf-8"))

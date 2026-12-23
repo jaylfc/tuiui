@@ -47,6 +47,21 @@ pub enum Replaced {
     Failed(std::io::Error),
 }
 
+/// An app server that ended without being asked to.
+struct LostServer {
+    /// The installed service ran it, so the service brings the next one.
+    by_service: bool,
+    /// Launch names of the apps that ran in it, one per window.
+    apps: Vec<String>,
+    /// Another one was already tried.
+    tried: bool,
+    /// When the socket was last looked at.
+    looked: Option<std::time::Instant>,
+}
+
+/// Shortest time between two looks for the next app server.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The current epoch second, for the seat restart watch (tsk-cednkh). The pure
 /// rules take time as an argument; this is the daemon's clock.
 fn epoch_now() -> u64 {
@@ -193,6 +208,8 @@ pub enum CloseCause {
     ConfirmKey,
     /// The app's process exited on its own.
     AppExited,
+    /// The connection to the app server ended.
+    AppServerLost,
     /// A built-in panel (Store, Settings, File Manager, Logs, Activity) closed.
     Panel,
 }
@@ -204,6 +221,7 @@ impl CloseCause {
             CloseCause::ConfirmClick => "confirm-click",
             CloseCause::ConfirmKey => "confirm-key",
             CloseCause::AppExited => "app-exited",
+            CloseCause::AppServerLost => "app-server-lost",
             CloseCause::Panel => "panel",
         }
     }
@@ -765,6 +783,8 @@ pub struct SessionCore {
     /// The old app server has exited and no replacement is connected yet: the
     /// next job skips the request, which only a dead connection would get.
     replace_owed: bool,
+    /// The app server that ended by itself, until the next one is connected.
+    lost: Option<LostServer>,
     /// Launches that wait for the next app server.
     launch_queue: LaunchQueue,
     /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
@@ -870,6 +890,7 @@ impl SessionCore {
             replace_state: None,
             replace_job: None,
             replace_owed: false,
+            lost: None,
             launch_queue: LaunchQueue::default(),
             replace_attempted: false,
         };
@@ -953,7 +974,7 @@ impl SessionCore {
     /// only in that state, so an idle daemon with no pending replace stays
     /// untouched (idle_guard_tests) and an unattended daemon still replaces.
     pub fn apphost_replace_pending(&self) -> bool {
-        if self.replace_state.is_some() {
+        if self.replace_state.is_some() || self.apphost.connection_lost() {
             // A request is in flight (backoff elapsed, ask now) or a replacement
             // failed and must be retried: keep waking until it clears.
             return true;
@@ -1011,6 +1032,9 @@ impl SessionCore {
     /// picks up the result.
     pub fn start_replacement(&mut self, work: impl FnOnce() -> Replaced + Send + 'static) {
         self.note_replace_request();
+        if let Some(lost) = &mut self.lost {
+            lost.tried = true;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(work());
@@ -1024,6 +1048,101 @@ impl SessionCore {
 
     pub fn replacement_owed(&self) -> bool {
         self.replace_owed
+    }
+
+    /// The app server may have ended by itself: killed, crashed, out of memory.
+    /// Then its apps are gone and their windows go too, and the next app server
+    /// is owed. Call it before anything that reads the state of an app: the last
+    /// known one still says "running".
+    pub fn notice_lost_app_server(&mut self) {
+        // While it is being replaced or on the way out, its end is no surprise.
+        if self.shutdown || self.reload || self.between_servers() || !self.apphost.connection_lost() {
+            return;
+        }
+        // An app whose own end arrived before is handled as usual.
+        self.reap_dead();
+        let windows: Vec<(WindowId, String)> = self
+            .titles
+            .iter()
+            .filter(|(id, _)| matches!(self.contents.get(id), Some(WinContent::App(_))))
+            .map(|(id, title)| (*id, self.app_keys.get(id).unwrap_or(title).clone()))
+            .collect();
+        for (id, _) in &windows {
+            self.close(*id, CloseCause::AppServerLost);
+        }
+        let by_service = self.apphost.kept_by_service();
+        crate::dbg_log(&format!(
+            "daemon: the app server ended unexpectedly with {} app(s); {}",
+            windows.len(),
+            if by_service { "waiting for the service to start the next one" } else { "starting the next one" }
+        ));
+        self.lost = Some(LostServer {
+            by_service,
+            apps: windows.into_iter().map(|(_, name)| name).collect(),
+            tried: false,
+            looked: None,
+        });
+        self.replace_owed = true;
+        // Starts the pause below: whoever ended the app server may be about to
+        // end this daemon too (`tuiui kill`, `service uninstall`).
+        self.note_replace_request();
+        self.changed = true;
+    }
+
+    /// Whether to connect to the next app server now, and start one if need be.
+    /// `answers` says whether one is listening already. In place of one that the
+    /// service ran, none is started just like that: the service does it after a
+    /// crash, and a stop on purpose must hold until somebody opens an app.
+    pub fn next_server_due(&mut self, answers: impl FnOnce() -> bool) -> bool {
+        let rested = self.replace_backoff_elapsed();
+        let wanted = !self.launch_queue.is_empty();
+        let Some(lost) = &mut self.lost else { return rested };
+        if lost.tried && !rested {
+            return false;
+        }
+        if wanted || (rested && !lost.by_service) {
+            return true;
+        }
+        if lost.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+            return false;
+        }
+        lost.looked = Some(std::time::Instant::now());
+        answers()
+    }
+
+    /// The next app server is up: open the saved seats again that ran in the
+    /// lost one, a pause apart. It counts as an exit of each, so a seat that
+    /// takes the app server down every time is given up in the end.
+    fn restart_lost_seats(&mut self, apps: &[String], now: u64) {
+        let scope = crate::seats::Scope::current();
+        let seats = self.seats_for_watch();
+        let mut pause = 0;
+        // In the order they are saved in, like `tuiui start`.
+        for seat in seats.seats.iter().filter(|s| scope.owns(s) && s.enabled && apps.contains(&s.name)) {
+            let name = &seat.name;
+            // Still there if only the connection was lost.
+            if self.contents.iter().any(|(w, c)| matches!(c, WinContent::App(_)) && self.app_keys.get(w) == Some(name)) {
+                continue;
+            }
+            let entry = self.seat_watch.entry_mut(name);
+            entry.running = false;
+            if entry.restart_at.is_some() {
+                continue; // it had crashed just before
+            }
+            entry.restart_at = match entry.watch.note_exit(now) {
+                crate::seatwatch::Decision::Restart(delay) => {
+                    let at = now.saturating_add(delay).saturating_add(pause);
+                    pause = pause.saturating_add(self.cfg.seat_stagger_secs);
+                    crate::dbg_log(&format!("seatwatch: seat {name} ended with the app server; restart in {}s", at - now));
+                    Some(at)
+                }
+                crate::seatwatch::Decision::GiveUp => {
+                    crate::dbg_log(&format!("seatwatch: seat {name} ended too often; giving up"));
+                    None
+                }
+            };
+        }
+        self.persist_seat_watch();
     }
 
     /// Use the replacement app server if it is up. Never waits.
@@ -1054,20 +1173,35 @@ impl SessionCore {
             Replaced::Kept => {}
             Replaced::Failed(e) => {
                 self.replace_owed = true;
-                crate::dbg_log(&format!("daemon: no app server after the replace yet: {e}; trying again"));
+                crate::dbg_log(&format!("daemon: no app server yet: {e}; trying again"));
             }
             Replaced::Up(host) => {
                 self.replace_owed = false;
+                let lost = self.lost.take();
+                let attempted = self.replace_attempted;
                 self.set_apphost(host);
                 self.clear_replace_state();
+                if lost.is_some() {
+                    // Not a replacement of an old build: that one is still due.
+                    self.replace_attempted = attempted;
+                }
                 // The new server may STILL be another build (the service can run
                 // a different binary): it is kept, and the log says so.
                 crate::dbg_log(&match self.apphost_build_version().as_deref() {
-                    Some(b) if b == crate::VERSION => "daemon: the old app server was replaced with the current build".to_string(),
+                    Some(b) if b == crate::VERSION => "daemon: connected to the next app server, of the current build".to_string(),
                     Some(b) => format!("daemon: kept an app server of another build ({b}); Settings shows it is on the older version"),
                     None => "daemon: kept an app server that reports no build".to_string(),
                 });
-                self.restore_windows_from_host();
+                let restored = self.restore_windows_from_host();
+                if let Some(lost) = lost {
+                    self.restart_lost_seats(&lost.apps, epoch_now());
+                    let closed = lost.apps.len().saturating_sub(restored);
+                    if closed > 0 {
+                        let time = self.tray_state.read().map(|st| st.clock.time.clone()).unwrap_or_default();
+                        let apps = if closed == 1 { "1 app".to_string() } else { format!("{closed} apps") };
+                        self.tray.notify(0, format!("App server ended, {apps} closed"), time);
+                    }
+                }
                 self.check_apphost_compat();
             }
         }
@@ -3349,6 +3483,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     }
 
     fn start_assistant(&mut self, command: String, args: Vec<String>, dir: std::path::PathBuf) {
+        self.notice_lost_app_server();
         if self.between_servers() {
             self.launch_queue.push(Waiting::Assistant { command, args, dir });
             return;
@@ -3851,13 +3986,13 @@ or a remote-side error — its authorized_keys was left untouched)",
     fn store_activate(&mut self) {
         let app = self.focused_store_mut().and_then(|s| s.selected_app());
         let Some(app) = app else { return };
-        if crate::catalog::is_installed(&app.bin) {
+        if let Some(program) = crate::catalog::command_of(app) {
             // Coding agents (flagged, or in the AI category) prompt for a dir.
             let requires_cwd = crate::catalog::recipe(&app.name).map(|r| r.requires_cwd).unwrap_or(false)
                 || app.category == "AI";
             // CLI-flagged apps get the same `sh -lc … --help; exec $SHELL` wrapper
             // as launcher-driven launches (see `cli_wrap` / `launch_entry`).
-            let (command, args) = if app.cli { cli_wrap(&app.bin, &[]) } else { (app.bin.clone(), Vec::new()) };
+            let (command, args) = if app.cli { cli_wrap(&program, &[]) } else { (program, Vec::new()) };
             self.launch_maybe_cwd(app.name.clone(), command, args, requires_cwd, None);
         } else {
             // Run the install visibly, then drop into a shell so the output (and
@@ -3955,6 +4090,7 @@ or a remote-side error — its authorized_keys was left untouched)",
 
     /// Open an app window, or keep the launch while no app server can take it.
     fn open_app(&mut self, launch: Launch) {
+        self.notice_lost_app_server();
         if self.between_servers() {
             crate::dbg_log(&format!("launch {}: waits for the next app server", launch.name));
             self.launch_queue.push(Waiting::App(launch));
@@ -4606,8 +4742,11 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.close_log.remove(0);
         }
         if let Some(WinContent::App(aid)) = self.contents.remove(&id) {
-            self.apphost.kill(aid);
-            self.apphost.remove(aid);
+            // An app server that is only out of reach keeps its apps.
+            if cause != CloseCause::AppServerLost {
+                self.apphost.kill(aid);
+                self.apphost.remove(aid);
+            }
         }
         if self.store_win == Some(id) {
             self.store_win = None;
@@ -5322,6 +5461,24 @@ or a remote-side error — its authorized_keys was left untouched)",
             })
             .map(|s| s.name.clone())
             .collect();
+        if due.is_empty() {
+            return;
+        }
+        // `tuiui start` holds this lock from looking for a seat until its app
+        // runs. Without it both could open the same seat; the next tick tries
+        // again. Tests bring their own seats and have no file to lock.
+        let _lock = if self.seat_source_override.is_some() || self.seats_file_override.is_some() {
+            None
+        } else {
+            match crate::seats::Store::open().and_then(|s| s.try_lock()) {
+                Ok(None) => return,
+                Ok(lock) => lock,
+                Err(e) => {
+                    crate::dbg_log(&format!("seatwatch: restarting without the seats lock: {e}"));
+                    None
+                }
+            }
+        };
         for name in due {
             // Re-read the seats fresh BEFORE closing the dead window or
             // clearing the pending restart (tsk-cednkh final review item B):
@@ -5434,6 +5591,8 @@ or a remote-side error — its authorized_keys was left untouched)",
                 }
             }
         }
+        // The names, before the lock goes: `tuiui start` looks for them.
+        self.sync_app_meta();
     }
 
     /// Load the seats file fresh, telling "no file" from "could not read"
@@ -6130,10 +6289,14 @@ mod tests {
         /// already dead, and its exit code is 0. A launch that exits 0 on
         /// purpose is a successful spawn, not a failed one.
         fast_exit_zero: bool,
+        /// The connection to this host has ended.
+        lost: bool,
+        by_service: bool,
+        metas: HashMap<u64, Vec<u8>>,
     }
     impl SeatTestHost {
         fn new() -> SeatTestHost {
-            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false, fast_exit_zero: false })) }
+            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false, fast_exit_zero: false, lost: false, by_service: false, metas: HashMap::new() })) }
         }
         /// Spawn an app the test controls; returns its id (it starts alive).
         fn spawn_app(&mut self) -> AppId {
@@ -6189,13 +6352,102 @@ mod tests {
         fn list(&self) -> Vec<AppId> {
             self.inner.lock().unwrap().alive.iter().filter(|(_, a)| **a).map(|(k, _)| AppId(*k)).collect()
         }
-        fn set_meta(&mut self, _id: AppId, _meta: Vec<u8>) {}
-        fn meta(&self, _id: AppId) -> Option<Vec<u8>> { None }
+        fn set_meta(&mut self, id: AppId, meta: Vec<u8>) {
+            self.inner.lock().unwrap().metas.insert(id.0, meta);
+        }
+        fn meta(&self, id: AppId) -> Option<Vec<u8>> {
+            self.inner.lock().unwrap().metas.get(&id.0).cloned()
+        }
+        fn connection_lost(&self) -> bool { self.inner.lock().unwrap().lost }
+        fn kept_by_service(&self) -> bool { self.inner.lock().unwrap().by_service }
         fn remove(&mut self, id: AppId) {
             // Like the real host: the exit code survives the removal (bounded
             // memory), a deliberate kill left none.
             self.inner.lock().unwrap().alive.remove(&id.0);
         }
+    }
+
+    /// One enabled seat of this instance.
+    fn one_seat(name: &str) -> crate::seats::Seats {
+        let args: Vec<String> = [name, "--cwd", "/", "--", "sleep", "300"].map(String::from).to_vec();
+        let seat = crate::seats::parse_add(&args, std::path::Path::new("/"), &crate::seats::Scope::current()).unwrap();
+        crate::seats::Seats { seats: vec![seat] }
+    }
+
+    fn core_with_seat(host: &SeatTestHost) -> SessionCore {
+        let mut core = SessionCore::with_apphost(80, 24, Config::default(), Box::new(SeatTestHost { inner: host.ctl() }));
+        core.seat_source_override = Some(one_seat("s"));
+        core.launch("s".into(), "sleep".into(), vec!["300".into()]);
+        core.launch("plain".into(), "sleep".into(), vec!["300".into()]);
+        core.sync_app_meta();
+        core
+    }
+
+    /// Only the connection ended and the app server still runs: no app may be
+    /// killed, neither through the old connection nor through the new one, where
+    /// the same ids stand for the same apps. No seat is opened a second time.
+    #[test]
+    fn a_lost_connection_alone_ends_no_app() {
+        let host = SeatTestHost::new();
+        let mut core = core_with_seat(&host);
+        host.ctl().lock().unwrap().lost = true;
+        core.notice_lost_app_server();
+        assert!(core.contents.is_empty(), "windows of an app server out of reach are gone");
+        host.ctl().lock().unwrap().lost = false;
+        core.finish_replacement(Replaced::Up(Box::new(SeatTestHost { inner: host.ctl() })));
+        assert_eq!(host.ctl().lock().unwrap().alive.values().filter(|a| **a).count(), 2, "both apps still run");
+        assert_eq!(core.contents.len(), 2, "both windows are back");
+        core.step_seat_watch();
+        assert_eq!(core.seat_watch_for_test("s"), Some((None, 0)), "nothing is restarted");
+        assert_eq!(core.tray.notif_count(), 0);
+    }
+
+    /// An app server of the installed service that was stopped on purpose stays
+    /// stopped, until an app is opened. Any other is started after the pause.
+    #[test]
+    fn the_next_app_server_is_left_to_the_service_that_ran_the_last_one() {
+        let long_ago = std::time::Instant::now().checked_sub(REPLACE_BACKOFF);
+        for by_service in [true, false] {
+            let host = SeatTestHost::new();
+            let mut core = core_with_seat(&host);
+            host.ctl().lock().unwrap().by_service = by_service;
+            host.ctl().lock().unwrap().lost = true;
+            core.notice_lost_app_server();
+            assert!(core.apphost_replace_pending(), "the daemon keeps looking with nobody attached");
+            assert!(!core.next_server_due(|| false), "whoever ended it may still be at it");
+            core.lost.as_mut().unwrap().looked = None;
+            assert!(core.next_server_due(|| true), "one that listens is used at once");
+            core.replace_state = long_ago;
+            core.lost.as_mut().unwrap().looked = None;
+            assert_eq!(core.next_server_due(|| false), !by_service);
+            core.launch("asked".into(), "sleep".into(), vec!["300".into()]);
+            assert!(core.next_server_due(|| false), "somebody opens an app");
+            core.start_replacement(|| Replaced::Failed(std::io::Error::other("test")));
+            let failed = core.wait_for_replacement(std::time::Duration::from_secs(5)).unwrap();
+            core.finish_replacement(failed);
+            assert!(!core.next_server_due(|| true), "a failed try is not repeated at once");
+        }
+    }
+
+    /// The seat comes back with the next app server, the plain app does not, and
+    /// a seat that takes the app server down each time is given up in the end.
+    #[test]
+    fn a_seat_that_takes_the_app_server_down_is_given_up() {
+        let mut host = SeatTestHost::new();
+        let mut core = core_with_seat(&host);
+        for round in 1..=crate::seatwatch::GIVE_UP_COUNT {
+            host.ctl().lock().unwrap().lost = true;
+            core.notice_lost_app_server();
+            host = SeatTestHost::new();
+            core.finish_replacement(Replaced::Up(Box::new(SeatTestHost { inner: host.ctl() })));
+            let (restart, exits) = core.seat_watch_for_test("s").unwrap();
+            assert_eq!(exits, round);
+            assert_eq!(restart.is_some(), round < crate::seatwatch::GIVE_UP_COUNT);
+            core.step_seat_watch_at(restart.unwrap_or(u64::MAX));
+            let open: Vec<&str> = core.app_keys.values().map(String::as_str).collect();
+            assert_eq!(open, if restart.is_some() { vec!["s"] } else { vec![] }, "round {round}");
+        }
+        assert!(!core.replace_attempted, "an old build is still replaced once it is idle");
     }
 
     /// A seat that ran healthily for over ten minutes and then crashes is

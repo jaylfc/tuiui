@@ -40,7 +40,9 @@
   "variants": [
    {
     "suffix": "⚠️",
-    "args": ["--dangerously-skip-permissions"],
+    "args": [
+     "--dangerously-skip-permissions"
+    ],
     "warn": "Runs Claude Code with --dangerously-skip-permissions: it can edit files and run commands without asking. Launch anyway?"
    }
   ],
@@ -54,6 +56,13 @@
   "category": "AI",
   "description": "Lightweight agentic coding assistant that runs in your terminal, powered by OpenAI models.",
   "homepage": "https://github.com/openai/codex"
+ },
+ {
+  "name": "Command Code",
+  "bin": "command-code",
+  "category": "AI",
+  "description": "A coding agent for the terminal that learns your coding taste.",
+  "homepage": "https://commandcode.ai"
  },
  {
   "name": "Continue CLI",
@@ -70,11 +79,32 @@
   "homepage": "https://github.com/charmbracelet/crush"
  },
  {
+  "name": "Cursor CLI",
+  "bin": "cursor-agent",
+  "category": "AI",
+  "description": "Cursor's coding agent for the terminal.",
+  "homepage": "https://cursor.com/cli"
+ },
+ {
+  "name": "Devin",
+  "bin": "devin",
+  "category": "AI",
+  "description": "Cognition's software engineering agent in the terminal.",
+  "homepage": "https://cli.devin.ai"
+ },
+ {
   "name": "Gemini CLI",
   "bin": "gemini",
   "category": "AI",
   "description": "An open-source AI agent that brings Gemini directly into your terminal for coding, file operations, and shell tasks.",
   "homepage": "https://github.com/google-gemini/gemini-cli"
+ },
+ {
+  "name": "GitHub Copilot",
+  "bin": "copilot",
+  "category": "AI",
+  "description": "GitHub's Copilot coding agent for the terminal.",
+  "homepage": "https://github.com/features/copilot/cli"
  },
  {
   "name": "Goose",
@@ -83,6 +113,13 @@
   "category": "AI",
   "description": "Open-source AI agent that runs in your terminal to automate coding, research, and engineering tasks across 15+ LLM providers.",
   "homepage": "https://goose-docs.ai"
+ },
+ {
+  "name": "Grok Build",
+  "bin": "grok",
+  "category": "AI",
+  "description": "xAI's coding agent for the terminal.",
+  "homepage": "https://docs.x.ai/build/overview"
  },
  {
   "name": "Grok CLI",
@@ -136,6 +173,13 @@
   "homepage": "https://llm.datasette.io"
  },
  {
+  "name": "Muse Code",
+  "bin": "muse",
+  "category": "AI",
+  "description": "Meta's coding agent for the terminal.",
+  "homepage": "https://dev.meta.ai"
+ },
+ {
   "name": "oh-my-pi",
   "bin": "omp",
   "category": "AI",
@@ -163,6 +207,13 @@
   "category": "AI",
   "description": "AI-driven software development agent that runs interactively in your terminal to write and execute code on your behalf.",
   "homepage": "https://github.com/All-Hands-AI/OpenHands"
+ },
+ {
+  "name": "Pi",
+  "bin": "pi",
+  "category": "AI",
+  "description": "A small, extensible coding agent for the terminal.",
+  "homepage": "https://pi.dev"
  },
  {
   "name": "Qwen Code",

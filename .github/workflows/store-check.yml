@@ -1,0 +1,112 @@
+name: Store check
+
+# Installs every app of assets/installs.json with `tuiui store install` on fresh
+# Linux and macOS machines: weekly, and for a pull request that touches this.
+# A weekly failure opens (or updates) an issue; nothing is ever committed.
+
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - assets/installs.json
+      - src/installs.rs
+      - src/installrun.rs
+      - src/cli_store.rs
+      - scripts/store_check.py
+      - .github/workflows/store-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs the vendors' installers, so it holds nothing worth taking: a token that
+  # can only read, and not even that one left in the checkout.
+  install:
+    name: install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked
+      # Root is refused before a download, and gets past that with the flag. The
+      # stand-in for curl only leaves a mark.
+      - name: Root has to insist
+        run: |
+          home="$(mktemp -d)"
+          mkdir "$home/bin"
+          printf '#!/bin/sh\ntouch "$HOME/asked"\nexit 7\n' > "$home/bin/curl"
+          chmod +x "$home/bin/curl"
+          as_root() { sudo env HOME="$home" PATH="$home/bin:/usr/bin:/bin" target/debug/tuiui store install devin --json "$@" || true; }
+          as_root | tee out
+          grep -q '"code":"root"' out
+          if [ "$(ls -A "$home")" != bin ]; then echo "it left something of root's:"; ls -lA "$home"; exit 1; fi
+          as_root --allow-root | tee out
+          grep -q '"code":"command_failed"' out
+          [ -e "$home/asked" ]
+      # A runner is in effect an administrator. Most people are not: Node.js and
+      # /usr/local belong to root, and sudo asks for a password nobody types.
+      - name: Take the rights of an administrator away
+        run: |
+          node="$(npm prefix -g)"
+          sudo chown -R 0:0 "$node"
+          sudo chmod -R go-w "$node"
+          sudo chown 0:0 /usr/local/bin
+          sudo chmod 755 /usr/local/bin
+          echo "$USER ALL=(ALL) PASSWD: ALL" > ask
+          sudo install -m 440 -o 0 -g 0 ask /etc/sudoers.d/zz-ask
+          sudo -k
+          if /usr/bin/sudo -n true 2>/dev/null; then echo "sudo still works without a password"; exit 1; fi
+          if [ -w /usr/local/bin ] || [ -w "$node/bin" ] || [ -w "$node/lib/node_modules" ]; then echo "still writable"; exit 1; fi
+      - name: Install every app
+        run: python3 scripts/store_check.py target/debug/tuiui report.md
+      - name: Show the report
+        if: always()
+        run: cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.os }}
+          path: report.md
+
+  tell:
+    needs: install
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          { echo "An app of the store could not be installed on a fresh machine: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; echo; cat reports/*/report.md; } > body.md
+          gh label create store-check -c D93F0B -d "An app of the store cannot be installed" 2>/dev/null || true
+          EXISTING="$(gh issue list --label store-check --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body-file body.md
+          else
+            gh issue create --title "Store: an app cannot be installed" --label store-check --body-file body.md
+          fi

@@ -194,6 +194,7 @@ pub fn run() -> std::io::Result<()> {
         }) {
             crate::rebind::AcceptOutcome::Client(s) => s,
             crate::rebind::AcceptOutcome::Tick => {
+                core.notice_lost_app_server();
                 core.pump_respawns();
                 core.pump_auto_answers();
                 core.step_seat_watch();
@@ -483,12 +484,17 @@ fn bring_up(
 /// one worker thread at a time and the session picks up the result.
 fn step_replacement(core: &mut SessionCore) {
     core.poll_replacement();
-    if core.replacement_running() || !core.apphost_replace_pending() || !core.replace_backoff_elapsed() {
+    if core.replacement_running() || !core.apphost_replace_pending() {
         return;
     }
     let path = crate::protocol::apphost_socket_path();
     if core.replacement_owed() {
-        core.start_replacement(move || bring_up_job(&path));
+        if core.next_server_due(|| socket_accepts(&path)) {
+            core.start_replacement(move || bring_up_job(&path));
+        }
+        return;
+    }
+    if !core.replace_backoff_elapsed() {
         return;
     }
     let should_ask = {
@@ -668,6 +674,7 @@ fn serve_client(
         // count as new on the next tick.
         let sources = core.sources_changed();
 
+        core.notice_lost_app_server();
         // The seat restart watch runs before `reap_dead`, so a seat's exit is
         // handled once and the relaunch happens even if the dead window is
         // reaped this same tick (tsk-cednkh, rule 2).

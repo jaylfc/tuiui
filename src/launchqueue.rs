@@ -54,6 +54,10 @@ impl LaunchQueue {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
     /// Everything that waits, in the order it was asked for.
     pub fn take(&mut self) -> Vec<Waiting> {
         std::mem::take(&mut self.waiting)

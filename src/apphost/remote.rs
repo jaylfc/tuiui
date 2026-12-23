@@ -98,12 +98,15 @@ pub struct RemoteAppHost {
     /// Set false by the reader loop when the app server closes the connection
     /// or a read fails: nobody will answer a request any more.
     connected: Arc<AtomicBool>,
+    by_service: bool,
 }
 
 impl RemoteAppHost {
     /// Connect to an already-running apphost at `path`.
     pub fn connect(path: &Path) -> std::io::Result<Self> {
         let writer = UnixStream::connect(path)?;
+        // Asked now: once it is gone, its process says nothing.
+        let by_service = crate::service::runs_app_server(&writer);
         let reader = writer.try_clone()?;
         let cache: Arc<Mutex<Cache>> = Arc::new(Mutex::new(Cache::default()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -133,7 +136,7 @@ impl RemoteAppHost {
             let connected = connected.clone();
             std::thread::spawn(move || reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected));
         }
-        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected })
+        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service })
     }
 
     /// Tell the apphost process to exit (full shutdown). Best-effort.
@@ -165,6 +168,7 @@ fn reader_loop_buffered(
     // a request made right now cannot wait for an answer that never comes.
     connected.store(false, Ordering::SeqCst);
     pending_replace.lock().unwrap().clear();
+    pending.lock().unwrap().clear();
 }
 
 fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending_replace: &PendingReplace, inflight: &Inflight) {
@@ -329,6 +333,10 @@ impl AppHost for RemoteAppHost {
             self.inflight.lock().unwrap().remove(&req_id);
             return Err(e);
         }
+        if !self.connected.load(Ordering::SeqCst) {
+            // Drops the sender: nobody will answer, so do not wait for it.
+            self.pending.lock().unwrap().remove(&req_id);
+        }
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(id)) => Ok(id),
             Ok(Err(e)) => {
@@ -367,6 +375,14 @@ impl AppHost for RemoteAppHost {
 
     fn build_version(&self) -> Option<String> {
         self.cache.lock().unwrap().build.clone()
+    }
+
+    fn connection_lost(&self) -> bool {
+        !self.connected.load(Ordering::SeqCst)
+    }
+
+    fn kept_by_service(&self) -> bool {
+        self.by_service
     }
 
     fn ask_replace_if_idle(&mut self) -> Option<mpsc::Receiver<bool>> {

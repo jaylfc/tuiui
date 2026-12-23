@@ -30,6 +30,7 @@
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
 
 mod cli_seat;
+mod cli_store;
 
 use std::ffi::{CString, OsString};
 use std::io::Write;
@@ -294,6 +295,7 @@ fn run() -> std::io::Result<()> {
         Some("places") => places(&rest),
         Some("launch") => launch(&rest),
         Some("seat") => cli_seat::run(&rest),
+        Some("store") => cli_store::run(&rest),
         Some("tile") => ctl(&tuiui::session::ClientMsg::TileAll),
         Some("theme") => match rest.first() {
             Some(name) => ctl(&tuiui::session::ClientMsg::SetTheme(name.clone())),
@@ -317,7 +319,7 @@ fn run() -> std::io::Result<()> {
         },
         Some(other) => {
             eprintln!(
-                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, tile, theme, msg, service, --instance DIR <command>, --daemon)"
+                "tuiui: unknown command '{other}' (try: open, attach, kill, kill-app, ps, places, view, reload, restart, send, launch, seat, store, tile, theme, msg, service, --instance DIR <command>, --daemon)"
             );
             std::process::exit(2);
         }
@@ -384,8 +386,19 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
         Ok(s) => bound(&s),
         Err(_) => return Err(NO_DAEMON.into()),
     }
-    wait_apphost(std::time::Instant::now() + Duration::from_secs(3));
-    let before = query_app_list().map_err(|e| e.to_string())?.apps;
+    // No app server: the last one ended, and its apps with it. The daemon keeps
+    // the launch and starts the next one for it, so send it all the same.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let before = loop {
+        match query_app_list() {
+            Ok(l) => break Some(l.apps),
+            Err(e) if !e.no_host() && !e.ended() => return Err(e.to_string()),
+            Err(_) if std::time::Instant::now() >= deadline => break None,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut away = before.is_none();
+    let before = before.unwrap_or_default();
     // A given name is the app's address, so two running apps never share one.
     if la.name.is_some() {
         if let Some(a) = tuiui::pslist::app_targets(&before).iter().find(|a| a.alive && a.launch_name == name) {
@@ -401,13 +414,16 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     }
     // The daemon spawns asynchronously: poll the apphost for the new app.
     let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut away = false;
+    let limit = if away { 10 } else { 5 };
+    let deadline = std::time::Instant::now() + Duration::from_secs(limit);
+    let named = |a: &tuiui::apphost::AppListEntry| {
+        tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name)
+    };
     loop {
         let now = match query_app_list() {
             Ok(l) => l.apps,
-            // The app server is being replaced: the desktop opens the app in the
-            // next one.
+            // The app server ended or is being replaced: the desktop opens the
+            // app in the next one.
             Err(e) => {
                 away = true;
                 if std::time::Instant::now() >= deadline {
@@ -422,23 +438,24 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
         // The next app server counts its apps from 1 again.
         let is_new = |a: &tuiui::apphost::AppListEntry| known.get(&a.app).is_none_or(|pid| away && *pid != a.pid);
         let fresh: Vec<_> = now.iter().filter(|a| is_new(a)).collect();
-        let found = fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None });
+        // It also opens the saved seats again, so there only the name tells.
+        let found = if away {
+            fresh.iter().find(|a| named(a))
+        } else {
+            fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None })
+        };
         if let Some(app) = found {
             // The window meta (and so the launch name app targets use) reaches
             // the apphost just after the spawn. Return only once it has, so a
             // script can `launch --name x` and then `send x` straight away.
             // Not the label: the app may have changed its title already.
             let id = app.app;
-            let named = |apps: &[tuiui::apphost::AppListEntry]| {
-                apps.iter().any(|a| {
-                    a.app == id && tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name)
-                })
-            };
+            let is_named = |apps: &[tuiui::apphost::AppListEntry]| apps.iter().any(|a| a.app == id && named(a));
             let meta_deadline = std::time::Instant::now() + Duration::from_secs(3);
-            let mut have = named(&now);
+            let mut have = is_named(&now);
             while !have && std::time::Instant::now() < meta_deadline {
                 std::thread::sleep(Duration::from_millis(50));
-                have = named(&query_app_list().map_err(|e| e.to_string())?.apps);
+                have = is_named(&query_app_list().map_err(|e| e.to_string())?.apps);
             }
             if !have {
                 tuiui::dbg_log(&format!("launch: app {id} not yet named {name:?} after 3s"));
@@ -446,7 +463,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             return Ok(Launched { app: id, pid: app.pid, name });
         }
         if std::time::Instant::now() >= deadline {
-            return Err("tuiui launch: no new app appeared within 5s (is the command valid? If the app server is just being replaced, the app still opens)".into());
+            return Err(format!("tuiui launch: no new app appeared within {limit}s (is the command valid? If the app server is just being replaced, the app still opens)"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1059,8 +1076,10 @@ enum ListError {
     /// Could not connect; usually no apphost is running (see `no_host`).
     Connect(std::io::Error),
     Io(std::io::Error),
-    /// It answered, but not with a list (too old, busy, closed early).
+    /// It answered, but not with a list (too old, busy).
     Refused(String),
+    /// It closed the connection before the list.
+    Closed(String),
 }
 
 impl ListError {
@@ -1070,6 +1089,16 @@ impl ListError {
         use std::io::ErrorKind::{ConnectionRefused, NotFound};
         matches!(self, ListError::Connect(e) if matches!(e.kind(), NotFound | ConnectionRefused))
     }
+
+    /// It took the connection and dropped it: it was just ending.
+    fn ended(&self) -> bool {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+        match self {
+            ListError::Closed(_) => true,
+            ListError::Io(e) => matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for ListError {
@@ -1077,7 +1106,7 @@ impl std::fmt::Display for ListError {
         match self {
             ListError::Connect(_) => f.write_str("tuiui: no apphost running (start it with `tuiui`)"),
             ListError::Io(e) => write!(f, "tuiui: {e}"),
-            ListError::Refused(line) => f.write_str(line),
+            ListError::Refused(line) | ListError::Closed(line) => f.write_str(line),
         }
     }
 }
@@ -1162,7 +1191,7 @@ fn query_app_list() -> Result<AppList, ListError> {
             // the request and see what happens.
             0
         }
-        None => return Err(ListError::Refused("tuiui: apphost closed before sending roster".into())),
+        None => return Err(ListError::Closed("tuiui: apphost closed before sending roster".into())),
     };
     if proto < LIST_APPS_MIN_PROTO && proto != 0 {
         // A peer that explicitly declared proto=1 doesn't speak ListApps.
@@ -1183,7 +1212,7 @@ fn query_app_list() -> Result<AppList, ListError> {
         let evt: HostEvt = match tuiui::apphost::proto::recv(&mut r) {
             Ok(Some(e)) => e,
             Err(e) => return Err(busy_or(e)),
-            Ok(None) => return Err(ListError::Refused("tuiui: apphost closed before replying".into())),
+            Ok(None) => return Err(ListError::Closed("tuiui: apphost closed before replying".into())),
         };
         if let HostEvt::AppList { apps } = evt {
             return Ok(AppList { proto, server, apps });
