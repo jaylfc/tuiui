@@ -1,12 +1,12 @@
-//! Wakes the app server's connection threads when there is something to send,
-//! so that they sleep while nothing happens.
+//! Wakes a thread when there is something to do for it, so that it sleeps while
+//! nothing happens: the app server's connection threads, and the desktop loop.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-/// One connection thread that waits for changes.
+/// One thread that waits for changes.
 pub struct Waiter {
     thread: Thread,
     news: AtomicBool,
@@ -32,6 +32,18 @@ impl Waiter {
         self.news.load(Ordering::SeqCst)
     }
 
+    /// Sleep until something changed or `until` is reached. The registered
+    /// thread only.
+    pub fn wait_until(&self, until: Instant) {
+        while !self.is_set() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::park_timeout(left);
+        }
+    }
+
     /// When the last change came.
     pub fn last_change(&self) -> Instant {
         self.since + Duration::from_nanos(self.last.load(Ordering::SeqCst))
@@ -49,7 +61,7 @@ impl Waiter {
     }
 }
 
-/// All connection threads of one app host.
+/// All threads that wait for the same changes.
 #[derive(Clone, Default)]
 pub struct Wakers(Arc<Mutex<Vec<Weak<Waiter>>>>);
 

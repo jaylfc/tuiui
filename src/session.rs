@@ -284,6 +284,14 @@ pub enum ClientMsg {
     SnapFocused(SnapZone),
     /// Tile all windows into the configured grid (one-shot).
     TileAll,
+    /// The client got through to a saved system with mosh, after the person
+    /// asked for it there: it is no longer kept on ssh.
+    MoshWorks {
+        name: String,
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+    },
     /// Toggle auto-tile mode.
     ToggleAutoTile,
     /// Send the focused window to grid cell N (1-based, row-major).
@@ -458,8 +466,11 @@ pub enum ClientMsg {
     LaunchWarnYes,
     /// Dismiss the launch-warning dialog (Esc / n) without launching.
     LaunchWarnNo,
-    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill`.
+    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill`,
+    /// after it has asked.
     Shutdown,
+    /// Open the "Shut down tuiui?" dialog (`Ctrl+Space` then `Q`).
+    AskShutdown,
     /// Restart the frontend only, keeping the apphost (and apps) alive.
     Reload,
     /// Detach the currently attached client (apps keep running). Sent on the
@@ -522,6 +533,15 @@ pub enum ClientMsg {
 }
 
 impl ClientMsg {
+    /// Whether this ends running apps, or answers "yes" to a question on screen
+    /// about it. `tuiui msg` does not pass these on.
+    pub fn ends_apps(&self) -> bool {
+        matches!(
+            self,
+            ClientMsg::Shutdown | ClientMsg::ConfirmCloseYes | ClientMsg::ActivityKill | ClientMsg::ActivityConfirmKill
+        )
+    }
+
     /// What the debug log says about this message: its name, and content only
     /// for the variants listed here. A new variant logs its name alone, until
     /// someone decides that its content is never typed text, an argument or
@@ -601,6 +621,9 @@ pub struct SessionCore {
     /// the user's apps) is needed for everything to work. The dialog gives
     /// them a chance to save work first.
     compat_dialog: bool,
+    /// Its "Restart app server" button is selected. Off when it opens: Enter
+    /// alone keeps the apps.
+    compat_yes: bool,
     /// Set once the user was warned (so Settings can show the restart row even
     /// after the dialog is dismissed).
     apphost_outdated: bool,
@@ -681,6 +704,8 @@ pub struct SessionCore {
     launch_warn: LaunchWarn,
     /// Shared host-state snapshot refreshed by the daemon's `SystemPoller`.
     tray_state: std::sync::Arc<std::sync::RwLock<crate::system::SystemState>>,
+    /// Wakes the loop that draws this session, for what happens on other threads.
+    wakers: crate::apphost::wake::Wakers,
     /// Something in here changed since the last [`take_changed`](Self::take_changed).
     changed: bool,
     /// What the host and the tray looked like at the last
@@ -836,6 +861,7 @@ impl SessionCore {
             remote_fms: HashMap::new(),
             transfer: None,
             compat_dialog: false,
+            compat_yes: false,
             apphost_outdated: false,
             logs_win: None,
             activity_win: None,
@@ -900,6 +926,7 @@ impl SessionCore {
             quiet_apply: false,
             replace_state: None,
             replace_job: None,
+            wakers: Default::default(),
             replace_owed: false,
             lost: None,
             launch_queue: LaunchQueue::default(),
@@ -1047,8 +1074,10 @@ impl SessionCore {
             lost.tried = true;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let wakers = self.wakers.clone();
         std::thread::spawn(move || {
             let _ = tx.send(work());
+            wakers.wake_all();
         });
         self.replace_job = Some(rx);
     }
@@ -1397,7 +1426,12 @@ impl SessionCore {
                 }
             }
             Some(crate::settings::SettingsAction::RestartApphost) => {
-                self.restart_apphost();
+                // It closes every app, so the dialog asks first.
+                if self.host_app_count() > 0 {
+                    self.open_compat_dialog();
+                } else {
+                    self.restart_apphost();
+                }
             }
             Some(crate::settings::SettingsAction::InstallUpdate) => {
                 // Remember to reopen Settings on the Updates screen after the
@@ -1434,7 +1468,7 @@ impl SessionCore {
                 "compat: apphost proto {proto} < required {min} with {} app(s) - raising safety dialog",
                 self.host_app_count()
             ));
-            self.compat_dialog = true;
+            self.open_compat_dialog();
             self.set_apphost_outdated(true);
             return;
         }
@@ -1487,6 +1521,7 @@ impl SessionCore {
     /// `restore_windows_from_host` if anything is still listed.
     pub fn set_apphost(&mut self, apphost: Box<dyn AppHost>) {
         self.apphost = apphost;
+        self.apphost.wake_on_change(&self.wakers);
         // tsk-b7wpsh review 13436 item B: `set_apphost` is only ever called to
         // swap in a replacement after an old-build app server has exited, so a
         // swap means a replacement has been performed this daemon life. Record
@@ -1548,12 +1583,24 @@ impl SessionCore {
     /// apphost and reload the frontend; the fresh daemon spawns a new-binary
     /// apphost.
     fn restart_apphost(&mut self) {
-        crate::dbg_log("compat: user confirmed app-server restart (apps will close)");
+        crate::dbg_log(&format!("stop: restart of the app server, confirmed on screen: all {} apps", self.host_app_count()));
         write_reopen_hint(Ui_SETTINGS_UPDATES);
         self.apphost.shutdown_host();
         self.compat_dialog = false;
         self.apphost_outdated = false;
         self.reload = true;
+    }
+
+    /// Ask whether the app server may restart, with "Keep apps" selected.
+    fn open_compat_dialog(&mut self) {
+        self.compat_dialog = true;
+        self.compat_yes = false;
+    }
+
+    /// "Keep apps": the restart stays available in Settings > Updates.
+    fn keep_apps(&mut self) {
+        crate::dbg_log("compat: user chose to keep apps for now");
+        self.compat_dialog = false;
     }
 
     /// Whether the post-update compat dialog is showing (modal).
@@ -1613,15 +1660,18 @@ impl SessionCore {
         buf.set(0, d.h - 1, b('\u{2570}'));
         buf.set(d.w - 1, d.h - 1, b('\u{256F}'));
         let n = self.host_app_count();
-        buf.write_str(2, 2, "This update needs to restart the app server.", t.text, t.window_bg);
+        buf.write_str(2, 2, "Restart the app server for this update?", t.text, t.window_bg);
         buf.write_str(2, 3, &format!("Your {n} running app(s) will CLOSE when it restarts."), t.close_fg, t.window_bg);
         buf.write_str(2, 5, "Save your work first, then restart - or keep apps", t.dim, t.window_bg);
         buf.write_str(2, 6, "running for now (restart later in Settings > Updates).", t.dim, t.window_bg);
         let (keep, restart) = compat_dialog_buttons(self.w, self.h);
         let keep_s = format!("{:^width$}", "Keep apps", width = keep.w as usize);
-        buf.write_str(keep.x - d.x, keep.y - d.y, &keep_s, t.text, t.active_bg);
-        let restart_s = format!("{:^width$}", "Restart app server", width = restart.w as usize);
-        buf.write_str(restart.x - d.x, restart.y - d.y, &restart_s, t.close_fg, t.accent);
+        let (keep_c, restart_c) =
+            if self.compat_yes { ((t.text, t.active_bg), t.picked_button()) } else { (t.picked_button(), (t.close_fg, t.active_bg)) };
+        buf.write_str(keep.x - d.x, keep.y - d.y, &keep_s, keep_c.0, keep_c.1);
+        let restart_l = if restart.w < 20 { "Restart" } else { "Restart app server" };
+        let restart_s = format!("{:^width$}", restart_l, width = restart.w as usize);
+        buf.write_str(restart.x - d.x, restart.y - d.y, &restart_s, restart_c.0, restart_c.1);
         vec![crate::compositor::Layer { z: 6500, origin: Point::new(d.x, d.y), buf, opacity: 1.0, scissor: None }]
     }
 
@@ -2217,6 +2267,14 @@ impl SessionCore {
         self.tray_state = state;
     }
 
+    /// Wake these threads when something for this session happens on another one:
+    /// an app shows something, a thumbnail or the next app server is ready.
+    pub fn wake_on_change(&mut self, wakers: crate::apphost::wake::Wakers) {
+        self.apphost.wake_on_change(&wakers);
+        self.thumb_loader.wake_on_finish(&wakers);
+        self.wakers = wakers;
+    }
+
     /// Whether an app or the tray changed since the last call. Ask before
     /// draining the app events of a tick: what arrives after this answer counts
     /// for the next one.
@@ -2300,12 +2358,26 @@ impl SessionCore {
         self.power_menu.form_open()
     }
 
+    /// Keep whether a saved system is always connected to with ssh.
+    /// Two of them can have the same name.
+    fn set_ssh_only(&mut self, (name, host, port): (&str, &str, Option<u16>), ssh_only: bool) {
+        match crate::systems::set_ssh_only(&mut self.systems, (name, host, port), ssh_only, crate::systems::save) {
+            None => {}
+            Some(Ok(())) => crate::dbg_log(&format!("systems: '{name}' ({host}) ssh_only={ssh_only}")),
+            Some(Err(e)) => crate::dbg_log(&format!("systems: '{name}' ({host}) ssh_only={ssh_only}, save failed: {e}")),
+        }
+    }
+
     /// Carry out a confirmed power-menu outcome (button click or form submit).
     fn apply_power_outcome(&mut self, outcome: PowerOutcome) {
         match outcome {
             PowerOutcome::Detach => self.quit = true,
             PowerOutcome::Reload => self.reload = true,
-            PowerOutcome::Shutdown => self.shutdown = true,
+            PowerOutcome::Shutdown => {
+                crate::dbg_log(&format!("stop: the desktop's Shut Down dialog, confirmed on screen: the app server and {} apps", self.apphost.list().len()));
+                self.shutdown = true;
+            }
+            PowerOutcome::SshOnly { name, host, port, ssh_only } => self.set_ssh_only((&name, &host, port), ssh_only),
             PowerOutcome::Switch(spec) => {
                 crate::dbg_log(&format!("systems: switch to '{}' ({})", spec.name, spec.host));
                 self.switch_to = Some(spec);
@@ -2698,6 +2770,17 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // If the confirm-close dialog is open, handle navigation keys here
                 // BEFORE any app routing. Right/Tab -> select_next, Left/BackTab -> select_prev.
                 // Any other key is swallowed (never typed into the app while modal is open).
+                let switch = matches!(bytes.as_slice(), b"\x1b[C" | b"\x1b[D" | b"\x1b[Z" | b"\t");
+                if self.compat_dialog {
+                    self.compat_yes ^= switch;
+                    return;
+                }
+                if self.power_menu.confirm_open() {
+                    if switch {
+                        self.power_menu.confirm_switch();
+                    }
+                    return;
+                }
                 if self.confirm_close.is_open() {
                     match bytes.as_slice() {
                         b"\x1b[C" | b"\t" => { // Right arrow or Tab
@@ -2756,6 +2839,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     self.sync_app_size(id);
                 }
             }
+            ClientMsg::MoshWorks { name, host, port } => self.set_ssh_only((&name, &host, port), false),
             ClientMsg::TileAll => {
                 let grid = self.grid();
                 self.wm.tile_all(grid, self.cfg.tile_gap);
@@ -2945,6 +3029,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
                         if self.disable_seat_for_app(app_id) {
+                            self.log_stop(AppId(app_id), "the Activity Monitor");
                             self.apphost.kill(AppId(app_id));
                         }
                     }
@@ -2954,6 +3039,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 if let Some(a) = self.focused_activity_mut() {
                     if let Some(app_id) = a.request_kill_selected() {
                         if self.disable_seat_for_app(app_id) {
+                            self.log_stop(AppId(app_id), "the Activity Monitor");
                             self.apphost.kill(AppId(app_id));
                         }
                     }
@@ -3150,6 +3236,20 @@ or a remote-side error — its authorized_keys was left untouched)",
             ClientMsg::RenameCancel => {
                 self.rename = None;
             }
+            ClientMsg::ConfirmCloseYes if self.compat_dialog => {
+                if self.compat_yes {
+                    self.restart_apphost();
+                } else {
+                    self.keep_apps();
+                }
+            }
+            ClientMsg::ConfirmCloseYes if self.power_menu.confirm_open() => {
+                if let Some(outcome) = self.power_menu.confirm_key() {
+                    self.apply_power_outcome(outcome);
+                }
+            }
+            ClientMsg::ConfirmCloseNo if self.compat_dialog => self.keep_apps(),
+            ClientMsg::ConfirmCloseNo if self.power_menu.confirm_open() => self.power_menu.close(),
             ClientMsg::ConfirmCloseYes => {
                 if let Some(action) = self.confirm_close.confirm() {
                     match action {
@@ -3173,6 +3273,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             ClientMsg::LaunchWarnNo => self.launch_warn.cancel(),
             ClientMsg::Shutdown => self.shutdown = true,
+            ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
             ClientMsg::Reload => self.reload = true,
             ClientMsg::DetachClient => {
                 self.quit = true;
@@ -4166,10 +4267,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             if restart.contains(p) {
                 self.restart_apphost();
             } else if keep.contains(p) || !compat_dialog_rect(self.w, self.h).contains(p) {
-                // "Keep apps" (or a click outside): dismiss; the restart stays
-                // available in Settings → Updates once work is saved.
-                crate::dbg_log("compat: user chose to keep apps for now");
-                self.compat_dialog = false;
+                self.keep_apps();
             }
             return;
         }
@@ -4586,6 +4684,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     }
                 }
                 if let Some(app_id) = activity_kill {
+                    self.log_stop(AppId(app_id), "the Activity Monitor");
                     self.apphost.kill(AppId(app_id));
                 }
                 if store_activate {
@@ -4703,6 +4802,16 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
+    /// The log line of an app a person ends on screen. One that has ended
+    /// already is only cleared away, which is no stop.
+    fn log_stop(&mut self, aid: AppId, by: &str) {
+        if self.apphost.is_alive(aid) {
+            let cmd = self.apphost.launch_cmd(aid).map(|(c, _)| c).unwrap_or_default();
+            let cmd = crate::stopask::plain(cmd.rsplit('/').next().unwrap_or(&cmd));
+            crate::dbg_log(&format!("stop: {by}, confirmed on screen: app {} ({cmd})", aid.0));
+        }
+    }
+
     /// Detach from an app window: minimize it, the app keeps running. Not a
     /// close, so it is logged separately and never touches the close log.
     fn detach(&mut self, id: WindowId) {
@@ -4738,6 +4847,9 @@ or a remote-side error — its authorized_keys was left untouched)",
         if let Some(WinContent::App(aid)) = self.contents.remove(&id) {
             // An app server that is only out of reach keeps its apps.
             if cause != CloseCause::AppServerLost {
+                if matches!(cause, CloseCause::ConfirmClick | CloseCause::ConfirmKey) {
+                    self.log_stop(aid, "the close dialog");
+                }
                 self.apphost.kill(aid);
                 self.apphost.remove(aid);
             }
@@ -4835,8 +4947,8 @@ or a remote-side error — its authorized_keys was left untouched)",
             filemanager_context: self.filemanager_context(),
             desktop_editing: self.desktop_editing(),
             renaming: self.renaming(),
-            confirm_close: self.confirm_close_open(),
-            confirm_close_nav: self.confirm_close_open(),
+            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
+            confirm_close_nav: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
             launch_warn: self.launch_warn_open(),
             power_editing: self.power_form_editing(),
             logs_focused: self.focused_is_logs(),
@@ -5982,13 +6094,16 @@ const Ui_SETTINGS_UPDATES: u8 = 1;
 
 /// Path of the reopen-hint file (per-user socket dir, so it's reload-scoped).
 fn reopen_hint_path() -> std::path::PathBuf {
-    crate::protocol::socket_dir().join("reopen-hint")
+    // A unit test must not write into the desktop of whoever runs it.
+    let dir = if cfg!(test) { Config::path().unwrap().with_file_name("run") } else { crate::protocol::socket_dir() };
+    dir.join("reopen-hint")
 }
 
 /// Persist a one-shot UI reopen hint for the next frontend start.
 fn write_reopen_hint(code: u8) {
-    let _ = std::fs::create_dir_all(crate::protocol::socket_dir());
-    let _ = std::fs::write(reopen_hint_path(), [code]);
+    let path = reopen_hint_path();
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(path, [code]);
 }
 
 /// Read and consume the reopen hint (deleted after reading).
@@ -6178,8 +6293,10 @@ fn compat_dialog_rect(w: i32, h: i32) -> Rect {
 fn compat_dialog_buttons(w: i32, h: i32) -> (Rect, Rect) {
     let d = compat_dialog_rect(w, h);
     let by = d.y + d.h - 2;
-    let keep = Rect::new(d.x + 2, by, 16, 1);
-    let restart_w = 24;
+    // In a dialog narrower than 46 columns they are shorter, so that a
+    // click on one is never one on the other.
+    let (keep_w, restart_w) = if d.w >= 46 { (16, 24) } else { (11, 9) };
+    let keep = Rect::new(d.x + 2, by, keep_w, 1);
     let restart = Rect::new(d.x + d.w - 2 - restart_w, by, restart_w, 1);
     (keep, restart)
 }
@@ -6382,6 +6499,62 @@ mod tests {
                 assert!(crate::apphost::proto::PROTO_VERSION >= crate::apphost::proto::MIN_COMPAT);
             }
         }
+    }
+
+    #[test]
+    fn keep_apps_never_restarts_the_app_server_on_a_narrow_screen() {
+        for w in 20..120 {
+            let (keep, restart) = compat_dialog_buttons(w, 30);
+            for x in keep.x..keep.x + keep.w {
+                assert!(!restart.contains(Point::new(x, keep.y)), "{w} columns: {keep:?} {restart:?}");
+            }
+            let d = compat_dialog_rect(w, 30);
+            assert!(keep.x > d.x && restart.x + restart.w < d.x + d.w, "{w} columns: {keep:?} {restart:?} in {d:?}");
+        }
+    }
+
+    /// Whoever runs these tests has settings and a desktop of their own.
+    #[test]
+    fn unit_tests_do_not_write_into_the_real_settings_or_desktop() {
+        let tmp = std::env::temp_dir();
+        let config = Config::path().unwrap();
+        assert!(config.starts_with(&tmp), "{config:?}");
+        assert_ne!(reopen_hint_path().parent(), Some(crate::protocol::socket_dir().as_path()));
+    }
+
+    #[test]
+    fn restarting_the_app_server_from_settings_asks_first() {
+        let mut core = SessionCore::new(100, 30, Config::default());
+        core.apply(ClientMsg::Launch {
+            name: "work".into(),
+            command: "sleep".into(),
+            args: vec!["300".into()],
+            cwd: None,
+            maximized: false,
+            answers: Vec::new(),
+            answer_timeout: 0,
+        });
+        assert_eq!(core.host_app_count(), 1);
+        // The row in Settings, Updates: one Enter closed every app before.
+        let row = |core: &mut SessionCore| {
+            core.open_settings();
+            let s = core.focused_settings_mut().unwrap();
+            s.set_apphost_outdated(true);
+            s.select_restart_row_for_test();
+            core.apply(ClientMsg::SettingsToggle);
+        };
+        for keep in [ClientMsg::ConfirmCloseYes, ClientMsg::ConfirmCloseNo] {
+            row(&mut core);
+            assert!(core.compat_dialog_open() && !core.reload, "it asks");
+            assert!(core.frame_flags().confirm_close_nav, "the keys go to the dialog");
+            core.apply(keep);
+            assert!(!core.compat_dialog_open() && !core.reload, "Enter alone and Esc keep the apps");
+        }
+        row(&mut core);
+        core.apply(ClientMsg::Key(b"\t".to_vec()));
+        core.apply(ClientMsg::ConfirmCloseYes);
+        assert!(core.reload, "selected and confirmed");
+        core.shutdown();
     }
 
     /// A fully controllable apphost for the seat-watch unit tests: the test
@@ -7920,6 +8093,9 @@ mod tests {
         fn build_version(&self) -> Option<String> {
             self.inner.lock().unwrap().build.clone()
         }
+        fn wake_on_change(&mut self, wakers: &crate::apphost::wake::Wakers) {
+            wakers.wake_all();
+        }
     }
 
     /// tsk-b7wpsh review item 1 (RED on 8f22ffc): swapping the app server must
@@ -8078,6 +8254,25 @@ mod tests {
             core.poll_replacement();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// The desktop loop sleeps meanwhile: the finished job wakes it, and the
+    /// next app server is told whom to wake.
+    #[test]
+    fn a_finished_replacement_wakes_the_desktop_and_so_does_the_next_app_server() {
+        let mut core = SessionCore::with_apphost(100, 30, Config::default(), Box::new(ReplaceTestHost::new(None, 11)));
+        let wakers = crate::apphost::wake::Wakers::default();
+        let waiter = wakers.register();
+        core.wake_on_change(wakers);
+        let tx = swap(&mut core);
+        waiter.clear();
+        tx.send(new_server()).unwrap_or_else(|_| panic!("the worker is gone"));
+        waiter.wait_until(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        assert!(waiter.is_set(), "the finished job");
+        waiter.clear();
+        core.poll_replacement();
+        assert!(!core.replacement_running(), "woken before the result was there");
+        assert!(waiter.is_set(), "the next app server was not told whom to wake");
     }
 
     fn new_server() -> Replaced {

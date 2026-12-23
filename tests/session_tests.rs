@@ -1374,3 +1374,29 @@ fn closing_a_window_drops_its_unmatched_answers() {
     );
     core.shutdown();
 }
+
+/// `Ctrl+Space` then `Q` once ended everything at a single key. It opens the
+/// Shut Down dialog now, and Enter alone keeps the apps.
+#[test]
+fn shutting_down_from_the_keyboard_asks_first() {
+    let mut core = SessionCore::new(100, 30, Config::default());
+    let enter = || ClientMsg::ConfirmCloseYes;
+    core.apply(ClientMsg::AskShutdown);
+    let flags = core.frame_flags();
+    assert!(flags.confirm_close && flags.confirm_close_nav, "the keys go to the dialog");
+    core.apply(enter());
+    assert!(!core.shutdown_requested() && !core.frame_flags().confirm_close, "Enter is Cancel");
+
+    core.apply(ClientMsg::AskShutdown);
+    core.apply(ClientMsg::Key(b"\x1b[C".to_vec()));
+    core.apply(ClientMsg::ConfirmCloseNo);
+    assert!(!core.shutdown_requested(), "Esc is Cancel, whatever is selected");
+
+    core.apply(ClientMsg::AskShutdown);
+    core.apply(enter());
+    core.apply(ClientMsg::AskShutdown);
+    core.apply(ClientMsg::Key(b"\t".to_vec()));
+    core.apply(enter());
+    assert!(core.shutdown_requested(), "Shut Down was selected and confirmed");
+    core.shutdown();
+}

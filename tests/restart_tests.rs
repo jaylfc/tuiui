@@ -1,6 +1,8 @@
 //! `tuiui restart`: the real binary against a private HOME / XDG_RUNTIME_DIR /
 //! USER, so it never touches a real session.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -47,7 +49,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.run(&["kill"]);
+        let _ = common::stop(&["kill"], |a| self.run(a));
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -83,7 +85,7 @@ fn restart_replaces_the_program_keeping_the_app_id() {
     let old_pid = launched["pid"].as_u64();
     wait_capture(&env, &id_s, "one");
 
-    let out = env.run(&["restart", "--json", &id_s, "--", "sh", "-c", "echo two; sleep 30", "--json"]);
+    let out = common::stop(&["restart", "--json", &id_s, "--", "sh", "-c", "echo two; sleep 30", "--json"], |a| env.run(a));
     assert!(out.status.success(), "restart: {out:?}");
     let v: serde_json::Value = serde_json::from_str(&text(&out.stdout)).expect("json on stdout");
     assert_eq!(v["app"], id);
@@ -106,7 +108,7 @@ fn restart_replaces_the_program_keeping_the_app_id() {
     assert!(mine[0]["args"].to_string().contains("echo two"), "ps shows the new command: {ps}");
 
     // Plain output, and a bare `--` relaunches the stored command.
-    let out = env.run(&["restart", &id_s, "--"]);
+    let out = common::stop(&["restart", &id_s, "--"], |a| env.run(a));
     assert!(out.status.success(), "{out:?}");
     assert!(text(&out.stdout).starts_with(&format!("restarted app {id} (pid ")), "{}", text(&out.stdout));
     wait_capture(&env, &id_s, "two");
@@ -188,6 +190,6 @@ fn restart_refuses_an_old_apphost_with_the_exact_message() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         text(&out.stderr),
-        "tuiui: the running app server is too old for restart (proto 6, needs 7). It updates the next time the app server starts, for example after tuiui kill (this closes all apps)."
+        "tuiui: the running app server is too old for restart (proto 6, needs 7). It updates the next time the app server starts, for example after `tuiui kill`, which closes ALL apps and asks first."
     );
 }

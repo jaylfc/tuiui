@@ -37,6 +37,7 @@ pub fn parse(args: &[String]) -> Result<SendArgs, String> {
                 break;
             }
             v if v.starts_with("--") => return Err(format!("unknown option {v}\n{USAGE}")),
+            v if app.is_none() && v.starts_with('-') => return Err(format!("unknown option {v}\n{USAGE}")),
             v if app.is_none() => {
                 app = Some(v.to_string());
             }

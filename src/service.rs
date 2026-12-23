@@ -400,6 +400,20 @@ fn apphost_answers() -> bool {
     std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok()
 }
 
+/// Whether installing or uninstalling the service ends the app server that runs
+/// now, and its apps. systemd leaves a running one alone at an install; launchd
+/// has to unload the agent first, and cannot say whose app server answers.
+pub fn ends_app_server(installs: bool) -> bool {
+    match backend() {
+        Backend::Launchd => launchd_plist_path(LAUNCHD_LABEL).is_some_and(|p| p.exists()) && apphost_answers(),
+        Backend::Systemd => {
+            !installs
+                && std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok_and(|s| runs_app_server(&s))
+        }
+        Backend::Profile | Backend::Unsupported => false,
+    }
+}
+
 /// Install + start the per-user service for this platform. `end_daemon` stops a
 /// running daemon and waits until it is gone.
 pub fn install(end_daemon: fn()) -> io::Result<()> {

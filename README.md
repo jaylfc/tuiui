@@ -23,7 +23,7 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 - **Default Apps** — a configurable file-type → app map (**Settings → Default Apps**): images open in the built-in viewer, text/code in your `$EDITOR`, and you can cycle the handler for each role. The file manager uses it to open files "just like a real OS."
 - **Desktop icons** — clickable icons on the wallpaper, merged from your live `~/Desktop` folder and pinned shortcuts, **auto-refreshing within ~2s** when something else (a terminal, the file manager) changes the folder. Double-click to open (via Default Apps), drag to rearrange (snaps to a grid, positions persisted), and right-click for a context menu (open / rename / move to Trash / new folder). Image files show thumbnails on Kitty-graphics terminals.
 - **App launcher** — a Windows-95-style **cascading menu** (a one-click **Shell** quick-launch first, then categories that fly out submenus of apps on hover/arrow) *and* a Spotlight search overlay. Navigate the cascade by mouse (hover to open, click to launch) or keyboard (`↑/↓`, `→` into a submenu, `←` back, `Enter` to launch). A **`+` button** at the dock's bottom-left opens a new shell instantly. Installed catalog apps that are **CLI tools rather than TUIs** (gum, himalaya, khal, …) show a **`CLI` tag** and launch into a shell with the tool's `--help` printed first — ready to use, instead of a window that runs-and-exits.
-- **App store** — browse/search/install from a curated, **100%-verified** catalog of **600+** TUIs — including a dedicated **AI** category (Claude Code, Gemini CLI, Aider, opencode, Codex, Crush, Goose, Plandex, …) and a full **terminal office suite** (word processor, spreadsheets, presentations, email, calendar, contacts, notes) — OS-aware so Linux-only tools never show on macOS and vice-versa. If an app needs a toolchain you don't have (Go, Rust, Node, Python), the installer **detects it and offers to install it first**.
+- **App store** — browse/search/install from a curated, **100%-verified** catalog of **600+** TUIs — including a dedicated **AI** category (Claude Code, Gemini CLI, Aider, opencode, Codex, Crush, Goose, …) and a full **terminal office suite** (word processor, spreadsheets, presentations, email, calendar, contacts, notes) — OS-aware so Linux-only tools never show on macOS and vice-versa. If an app needs a toolchain you don't have (Go, Rust, Node, Python), the installer **detects it and offers to install it first**.
 - **Custom apps** — add your own launcher entries (name + command) from **Settings → Apps**.
 - **Working-directory picker** — launching a coding agent (Claude Code, Aider, …) opens a browsable file-tree so it starts in the project you choose; remembers recent directories. Installing Claude Code also adds a **Claude Code ⚠️** launcher variant running `--dangerously-skip-permissions` — behind a **warning dialog** so it's never launched by accident (your own `[[launcher]]` entries can set a `warn` message too).
 - **Theming** — four built-in palettes (midnight, nord, gruvbox, dracula), switchable live from **Settings → Appearance**.
@@ -33,7 +33,7 @@ It's a multiplexer at heart — like tmux, but with windows and a mouse: apps ru
 - **Scriptable from any shell**: `tuiui start` runs the desktop headless, `tuiui launch` opens apps (`--cwd`, `--name`, `--max`, `--json`), `tuiui ps --json` lists them with their name, directory, coding tool and agent state (`tuiui ps --watch --json` keeps printing every change), `tuiui send` types into an app, `tuiui capture` / `tuiui text` read its screen or scrollback, `tuiui wait` blocks until a Claude Code app is idle, blocked or exited, `tuiui restart` swaps the program in a pane, and `tuiui view` / `tuiui open` show one app or the whole desktop in another terminal (only those two, `attach` and bare `tuiui` need a terminal). Apps are addressed by id or name; see [Scripting](#scripting).
 - **Bare-console mouse (Linux)** — on a raw Linux VT with no GUI terminal, tuiui reads the mouse directly from the **gpm** daemon (`apt install gpm`); see [the gpm section](#mouse-on-a-bare-linux-console-gpm).
 - **In-app updater** — check for and install updates from **Settings → Updates**. The default **main** channel installs the latest **prebuilt release** (a fast download, not a source recompile), reloads, and reopens Settings on the Updates screen — apps intact. A **dev** channel (toggle in the same section) tracks the dev branch from source for testing. Mouse-clickable. Updates never close your running apps. After an update the daemon also replaces an app server still on the older build on its own, as soon as it owns no running app (and **Settings → Updates** shows a **Restart app server** row if it is still busy), so you no longer have to run `tuiui kill` by hand to pick up an app-server fix (this needs an app server from 0.3.1 or later; for an older one, save your work and use that row once); if an update ever needed the restart while apps were running, a **safety dialog** warns you first and lets you save your work.
-- **Systems switcher** — hop between tuiui sessions on different machines from the power menu (**host name ▾ → Systems**). Saved machines show a live **●/○ reachability dot** and switch in one click over ssh; **+ Add Remote…** asks for an ssh target (+ optional password and per-system theme), then transfers your SSH key (`ssh-copy-id`, generating one if needed), installs tuiui on the remote (mac / Linux / WSL2) plus **gpm** for console mouse, and connects. Exiting the remote session drops you straight back into your local desktop — whose apps never stopped. Each system can carry its **own theme**, applied on attach via `TUIUI_THEME`. Passwords are used once for the key copy (via `sshpass`, which the installer sets up) and never saved.
+- **Systems switcher** — hop between tuiui sessions on different machines from the power menu (**host name ▾ → Systems**). Saved machines show a live **●/○ reachability dot** and switch in one click, over **[mosh](https://mosh.org)** when both machines have it and over ssh otherwise (see [Switching with mosh](#switching-with-mosh)); **+ Add Remote…** asks for an ssh target (+ optional password and per-system theme), then transfers your SSH key (`ssh-copy-id`, generating one if needed), installs tuiui on the remote (mac / Linux / WSL2) plus **gpm** for console mouse, and connects. Exiting the remote session drops you straight back into your local desktop — whose apps never stopped. Each system can carry its **own theme**, applied on attach via `TUIUI_THEME`. Passwords are used once for the key copy (via `sshpass`, which the installer sets up) and never saved.
 - **Remote files** — every saved system gets a **Files on <name>** entry in the launcher (Systems category): browse the remote machine's disk over ssh, make/rename/trash folders, and **copy files between machines** — `Ctrl+C` in one window, `Ctrl+V` in another, and tuiui runs the `scp` in the background (local↔remote and remote↔remote via `scp -3`).
 - **AI assistant** — the **✦** menubar button opens a persistent chat panel (or a floating window — pick in **Settings → Assistant**) running **[opencode](https://opencode.ai)**: one model-agnostic (Claude / GPT / Gemini / local via Ollama), MCP-extensible CLI rather than a menu of frameworks. The agent's instructions live in the repo's [`agent/`](agent/) pack — embedded in the binary and stamped as `AGENTS.md` into `~/.local/share/tuiui/assistant/` on every launch (the convention opencode reads), and that folder is forced as the agent's cwd. The briefing covers its role, the desktop-control CLI (`tuiui launch/tile/theme/msg`), the logs, the repo (so it can fix bugs and open PRs), **and all your saved systems** — so the agent can ssh/scp across your machines ("get that file from my ubuntu box onto this desktop") with the keys Add Remote already installed; the systems list is synced to remotes during setup so the assistant knows the same machines everywhere. The chat survives detach and reloads; install opencode from the Store with setup tips shown in the detail pane. Want broader OS/computer-use control? Add an MCP server in opencode's config — the panel inherits it. **Switch the agent between opencode and hermes in Settings → Assistant** (or point the panel at any other binary via `assistant_command` in config.toml).
 - **Logs viewer** — launcher → **tuiui → Logs** opens a live view of `~/tuiui-debug.log` (logging is always on): scroll with `↑/↓/PgUp/PgDn` or the wheel, press **`c` to copy the log to your terminal's clipboard** (OSC 52 — works in Ghostty/Kitty/WezTerm, even over ssh), `r` to refresh. Perfect for pasting into a bug report.
@@ -56,11 +56,11 @@ tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with m
 | `Ctrl+Space` then `r` | **Rename** the focused window (type a new name, Enter) | `tuiui msg '"RenameFocused"'` |
 | `Ctrl+Space` then `?` (or `h`) | **Help**: show this shortcut cheatsheet in-app (any key dismisses) | `tuiui msg '"ToggleHelp"'` |
 | `Ctrl+Space` then `q` | Detach (apps keep running in the background) | `tuiui msg '"DetachClient"'` (what `tuiui attach --takeover` sends) |
-| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app) | `tuiui kill` |
+| `Ctrl+Space` then `Q` | Shut down (stops the daemon and every app). Asks first, with **Cancel** selected: `←`/`→` or `Tab` to select **Shut Down**, then `Enter` | `tuiui kill` (asks too) |
 
 Without the leader: `Ctrl+Alt+↑` / `↓` maximize / minimize, `Ctrl+Alt+←` / `→` snap left / right, `Ctrl+Alt+q` detaches.
 
-Exit/Restart/Shutdown live in the top-right **host-name menu** (`▾`): **Exit** detaches, **Restart** reloads the UI keeping apps alive, **Shutdown** stops everything. **Systems** cascades the machine switcher: click a saved machine to ssh into its tuiui session (its `✕` opens a confirm, with an opt-in toggle to also revoke this PC's SSH key on that host), or **+ Add Remote…** to set up a new one (Tab/↑↓ between fields, `←`/`→` picks the theme, Enter connects). Setup also copies your terminal's **terminfo** to the remote (so Ghostty/Kitty `TERM`s like `xterm-ghostty` don't break curses apps there — with an automatic `xterm-256color` fallback on every connect) and syncs your saved-systems list. Troubleshooting a switch: every step logs to `~/tuiui-debug.log` (open it in-app via launcher → tuiui → **Logs**, press `c` to copy it); `TUIUI_DEBUG=1` additionally prints the exact ssh/setup script before it runs.
+Exit/Restart/Shutdown live in the top-right **host-name menu** (`▾`): **Exit** detaches, **Restart** reloads the UI keeping apps alive, **Shutdown** stops everything. **Systems** cascades the machine switcher: click a saved machine to open its tuiui session (its `⚙` sets how to connect; its `✕` opens a confirm, with an opt-in toggle to also revoke this PC's SSH key on that host), or **+ Add Remote…** to set up a new one (Tab/↑↓ between fields, `←`/`→` picks the theme, Enter connects). Setup also copies your terminal's **terminfo** to the remote (so Ghostty/Kitty `TERM`s like `xterm-ghostty` don't break curses apps there — with an automatic `xterm-256color` fallback on every connect) and syncs your saved-systems list. Troubleshooting a switch: every step logs to `~/tuiui-debug.log` (open it in-app via launcher → tuiui → **Logs**, press `c` to copy it); `TUIUI_DEBUG=1` additionally prints the exact ssh, mosh and setup commands.
 
 CLI: `tuiui places [--json]` lists the places your `places_command` hook reports, and `tuiui launch --place <id> <command> [args]` opens a window running the command there through your `remote_launch` template. Both are off until configured; there is no launcher menu for places yet.
 
@@ -68,7 +68,7 @@ Forget a shortcut? Press **`Ctrl+Space` then `?`** for the in-app cheatsheet.
 
 Set the grid (rows × columns), gap, and auto-tile from **Settings → Windows**.
 
-In the **Activity Monitor** (`Ctrl+Space` then `A`): `↑`/`↓` select an app, `Enter` or `k` kills it (confirm with `Enter`/`y`, cancel with `Esc`/`n`), `K` kills every exited app, `r` refreshes, `Esc` closes. From scripts: `tuiui ps --json` and `tuiui kill-app <app|all>`.
+In the **Activity Monitor** (`Ctrl+Space` then `A`): `↑`/`↓` select an app, `Enter` or `k` kills it (confirm with `Enter`/`y`, cancel with `Esc`/`n`), `K` kills every exited app, `r` refreshes, `Esc` closes. From scripts: `tuiui ps --json` and `tuiui kill-app <app|all>` (it asks first, see [Commands that end apps ask first](#commands-that-end-apps-ask-first)).
 
 In the **working-directory picker** (opens when launching a coding agent): `↑`/`↓` to move, `→`/`←` to expand/collapse, `n` to make a new folder, `.` to toggle hidden dirs, `Enter` to open there, `Esc` to cancel.
 
@@ -125,7 +125,7 @@ tuiui wait <app> --for idle|blocked|working|paused|exited|change [--after MS] [-
                           # exit 3 on the default 600 s timeout
 tuiui attach             # attach (or `tuiui open` to take over from another client)
                          # Ctrl+Space then q detaches; everything keeps running
-tuiui kill               # stop the daemon and its apps
+tuiui kill               # stop the daemon and its apps (asks first)
 ```
 
 #### Saved seats
@@ -207,7 +207,7 @@ Update later from inside the app (**Settings → Updates → Check / Update**), 
 
 ```bash
 cargo install --git https://github.com/jaylfc/tuiui --force
-tuiui kill && tuiui     # restart the daemon onto the new build
+tuiui reload            # restart the desktop onto the new build; apps keep running
 ```
 
 For an instance you named, put `--instance DIR` in both commands; without it they act on the default one.
@@ -255,10 +255,11 @@ tuiui view <app>  # show one app full-screen here (Ctrl+Space q to leave);
                  # --read-only watches without sending input or resizing (numeric id only)
 tuiui capture <app>  # print the last N lines of an app's screen (--lines N, --json)
 tuiui send <app> [--enter] [--keys] <text>  # type into an app (--keys reads names like C-c Up Enter)
-tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, same window
-tuiui kill-app <app|all>  # kill one hosted app (`all` reaps exited apps)
+tuiui restart <app> [-- <cmd> [args]]  # replace the program in an app's pane, same window (asks first)
+tuiui kill-app <app|all>  # kill one hosted app, asks first (`all` reaps exited apps)
 tuiui version   # print the version (--json adds the protocol numbers)
-tuiui kill       # shut the daemon down (closes all windows)
+tuiui kill       # shut the daemon down (closes all windows), asks first
+tuiui <command> --help   # how to use a command; help never runs it
 
 # Control a running desktop from any shell (also how the AI assistant drives it):
 tuiui launch btop          # open a new window running btop
@@ -274,6 +275,41 @@ down** from the top-right host-name menu (`▾`), `tuiui kill`, or `Ctrl+Space` 
 `Q`. That same menu also has **Restart** (reload the UI, apps stay alive — see
 *live updates* above). The socket lives in a per-user `0700` directory
 (`$XDG_RUNTIME_DIR` or the temp dir).
+
+#### Commands that end apps ask first
+
+`tuiui kill`, `kill-app`, `restart` and `seat stop` ask before they end a running
+app, and `service uninstall` (on macOS `service install` too) before it ends the
+app server. In a terminal you see what would stop and answer `y`; `Enter` alone
+keeps everything running. A script, or an agent inside a tuiui window, is not
+asked but refused: nothing is stopped, the exit code is 6, and the text says what
+would end, whether the caller's own session is among it, and the exact command
+that confirms it:
+
+```console
+$ tuiui kill </dev/null
+tuiui kill: nothing was stopped, this needs a confirmation.
+This would end the app server of /run/user/1000/tuiui-me and 2 running sessions:
+  app 1  work  (claude, working)
+  app 2  logs  (tail, unknown)
+You do not run inside one of them, as far as the process list shows.
+If all of this is meant to end, run exactly:
+  tuiui --instance /run/user/1000/tuiui-me kill --confirm 7e4b0c1d
+The code is only for this list. If it changes, tuiui asks again.
+```
+
+The code fits these sessions only: when one starts or ends in between, tuiui
+refuses again and shows the new list. For scripts, `--json` gives the same as one
+line of JSON (not for `service`, which has no `--json`):
+
+```bash
+code=$(tuiui kill-app work --json | jq -r '.confirm // empty')    # .sessions lists what would end
+[ -z "$code" ] || tuiui kill-app --confirm "$code" work
+```
+
+`tuiui reload` ends no app and does not ask. Every stop leaves one line in
+`~/tuiui-debug.log`: which command, from which process or app, and how it was
+confirmed.
 
 Configuration lives at `~/.config/tuiui/config.toml` (see [example below](#configuration)). On first run with no config, tuiui opens your `$SHELL` and auto-detects installed TUIs.
 
@@ -304,7 +340,7 @@ and to have `tuiui start` open your [saved seats](#saved-seats) once each time:
 ```bash
 tuiui service install      # set up and start the service for this platform
 tuiui service status       # what is installed, what runs, and whether it starts at boot
-tuiui service uninstall    # remove it; on macOS and systemd this closes the desktop and its apps
+tuiui service uninstall    # remove it; on macOS and systemd this closes the desktop and its apps (asks first)
 ```
 
 Per platform (chosen automatically):
@@ -387,6 +423,27 @@ This project is currently developed and tested on **macOS** using **[Ghostty](ht
 - **Missing terminfo (containers):** `tuiui attach` (and bare `tuiui` / `tuiui open`) never fails on a missing terminfo entry. When `TERM` (e.g. `xterm-kitty` from Kitty or `foot` from Foot) has no terminfo entry in the container, tuiui falls back to `xterm-256color` for the client and any daemon it spawns, and logs `term: no terminfo for <term>, using xterm-256color` to `~/tuiui-debug.log`. The original `TERM` is preserved in `TUIUI_ORIG_TERM` so Kitty graphics keep working; set `TERM=xterm-256color` by hand only if you want to skip the fallback.
 
 Persistent remote sessions work today: the daemon + apphost run on the host and keep your apps alive, so you can SSH in, `tuiui attach`, detach (or just drop the connection), and reattach later — from the same terminal, a different one, or another machine — and find everything exactly where you left it.
+
+### Switching with mosh
+
+The machine switcher uses [mosh](https://mosh.org) by itself when it can. The session then survives a closed lid or a change of network, and on a slow line your typing shows at once. It needs:
+
+- mosh **1.4 or newer** on both machines. If one of them has none, tuiui offers to install it with apt, dnf or pacman, or else with Homebrew: it shows the exact command and runs it only after your `y`, in your terminal, so `sudo` asks you there. After an `n` it uses ssh and does not ask again for that machine. If the packages of that system only have an older mosh (Ubuntu 22.04, for example), it does not offer them,
+- a UTF-8 locale here,
+- UDP ports 60000 to 61000 open towards the other machine. tuiui tries this first, for 4 seconds at most.
+
+If one of these is missing, the switch goes over ssh as before, and one line says why, for example `mosh could not reach it, using ssh`. All steps share one ssh connection, so ssh asks for a password once.
+
+If the other machine goes away for good, mosh keeps waiting for it and shows `Last contact … [To quit: Ctrl-^ .]`: press `Ctrl+^`, then `.`, to get back to your own desktop.
+
+**mosh shows no pictures, and it passes on neither your ssh agent nor forwarded ports.** If you want them on a machine, keep it on ssh: **host name ▾ → Systems**, the **⚙** next to the machine, **Always use ssh**. The same dialog has **Install mosh and connect…**, also after an earlier `n` (the machines you said no for are the lines of `~/.config/tuiui/mosh-not-wanted`). In `~/.config/tuiui/systems.toml` the setting is `ssh_only = true`; run `tuiui reload` after you change the file:
+
+```toml
+[[systems]]
+name = "studio"
+host = "me@studio.local"
+ssh_only = true
+```
 
 ## Configuration
 

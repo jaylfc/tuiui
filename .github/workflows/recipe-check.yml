@@ -1,0 +1,67 @@
+name: Recipe check
+
+# Really installs the apps whose store recipe a pull request changes, on fresh
+# Linux and macOS machines, and looks for the program the store starts.
+
+on:
+  pull_request:
+    paths:
+      - assets/recipes.json
+      - assets/catalog.json
+      - scripts/recipe_check.py
+      - .github/workflows/recipe-check.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recipe-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runs other people's installers, so it holds nothing worth taking: a token
+  # that can only read, and not even that one left in the checkout.
+  install:
+    name: install (${{ matrix.os }}, ${{ matrix.shard }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        shard: ["0/4", "1/4", "2/4", "3/4"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      # What a person who builds from source has: a compiler and the usual
+      # libraries. A recipe that needs more has to bring it.
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -qy cmake pipx pkg-config libncurses-dev libasound2-dev libssl-dev libdbus-1-dev
+      - name: Tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pipx pkgconf
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install every changed app
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: python3 scripts/recipe_check.py report.md --since "$(git merge-base "$BASE" HEAD)"
+      - name: Show the report
+        if: always()
+        run: cat report.md >> "$GITHUB_STEP_SUMMARY"
