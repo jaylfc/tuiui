@@ -14,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use tuiui::session::ClientMsg;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tuiui");
 
@@ -755,4 +756,145 @@ fn removing_the_service_asks_about_the_app_server_it_runs() {
     let all = if mac { confirmed(&["service", "uninstall"], &code(&o).unwrap()) } else { vec!["service".into(), "uninstall".into()] };
     let o = e.run_with(&all.iter().map(String::as_str).collect::<Vec<_>>(), &vars);
     assert!(o.status.success() && ended() && !file.exists(), "{}\n{}", show(&o), calls());
+}
+
+/// An attached desktop without a terminal. It keeps the newest flags.
+struct Desktop {
+    s: std::os::unix::net::UnixStream,
+    asks: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Desktop {
+    fn attach(e: &Env) -> Desktop {
+        let s = std::os::unix::net::UnixStream::connect(e.inst().join("daemon.sock")).unwrap();
+        let (frames, asks) = (std::io::BufReader::new(s.try_clone().unwrap()), std::sync::Arc::<std::sync::atomic::AtomicBool>::default());
+        let seen = asks.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::split(frames, b'\n').map_while(Result::ok) {
+                let f: tuiui::protocol::FrameMsg = serde_json::from_slice(&line).expect("a frame");
+                seen.store(f.flags.confirm_close_nav, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let mut d = Desktop { s, asks };
+        d.send(&[ClientMsg::Resize { w: 120, h: 40 }]);
+        d
+    }
+
+    fn send(&mut self, msgs: &[ClientMsg]) {
+        for m in msgs {
+            tuiui::apphost::proto::send(&mut self.s, m).unwrap();
+        }
+    }
+
+    fn dialog(&self, e: &Env, open: bool) {
+        e.until(if open { "no dialog" } else { "the dialog stays" }, || self.asks.load(std::sync::atomic::Ordering::SeqCst) == open);
+    }
+}
+
+/// The dialog has "Cancel" selected. The other button ends everything, and an
+/// app server that asks for the note finds one.
+#[test]
+fn the_shut_down_dialog_ends_the_desktop_and_the_app_server() {
+    let e = Env::new("w");
+    e.ok(&["start"]);
+    e.launch("one");
+    let before = (e.live(), e.servers());
+    let mut d = Desktop::attach(&e);
+    d.send(&[ClientMsg::AskShutdown]);
+    d.dialog(&e, true);
+    d.send(&[ClientMsg::ConfirmCloseYes]);
+    d.dialog(&e, false);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!((e.live(), e.servers()), before, "Enter alone keeps everything");
+    d.send(&[ClientMsg::AskShutdown]);
+    d.dialog(&e, true);
+    d.send(&[ClientMsg::Key(b"\t".to_vec()), ClientMsg::ConfirmCloseYes]);
+    e.until("the confirmed dialog did not end them", || !before.1.into_iter().flatten().any(|p| ours(p, &e.inst())));
+    e.until("the app stays", || tuiui::procs::proc(before.0[0].1 as u32).is_none_or(|p| p.zombie));
+    assert!(!e.log().contains("without a confirmation"), "{}", e.log());
+}
+
+/// Settings show the row only for an app server of another build. This one is
+/// the test itself, and it decides about a stop as the real one does.
+#[test]
+fn restarting_the_app_server_from_settings_reaches_it_with_a_note() {
+    use tuiui::apphost::proto::{recv, send, HostEvt, HostReq, RosterEntry};
+    let e = Env::new("x");
+    let sock = e.inst().join("apphost.sock");
+    let server = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    // What it found at each stop: a note for this process, or none.
+    let stops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (heard, inst) = (stops.clone(), e.inst());
+    std::thread::spawn(move || {
+        for c in server.incoming().map_while(Result::ok) {
+            let (heard, inst) = (heard.clone(), inst.clone());
+            std::thread::spawn(move || {
+                let mut w = c.try_clone().unwrap();
+                let mut r = std::io::BufReader::new(c);
+                let apps = vec![RosterEntry { app: 1, meta: vec![], pid: Some(std::process::id()) }];
+                let _ = send(&mut w, &HostEvt::Roster { apps, proto: 11, build: Some("0.0.0-old".into()) });
+                while let Ok(Some(req)) = recv::<HostReq, _>(&mut r) {
+                    match req {
+                        HostReq::ReplaceIfIdle { req_id } => {
+                            let _ = send(&mut w, &HostEvt::ReplaceResult { req_id, replaced: false, reason: Some("running app".into()) });
+                        }
+                        HostReq::Shutdown => heard.lock().unwrap().push(tuiui::stopnote::allows_me(&inst)),
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    e.ok(&["start"]);
+    let daemon = e.servers()[0].expect("no desktop process");
+    let mut d = Desktop::attach(&e);
+    d.send(&[ClientMsg::OpenSettings, ClientMsg::SettingsNextSection, ClientMsg::SettingsNextSection]);
+    d.send(&[ClientMsg::SettingsDown, ClientMsg::SettingsDown, ClientMsg::SettingsDown, ClientMsg::SettingsToggle]);
+    d.dialog(&e, true);
+    d.send(&[ClientMsg::ConfirmCloseYes]);
+    d.dialog(&e, false);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(stops.lock().unwrap().is_empty() && e.servers()[0] == Some(daemon), "Enter alone keeps the apps");
+    d.send(&[ClientMsg::SettingsToggle]);
+    d.dialog(&e, true);
+    d.send(&[ClientMsg::Key(b"\t".to_vec()), ClientMsg::ConfirmCloseYes]);
+    e.until("the app server was never told", || !stops.lock().unwrap().is_empty());
+    assert_eq!(*stops.lock().unwrap(), [true], "it would have refused the confirmed stop");
+    e.until("the desktop did not reload", || !ours(daemon, &e.inst()));
+    std::fs::remove_file(&sock).unwrap();
+}
+
+/// The supervisor ends the app server. The desktop process is left over, and
+/// `service` ends it with a note of its own.
+#[test]
+fn removing_the_service_ends_the_desktop_that_used_it() {
+    let e = Env::new("z");
+    e.ok(&["start"]);
+    let [Some(daemon), Some(server)] = e.servers() else { panic!("nothing runs") };
+    let mac = cfg!(target_os = "macos");
+    let env: Vec<(String, String)> =
+        e.vars().into_iter().filter(|(k, _)| ["USER", "XDG_RUNTIME_DIR", "TMPDIR"].contains(k)).map(|(k, v)| (k.to_string(), v)).collect();
+    let (file, text) = if mac {
+        ("home/Library/LaunchAgents/co.uk.janlabs.tuiui-apphost.plist", tuiui::service::launchd_plist("co.uk.janlabs.tuiui-apphost", BIN, &env))
+    } else {
+        ("home/config/systemd/user/tuiui-apphost.service", tuiui::service::systemd_unit(BIN, &env))
+    };
+    std::fs::create_dir_all(e.root.join(file).parent().unwrap()).unwrap();
+    std::fs::write(e.root.join(file), text).unwrap();
+    // The folder in place of the socket keeps the desktop from starting the next
+    // app server, as it would for one that no service ran. Stopped first, or the
+    // server would bind its path again.
+    let sock = e.inst().join("apphost.sock").display().to_string();
+    let end = format!("kill -STOP {server}; rm -f '{sock}'; mkdir -p '{sock}/taken'; kill -KILL {server}");
+    for name in ["systemctl", "launchctl"] {
+        let text = format!("#!/bin/sh\ncase \"$*\" in *MainPID*) echo MainPID={server};; *disable*|bootout*) {end};; esac 2>/dev/null\nexit 0\n");
+        std::fs::write(e.root.join("bin").join(name), text).unwrap();
+    }
+    let o = e.run(&["service", "uninstall"]);
+    assert_eq!(o.status.code(), Some(EXIT_ASK), "{}", show(&o));
+    assert!(ours(daemon, &e.inst()) && ours(server, &e.inst()), "it asked, and ended something");
+    let o = e.confirm(&["service", "uninstall"], &o);
+    assert!(o.status.success() && !show(&o).contains("did not exit") && !show(&o).contains("can not be stopped"), "{}", show(&o));
+    e.until("the desktop process is left over", || !ours(daemon, &e.inst()));
+    assert!(!e.log().contains("without a confirmation"), "{}", e.log());
 }
