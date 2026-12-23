@@ -120,7 +120,7 @@ echo \"mosh $*\" | tr '\\n' ' ' >> {log}; echo >> {log}\n"
     let programs = Programs { ssh, mosh, not_wanted: Some(d.0.join("conf/not-wanted")) };
     // Nothing on this machine may be installed from a test: say no from before.
     if version.is_none() {
-        d.keep("conf/not-wanted", "me@box:2222\n");
+        d.keep("conf/not-wanted", "this machine\n");
     }
     let status = connect(spec, &programs, true, &mut person).unwrap();
     let said = person.read;
@@ -261,7 +261,7 @@ impl Person for Printed {
         println!("SAID {line}");
     }
     fn agrees(&mut self, _: &str) -> Option<bool> {
-        None
+        std::env::var_os("TUIUI_TEST_YES").map(|_| true)
     }
 }
 
@@ -323,6 +323,20 @@ fn without_an_answer_or_after_a_failure_it_is_ssh_and_nothing_is_kept() {
     assert!(ran.len() == 2 && ran[1] == "ssh", "{ran:?}");
 }
 
+#[test]
+fn a_no_for_this_machine_counts_wherever_the_person_goes() {
+    utf8();
+    let d = Dir::new("here");
+    // A machine without a known package manager makes no offer at all.
+    let programs = Programs { ssh: d.script("ssh", "exit 0\n"), mosh: d.path("none"), not_wanted: Some(d.0.join("not-wanted")) };
+    let mut person = Somebody { answers: vec![false, false], ..Default::default() };
+    for host in ["me@one", "me@two"] {
+        connect(&SwitchSpec { host: host.into(), ..spec(false) }, &programs, true, &mut person).unwrap();
+    }
+    let kept = d.read("not-wanted");
+    assert!(matches!((person.asked, kept.as_str()), (1, "this machine\n") | (0, "")), "{} {kept}", person.asked);
+}
+
 /// Not a test: the process that [`the_real_programs`] runs in a terminal.
 #[test]
 #[ignore]
@@ -377,7 +391,7 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
         .unwrap();
     let up = wait(10, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
 
-    let go = || {
+    let go = |types: Option<(&str, &str)>| {
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
         let _ = fs::remove_file(d.0.join("there"));
         let pty = native_pty_system().openpty(PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
@@ -385,12 +399,22 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
         c.args(["--ignored", "--exact", "connects_in_a_terminal", "--nocapture"]);
         c.env("TUIUI_TEST_SSH", &ssh);
         c.env("TERM", "xterm-256color");
+        if types.is_some() {
+            c.env("TUIUI_TEST_YES", "1");
+        }
         let mut child = pty.slave.spawn_command(c).unwrap();
         drop(pty.slave);
         let mut out = pty.master.try_clone_reader().unwrap();
+        let mut keys = pty.master.take_writer().unwrap();
+        let types = types.map(|(at, what)| (at.to_string(), what.to_string()));
         let text = std::thread::spawn(move || {
-            let mut all = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut out, &mut all);
+            let (mut all, mut some, mut types) = (Vec::new(), [0; 4096], types);
+            while let Ok(n @ 1..) = std::io::Read::read(&mut out, &mut some) {
+                all.extend_from_slice(&some[..n]);
+                if let Some((_, what)) = types.take_if(|(at, _)| String::from_utf8_lossy(&all).contains(at.as_str())) {
+                    std::io::Write::write_all(&mut keys, what.as_bytes()).unwrap();
+                }
+            }
             String::from_utf8_lossy(&all).into_owned()
         });
         let ended = wait(30, || child.try_wait().unwrap().is_some());
@@ -402,13 +426,34 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
         (ended, text.join().unwrap(), d.read("there"))
     };
     let logins = |d: &Dir| d.read("sshd.log").matches("Accepted publickey").count();
-    let open = go();
+    let open = go(None);
     let after_open = logins(&d);
     let noted = d.read(".cache/tuiui/mosh-server");
     // A server that names a port nobody listens on: packets that never arrive.
     d.script("bin/mosh-server", &format!("[ \"$1\" = --version ] && exec {real} --version\n{real} \"$@\" | sed 's/^MOSH CONNECT [0-9]*/MOSH CONNECT 60999/'\n"));
-    let lost = go();
+    let lost = go(None);
     let after_lost = logins(&d);
+    // A machine without mosh: everything but mosh is on its PATH, and sudo and
+    // apt-get are stand-ins. This sudo wants a password at a terminal. Only on
+    // Linux, where the look does not find mosh in a folder of its own accord.
+    let install = cfg!(target_os = "linux").then(|| {
+        fs::remove_file(d.0.join("bin/mosh-server")).unwrap();
+        fs::create_dir(d.0.join("sys")).unwrap();
+        for f in fs::read_dir("/usr/bin").unwrap().chain(fs::read_dir("/bin").unwrap()).flatten() {
+            if !["mosh-server", "sudo", "apt-get"].iter().any(|n| f.file_name() == *n) {
+                let _ = std::os::unix::fs::symlink(f.path(), d.0.join("sys").join(f.file_name()));
+            }
+        }
+        d.script("bin/sudo", "if [ ! -e \"$HOME/asked\" ]; then\n[ -t 0 ] && [ -t 1 ] || exit 1\nstty -echo; printf 'password for sudo: '; read -r p; stty echo; echo\n[ \"$p\" = secret ] || exit 1\ntouch \"$HOME/asked\"\nfi\nexec \"$@\"\n");
+        d.script("bin/apt-get", &format!("echo \"$*\" >> \"$HOME/apt\"\n[ \"$1\" = update ] || ln -s {real} \"$HOME/bin/mosh-server\"\n"));
+        sshd.kill().unwrap();
+        sshd.wait().unwrap();
+        let conf = d.read("sshd_config").replace(&format!(":{path} "), &format!(":{} ", p("sys")));
+        fs::write(d.0.join("sshd_config"), conf).unwrap();
+        sshd = Command::new("/usr/sbin/sshd").args(["-D", "-e", "-f", &p("sshd_config")]).stderr(fs::File::create(d.0.join("sshd.log")).unwrap()).spawn().unwrap();
+        assert!(wait(10, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()));
+        (go(Some(("password for sudo: ", "secret\n"))), logins(&d), d.read("apt"))
+    });
     sshd.kill().unwrap();
     sshd.wait().unwrap();
 
@@ -423,4 +468,11 @@ PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={} PATH=
     assert!(ended && text.contains("SAID mosh could not reach it, using ssh"), "{text}\n{log}");
     assert!(there.contains("nord") && !there.contains("mosh-server"), "{there}");
     assert_eq!(after_lost, 2, "still one login each\n{log}");
+    if let Some(((ended, text, there), logins, apt)) = install {
+        assert!(ended && text.contains("SAID This would install it there: sudo apt-get update && sudo apt-get install -y mosh"), "{text}\n{log}");
+        assert_eq!(apt, "update\ninstall -y mosh\n", "{text}");
+        assert!(text.contains("SAID using mosh") && there.contains("mosh-server"), "{text}\n{there}");
+        assert!(!text.contains("secret"), "a password does not show: {text}");
+        assert_eq!(logins, 1, "installing needs no second login\n{log}");
+    }
 }

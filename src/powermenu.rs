@@ -727,7 +727,7 @@ impl PowerMenu {
             let (mark, fg) = if l.ssh_only { ("▣", t.accent) } else { ("☐", t.text) };
             buf.write_str(cb.x - d.x, cb.y - d.y, &fit(&format!("{mark} Always use ssh (mosh shows no pictures)")), fg, t.window_bg);
             let what = if l.ssh_only { "Pictures work, but a network drop disconnects." } else { "mosh is used when both machines have it." };
-            buf.write_str(4, 4, what, t.dim, t.window_bg);
+            buf.write_str(2, 4, &fit(&format!("  {what}")), t.dim, t.window_bg);
             if !l.ssh_only {
                 let i = link_install_rect(w, h);
                 buf.write_str(i.x - d.x, i.y - d.y, &fit(INSTALL_MOSH), t.accent, t.window_bg);
@@ -1001,6 +1001,13 @@ mod tests {
 
     #[test]
     fn everything_in_the_connection_dialog_fits() {
+        // On a narrow screen the lines are cut, never the frame.
+        let m = link_dialog(40, 24, &one_system());
+        let layers = m.render(40, 24, &one_system(), &[]);
+        let buf = &layers.last().unwrap().buf;
+        for y in 1..buf.height() - 1 {
+            assert!(row_of(buf, y).ends_with('│'), "{}", row_of(buf, y));
+        }
         for (w, h) in [(120, 40), (80, 24)] {
             let d = link_dialog_rect(w, h);
             let (cancel, save) = link_buttons(w, h);

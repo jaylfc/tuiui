@@ -7,7 +7,7 @@ carry user-visible feature work and the occasional breaking config change.
 ## [Unreleased]
 
 ### Breaking
-- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`).
+- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`).
 
 ### Security
 - **Store recipes use the current address of each project.**

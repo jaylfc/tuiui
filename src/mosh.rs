@@ -13,7 +13,7 @@
 
 use crate::systems::{attach_command, attach_script, sh_quote, SwitchSpec};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
@@ -126,9 +126,9 @@ fn install_command(said: &str) -> Option<String> {
     // Needs no other rights, and refuses to run as root.
     // The path is what the other machine says: it must not be able to change
     // the command, or what the terminal shows of it.
-    if let Some(brew) = value("brew").filter(|b| !root && b.starts_with('/') && !b.contains(char::is_control)) {
-        let plain = brew.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
-        return Some(format!("{} install mosh", if plain { brew.to_string() } else { sh_quote(brew) }));
+    let plain = |b: &&str| b.starts_with('/') && b.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    if let Some(brew) = value("brew").filter(plain).filter(|_| !root) {
+        return Some(format!("{brew} install mosh"));
     }
     let sudo = match (root, value("sudo")) {
         (true, _) => "",
@@ -146,30 +146,34 @@ fn install_command(said: &str) -> Option<String> {
     }
 }
 
-/// The line that stands for a machine in the file of [`Programs::not_wanted`].
+/// The line for the machine the person sits at in the file of
+/// [`Programs::not_wanted`]. No host has a space in it.
+const HERE: &str = "this machine";
+
+/// The line there for the other machine.
 fn entry(spec: &SwitchSpec) -> String {
     format!("{}:{}", spec.host, spec.port.unwrap_or(22))
 }
 
-fn is_unwanted(spec: &SwitchSpec, p: &Programs) -> bool {
+fn is_unwanted(entry: &str, p: &Programs) -> bool {
     let kept = p.not_wanted.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
-    kept.lines().any(|l| l == entry(spec))
+    kept.lines().any(|l| l == entry)
 }
 
-fn keep_unwanted(spec: &SwitchSpec, p: &Programs) -> io::Result<()> {
-    let Some(path) = p.not_wanted.as_ref().filter(|_| !is_unwanted(spec, p)) else { return Ok(()) };
+fn keep_unwanted(entry: &str, p: &Programs) -> io::Result<()> {
+    let Some(path) = p.not_wanted.as_ref().filter(|_| !is_unwanted(entry, p)) else { return Ok(()) };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    io::Write::write_all(&mut f, format!("{}\n", entry(spec)).as_bytes())
+    io::Write::write_all(&mut f, format!("{entry}\n").as_bytes())
 }
 
 /// Offer to run `command`, which installs mosh on `machine`, and run it with
-/// `run` after a yes. True if it ran and ended well. After a no the machine of
-/// `spec` is not asked about again, unless the person asks for it in the menu.
-fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, machine: &str, command: Option<String>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> bool {
-    if !spec.offer_mosh && is_unwanted(spec, p) {
+/// `run` after a yes. True if it ran and ended well. After a no the question
+/// for `entry` is not asked again, unless the person asks for it in the menu.
+fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, entry): (&str, &str), command: Option<String>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> bool {
+    if !spec.offer_mosh && is_unwanted(entry, p) {
         return false;
     }
     let Some(command) = command else {
@@ -184,7 +188,7 @@ fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, machine: &str
         Some(true) => {}
         Some(false) => {
             log(&format!("mosh on {machine}: not wanted"));
-            if let Err(e) = keep_unwanted(spec, p) {
+            if let Err(e) = keep_unwanted(entry, p) {
                 log(&format!("could not keep that: {e}"));
             }
             return false;
@@ -326,13 +330,24 @@ impl Drop for Shared<'_> {
     }
 }
 
+/// Whether nobody but `me` and root can put another folder in the place of one
+/// that `me` makes in there. After `su` the folders in the environment can
+/// still be those of the other person.
+fn is_safe_base(owner: u32, mode: u32, me: u32) -> bool {
+    let (open, sticky) = (mode & 0o022 != 0, mode & 0o1000 != 0);
+    (owner == me || owner == 0) && (!open || sticky)
+}
+
 /// A new folder that only this person can open. The path of a socket may have
 /// about 100 bytes and ssh adds some, so a long `TMPDIR` is not used.
 fn private_dir() -> io::Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let bases = runtime.into_iter().chain([std::env::temp_dir(), PathBuf::from("/tmp")]);
     let mut last = io::Error::other("no folder for the connection");
-    for base in bases.filter(|b| b.is_absolute() && b.as_os_str().len() <= 50) {
+    // SAFETY: plain system call that cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let safe = |b: &PathBuf| std::fs::metadata(b).is_ok_and(|m| is_safe_base(m.uid(), m.mode(), me));
+    for base in bases.filter(|b| b.is_absolute() && b.as_os_str().len() <= 50 && safe(b)) {
         for n in 0..20u32 {
             let t = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos());
             let dir = base.join(format!("tuiui-{:x}-{:x}", std::process::id(), t.wrapping_add(n)));
@@ -358,6 +373,13 @@ fn log(line: &str) {
 /// A command as it is typed in a shell.
 fn shown(program: &str, args: &[String]) -> String {
     std::iter::once(program).chain(args.iter().map(String::as_str)).map(sh_quote).collect::<Vec<_>>().join(" ")
+}
+
+/// What mosh printed, for the log. The line with the key of the session is not
+/// for it: mosh prints that line when it cannot read it, and logs get shared.
+fn without_key(printed: &str) -> String {
+    let cut = |l: &str| l.split_once("MOSH CONNECT").map(|(before, _)| format!("{before}MOSH CONNECT ..."));
+    printed.lines().map(|l| cut(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("\n")
 }
 
 /// Run mosh once with `true` in a terminal nobody sees. It ends by itself only
@@ -389,7 +411,7 @@ fn trial(mosh: &str, args: &[String]) -> Result<(), Why> {
             Ok(Some(s)) => {
                 // The end of the pty ends the reader; not waited for longer.
                 let start = drawn.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
-                log(&format!("the trial of mosh ended with {}: {:?}", s.exit_code(), String::from_utf8_lossy(&start)));
+                log(&format!("the trial of mosh ended with {}: {:?}", s.exit_code(), without_key(&String::from_utf8_lossy(&start))));
                 return Err(Why::DidNotStart);
             }
             Err(_) => return Err(Why::DidNotStart),
@@ -438,7 +460,7 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
     let mut on_this = here(p);
     if on_this == Err(Why::NotHere) {
         let command = crate::system::run_capped("sh", &["-c", LOOK_SCRIPT], 5).and_then(|said| install_command(&said));
-        if offer(spec, p, person, "this machine", command, |c| Command::new("sh").arg("-c").arg(c).status()) {
+        if offer(spec, p, person, (HERE, HERE), command, |c| Command::new("sh").arg("-c").arg(c).status()) {
             on_this = here(p);
         }
     }
@@ -455,7 +477,7 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
         }
     };
     let mut install = |said: &str| {
-        offer(spec, p, person, &spec.name, install_command(said), |c| {
+        offer(spec, p, person, (&spec.name, &entry(spec)), install_command(said), |c| {
             // In a terminal, so that sudo asks the person and nobody else.
             shared.command(&["-t", "-o", "ControlMaster=no"]).arg(&spec.host).arg(format!("sh -c {}", sh_quote(c))).status()
         })
@@ -508,6 +530,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_key_of_a_session_is_not_in_the_log() {
+        let said = without_key("hello\r\nBad MOSH CONNECT string: MOSH CONNECT 60001x c2VjcmV0\r\nbye MOSH CONNECT 1 c2VjcmV0");
+        assert_eq!(said, "hello\nBad MOSH CONNECT ...\nbye MOSH CONNECT ...");
+    }
+
+    #[test]
     fn versions_are_read_from_both_programs() {
         assert_eq!(Version::parse("mosh 1.4.0 [build mosh 1.4.0]"), Some(Version(1, 4)));
         assert_eq!(Version::parse("mosh-server (mosh 1.3.2) [build mosh 1.3.2]"), Some(Version(1, 3)));
@@ -534,7 +562,7 @@ mod tests {
         assert_eq!(on("user=0\nsudo=yes\napt-get=/usr/bin/apt-get").as_deref(), Some("apt-get update && apt-get install -y mosh"));
         assert_eq!(on("user=1000\napt-get=/usr/bin/apt-get"), None, "neither root nor sudo");
         assert_eq!(on("user=501\nsudo=yes\nbrew=/opt/homebrew/bin/brew").as_deref(), Some("/opt/homebrew/bin/brew install mosh"));
-        assert_eq!(on("user=501\nbrew=/x;$(id)/brew").as_deref(), Some("'/x;$(id)/brew' install mosh"));
+        assert_eq!(on("user=501\nbrew=/x;$(id)/brew"), None);
         assert_eq!(on("user=501\nbrew=/x\u{1b}[2K/brew"), None, "nothing that changes what is shown");
         assert_eq!(on("user=0\nbrew=/x/brew\ndnf=/usr/bin/dnf").as_deref(), Some("dnf install -y mosh"), "brew does not run as root");
         assert_eq!(on("user=1000\nsudo=yes\npacman=/usr/bin/pacman").as_deref(), Some("sudo pacman -S --needed --noconfirm mosh"));
@@ -560,6 +588,9 @@ mod tests {
     #[test]
     fn the_folder_is_private_and_short() {
         use std::os::unix::fs::PermissionsExt;
+        for (owner, mode, ok) in [(1000, 0o40700, true), (0, 0o41777, true), (0, 0o40755, true), (1001, 0o40700, false), (1001, 0o41777, false), (0, 0o40777, false), (1000, 0o40775, false)] {
+            assert_eq!(is_safe_base(owner, mode, 1000), ok, "{owner} {mode:o}");
+        }
         let (a, b) = (private_dir().unwrap(), private_dir().unwrap());
         for d in [&a, &b] {
             assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
