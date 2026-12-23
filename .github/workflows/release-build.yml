@@ -1,0 +1,54 @@
+# Builds the four files of a release the way release.yml does, and publishes
+# nothing. release.yml makes the public release before it builds, so a build
+# that fails there leaves a release with files missing. Runs when a pull
+# request changes the version. Keep the matrix the same as in release.yml.
+name: release-build
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
+      - .github/workflows/release-build.yml
+permissions:
+  contents: read
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: tar -C target/${{ matrix.target }}/release -czf tuiui-${{ matrix.target }}.tar.gz tuiui
+      - name: Start it
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          want="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          bin="target/${{ matrix.target }}/release/tuiui"
+          "$bin" --version | tee version
+          grep -qF "$want" version
+          "$bin" store list
+      # The oldest system the Linux files are meant for.
+      - name: Start it on Debian 12
+        if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD/target/${{ matrix.target }}/release/tuiui:/tuiui:ro" debian:12 /tuiui --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tuiui-${{ matrix.target }}
+          path: tuiui-${{ matrix.target }}.tar.gz
+          retention-days: 7
