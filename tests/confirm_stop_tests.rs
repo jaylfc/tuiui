@@ -82,6 +82,8 @@ impl Env {
 
     fn launch(&self, name: &str) -> u64 {
         let v: Value = serde_json::from_str(&self.ok(&["launch", "--json", "--name", name, "sleep", "300"])).unwrap();
+        // The desktop writes the name down just after the start.
+        self.until("the app has no name", || self.live().iter().any(|(n, _)| n == name));
         v["app"].as_u64().unwrap()
     }
 
@@ -308,9 +310,12 @@ fn a_kill_from_inside_a_session_is_refused_and_says_so() {
     let e = Env::new("i");
     e.ok(&["start"]);
     e.launch("other");
-    let script = format!("'{BIN}' --instance '{}' kill 2>out; echo code=$? >>out; '{BIN}' --instance '{0}' kill; echo code=$?; exec sleep 300", e.inst().display());
+    // It waits for `go`, until the app has its name.
+    let script = format!("until [ -e go ]; do sleep 0.05; done; '{BIN}' --instance '{}' kill 2>out; echo code=$? >>out; '{BIN}' --instance '{0}' kill; echo code=$?; exec sleep 300", e.inst().display());
     let cwd = e.root.join("w").display().to_string();
     e.ok(&["launch", "--name", "agent", "--cwd", &cwd, "sh", "-c", &script]);
+    e.until("the app has no name", || e.live().iter().any(|(n, _)| n == "agent"));
+    std::fs::write(e.root.join("w/go"), "").unwrap();
     let out = || std::fs::read_to_string(e.root.join("w/out")).unwrap_or_default();
     e.until("the command did not end", || out().contains("code="));
     let text = out();
