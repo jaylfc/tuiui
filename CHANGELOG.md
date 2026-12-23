@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Breaking
+- **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. To get them back, add `ssh_only = true` to that machine in `~/.config/tuiui/systems.toml`; it then always uses ssh.
+
 ### Security
 - **Store recipes use the current address of each project.**
   - **What was wrong:** the recipes of bluetuith, BrogueCE, endcord, pass-cli, RadioGoGo, Slack-term, SuperChat, tui-shop and wb named an account the project has since left. The addresses of damon and valveFM were gone.
@@ -30,11 +33,10 @@ carry user-visible feature work and the occasional breaking config change.
 - **Switching to another machine uses mosh when both machines have it.**
   - **Why:** an ssh session hangs or ends when you close the lid or change the network, and on a slow line every key waits for the other machine. mosh keeps the session and shows your typing at once.
   - **How:** nothing to set. Choose a machine under **host name ▾ → Systems** as before. tuiui uses mosh if version 1.4 or newer is on both machines, your locale is UTF-8, and a trial of 4 seconds at most shows that its packets (UDP ports 60000 to 61000) arrive. Otherwise it uses ssh, as until now, and says in one line why. tuiui does not bring mosh along; install it with your package manager.
-  - **Pictures:** mosh does not pass them on, so with mosh on both machines **a remote desktop shows none any more**. To get them back, add `ssh_only = true` to that machine in `~/.config/tuiui/systems.toml`; it then always uses ssh.
   - **Passwords:** ssh asks once for each switch, as before. All steps share one connection, whose socket is in a folder only you can open and is removed at the end.
   - **A machine that died** while connected with mosh leaves its session on the other side. The next switch there ends it, once nothing has come from it for a minute.
-  - **Limitations:** with mosh on both machines but its ports blocked, a switch takes about 4 seconds longer; `ssh_only = true` saves them. There is no switch for `ssh_only` in the menu yet.
-  - **Upgrade:** `tuiui reload` after the update, on the machine you sit at. The other machine needs no update. **Rollback:** reinstall the previous version; it ignores `ssh_only`.
+  - **Limitations:** if the other machine goes away for good, mosh keeps waiting and shows `Last contact … [To quit: Ctrl-^ .]`; `Ctrl+^`, then `.`, brings you back to your own desktop. With mosh on both machines but its ports blocked, a switch takes about 4 seconds longer; `ssh_only = true` saves them. There is no switch for `ssh_only` in the menu yet.
+  - **Upgrade:** `tuiui reload` after the update, on the machine you sit at. The other machine needs no update. **Rollback:** reinstall the previous version. It ignores `ssh_only`, and drops it from the file when you add or remove a machine.
 
 ### Changed
 - **The app server rests while your apps do nothing, and passes on what they show sooner.**

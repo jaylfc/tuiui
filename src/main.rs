@@ -619,7 +619,7 @@ fn run_switch(spec: &tuiui::systems::SwitchSpec) {
         Some(Err(e)) => Err(e),
         _ => {
             if debug {
-                eprintln!("tuiui: attach script (ssh):\n{}", tuiui::systems::attach_script(spec, "ssh"));
+                eprintln!("tuiui: attach script, if it goes over ssh:\n{}", tuiui::systems::attach_script(spec, "ssh"));
             }
             let truecolor = tuiui::terminal::Caps::detect().truecolor;
             tuiui::mosh::connect(spec, &Default::default(), truecolor, &mut |line| {

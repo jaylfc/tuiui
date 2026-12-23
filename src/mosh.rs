@@ -147,7 +147,7 @@ impl<'a> Shared<'a> {
         }
         std::fs::remove_file(shared.socket())?;
         let status = shared
-            .command(&["-o", "ControlMaster=yes", "-o", "ControlPersist=60", "-o", "ServerAliveInterval=15"])
+            .command(&["-o", "ControlMaster=yes", "-o", "ControlPersist=60"])
             .arg(&spec.host)
             .arg("true")
             .status()?;
@@ -250,6 +250,20 @@ fn private_dir() -> io::Result<PathBuf> {
     Err(last)
 }
 
+/// To the log, and with `TUIUI_DEBUG` to the terminal too. Neither the password
+/// nor the key of a mosh session is ever in one of these lines.
+fn log(line: &str) {
+    crate::dbg_log(&format!("switch: {line}"));
+    if std::env::var_os("TUIUI_DEBUG").is_some() {
+        eprintln!("tuiui: {line}");
+    }
+}
+
+/// A command as it is typed in a shell.
+fn shown(program: &str, args: &[String]) -> String {
+    std::iter::once(program).chain(args.iter().map(String::as_str)).map(sh_quote).collect::<Vec<_>>().join(" ")
+}
+
 /// Run mosh once with `true` in a terminal nobody sees. It ends by itself only
 /// if its packets get through; without them it waits for ever.
 fn trial(mosh: &str, args: &[String]) -> Result<(), Why> {
@@ -263,14 +277,26 @@ fn trial(mosh: &str, args: &[String]) -> Result<(), Why> {
     let mut child = pty.slave.spawn_command(cmd).map_err(|_| Why::DidNotStart)?;
     drop(pty.slave);
     // Somebody has to read what it draws, or it stops at a full buffer.
+    let (tell, drawn) = std::sync::mpsc::channel();
     if let Ok(mut out) = pty.master.try_clone_reader() {
-        std::thread::spawn(move || io::copy(&mut out, &mut io::sink()));
+        std::thread::spawn(move || {
+            let mut start = Vec::new();
+            let _ = io::Read::read_to_end(&mut io::Read::take(&mut out, 2000), &mut start);
+            let _ = tell.send(start);
+            let _ = io::copy(&mut out, &mut io::sink());
+        });
     }
     let end = Instant::now() + TRIAL;
     loop {
         match child.try_wait() {
             Ok(Some(s)) if s.success() => return Ok(()),
-            Ok(Some(_)) | Err(_) => return Err(Why::DidNotStart),
+            Ok(Some(s)) => {
+                // The end of the pty ends the reader; not waited for longer.
+                let start = drawn.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+                log(&format!("the trial of mosh ended with {}: {:?}", s.exit_code(), String::from_utf8_lossy(&start)));
+                return Err(Why::DidNotStart);
+            }
+            Err(_) => return Err(Why::DidNotStart),
             Ok(None) if Instant::now() >= end => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -287,8 +313,14 @@ fn trial(mosh: &str, args: &[String]) -> Result<(), Why> {
 
 /// Whether mosh works to that machine: the path of mosh-server there.
 fn choose(shared: &Shared, mosh: &str) -> Result<String, Why> {
-    let server = there(&shared.ask(LOOK_SCRIPT).ok_or(Why::NoAnswer)?)?;
-    trial(mosh, &shared.mosh(&server, false, &["true"]))?;
+    let said = shared.ask(LOOK_SCRIPT);
+    log(&format!("looked for mosh there: {said:?}"));
+    let server = there(&said.ok_or(Why::NoAnswer)?)?;
+    let args = shared.mosh(&server, false, &["true"]);
+    log(&format!("trial: {}", shown(mosh, &args)));
+    let start = Instant::now();
+    trial(mosh, &args)?;
+    log(&format!("the trial got through in {} ms", start.elapsed().as_millis()));
     Ok(server)
 }
 
@@ -315,7 +347,9 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, say: &mut dyn F
         Ok(server) => {
             say("using mosh. It does not show pictures; for those, set `ssh_only = true` for this machine in systems.toml");
             let run = attach_command(spec, true);
-            Command::new(&p.mosh).args(shared.mosh(&server, truecolor, &["sh", "-c", &run])).status()
+            let args = shared.mosh(&server, truecolor, &["sh", "-c", &run]);
+            log(&format!("runs {}", shown(&p.mosh, &args)));
+            Command::new(&p.mosh).args(args).status()
         }
         Err(why) => {
             say(why.text());
