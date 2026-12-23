@@ -1364,7 +1364,7 @@
   "verified": true
  },
  "bluetuith": {
-  "install": "cd \"$(mktemp -d)\" && curl -fsSL \"https://github.com/bluetuith-org/bluetuith/releases/download/v0.2.7/bluetuith_0.2.7_$(uname -s)_$(uname -m | sed 's/aarch64/arm64/;s/armv7l/armv7/;s/armv6l/armv6/;s/i686/i386/').tar.gz\" | tar xz && mkdir -p ~/.local/bin && install -m 755 bluetuith ~/.local/bin/bluetuith",
+  "install": "cd \"$(mktemp -d)\" && v=\"$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/bluetuith-org/bluetuith/releases/latest)\" && v=\"${v##*/v}\" && curl -fsSL \"https://github.com/bluetuith-org/bluetuith/releases/download/v$v/bluetuith_${v}_$(uname -s)_$(uname -m | sed 's/aarch64/arm64/;s/armv7l/armv7/;s/armv6l/armv6/;s/i686/i386/').tar.gz\" | tar xz && mkdir -p ~/.local/bin && install -m 755 bluetuith ~/.local/bin/bluetuith",
   "method": "script",
   "os": [
    "macos",

@@ -1258,13 +1258,19 @@ pub fn refresh(files: &Files, running: &Path, run: &mut dyn FnMut(&[&str]) -> bo
             &mut out,
         );
         if out.iter().any(|o| matches!(o.action, Action::Updated | Action::Created)) {
-            run(&["daemon-reload"]);
+            // Enabled first: it needs no reload, and a daemon that ends while the
+            // reload is tried again would leave the unit as if the user had
+            // disabled it.
             let enabled = dir.join("default.target.wants").join(SYSTEMD_UNIT).exists();
             if created && enabled && !run(&["enable", SYSTEMD_SEATS_UNIT]) {
                 // Left in place it would read as disabled by the user for good.
                 let _ = std::fs::remove_file(&seats);
                 out.retain(|o| o.path != seats);
                 out.push(Outcome::new(&seats, Action::Failed("could not enable it, so it was removed".into())));
+            }
+            // The files are right now, so no later start would ask again.
+            if !(0..3).any(|_| run(&["daemon-reload"])) {
+                out.push(Outcome::new(dir, Action::Failed("`systemctl --user daemon-reload` failed 3 times".into())));
             }
         }
     }

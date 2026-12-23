@@ -13,7 +13,7 @@ use crate::compositor::Compositor;
 use crate::config::Config;
 use crate::protocol::{daemon_ctl_path, server_argv, socket_dir, socket_path, FrameMsg};
 use crate::rebind::RebindListener;
-use crate::session::{ClientMsg, Replaced, SessionCore};
+use crate::session::{ClientMsg, NextServer, Replaced, SessionCore};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -489,8 +489,13 @@ fn step_replacement(core: &mut SessionCore) {
     }
     let path = crate::protocol::apphost_socket_path();
     if core.replacement_owed() {
-        if core.next_server_due(|| socket_accepts(&path)) {
-            core.start_replacement(move || bring_up_job(&path));
+        match core.next_server_due(|| socket_accepts(&path)) {
+            NextServer::Wait => {}
+            NextServer::Start => core.start_replacement(move || bring_up_job(&path)),
+            // It may be stopped on purpose before we get there: start none then.
+            NextServer::Connect => core.start_replacement(move || {
+                crate::apphost::RemoteAppHost::connect(&path).map_or_else(Replaced::Failed, |r| Replaced::Up(Box::new(r)))
+            }),
         }
         return;
     }
