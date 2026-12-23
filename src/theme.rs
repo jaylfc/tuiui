@@ -30,6 +30,12 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
 }
 
 impl Theme {
+    /// Text and background of the selected button in a dialog: the one Enter
+    /// presses. It has to stand out most, in every preset.
+    pub const fn picked_button(&self) -> (Rgba, Rgba) {
+        (self.desktop_bg, self.accent)
+    }
+
     /// The default dark theme (tuiui's original palette).
     pub const fn midnight() -> Self {
         Theme {

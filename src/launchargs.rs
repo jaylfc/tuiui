@@ -86,7 +86,7 @@ pub fn parse_launch_args(args: &[String], cur_dir: &Path) -> Result<LaunchArgs, 
                 i += 1;
                 break;
             }
-            f if f.starts_with("--") => return Err(format!("unknown flag {f}\n{USAGE}")),
+            f if f.starts_with('-') => return Err(format!("unknown flag {f}\n{USAGE}")),
             _ => break,
         }
         i += 1;
