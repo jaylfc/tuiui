@@ -1,4 +1,5 @@
 use crate::apphost::proto::InputOutcome;
+use crate::apphost::wake::Wakers;
 use crate::apphost::AppHost;
 use crate::buffer::CellBuffer;
 use crate::kittygfx::Placement;
@@ -50,11 +51,21 @@ pub struct LocalAppHost {
     /// Apps whose dropped input is in the log already (once per app).
     full_logged: HashSet<AppId>,
     next: u64,
+    /// The connection threads that wait for a change to any app.
+    wakers: Wakers,
+    /// How long a connection thread waits at most before it looks at the apps
+    /// without having been woken. Only a safety net; tests make it very long.
+    pub(crate) look_anyway: std::time::Duration,
+    /// How long a connection thread waits for the apps to finish writing.
+    pub(crate) settle: super::server::Settle,
+    /// How often a connection thread looked at the apps.
+    #[cfg(test)]
+    pub(crate) looks: u64,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), settle: super::server::SETTLE, #[cfg(test)] looks: 0 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
@@ -101,9 +112,24 @@ impl LocalAppHost {
         self.cwds.get(&id).map(String::as_str)
     }
 
-    /// The requested terminal size for the app, if it has a snapshot.
+    /// Whoever waits for changes registers here.
+    pub fn wakers(&self) -> &Wakers {
+        &self.wakers
+    }
+
+    /// See [`AppInstance::change_stamp`].
+    pub fn change_stamp(&self, id: AppId) -> Option<u64> {
+        self.apps.get(&id).map(|a| a.change_stamp())
+    }
+
+    /// The app's terminal size.
     pub fn dims(&self, id: AppId) -> Option<(i32, i32)> {
-        self.apps.get(&id).map(|a| (a.snapshot().width(), a.snapshot().height()))
+        self.apps.get(&id).map(|a| a.dims()).map(|(cols, rows)| (cols as i32, rows as i32))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copies(&self, id: AppId) -> u64 {
+        self.apps.get(&id).map(|a| a.copies()).unwrap_or(0)
     }
 
     /// Total bell rings since spawn (monotonic; for per-frontend bookkeeping).
@@ -155,7 +181,7 @@ impl AppHost for LocalAppHost {
         rows: i32,
     ) -> std::io::Result<AppId> {
         // AppInstance::spawn signature: (cmd, args, cols, rows, cwd)
-        let app = AppInstance::spawn(cmd, args, cols, rows, cwd)?;
+        let app = AppInstance::spawn_waking(cmd, args, cols, rows, cwd, self.wakers.clone())?;
         let id = AppId(self.next);
         self.next += 1;
         self.apps.insert(id, app);
@@ -189,7 +215,7 @@ impl AppHost for LocalAppHost {
         let cwd = cwd.map(Path::to_path_buf).or_else(|| self.cwds.get(&id).map(std::path::PathBuf::from));
         // Spawn the new child FIRST, at the app's current size. A failure
         // returns here with the old child and all bookkeeping untouched.
-        let new_app = AppInstance::spawn(&cmd, &args, cols as i32, rows as i32, cwd.as_deref())?;
+        let new_app = AppInstance::spawn_waking(&cmd, &args, cols as i32, rows as i32, cwd.as_deref(), self.wakers.clone())?;
         let pid = new_app.process_id();
         // Swap the new PTY and a fresh emulator into the SAME slot in one
         // map operation, then retire the old child. The window meta is not
@@ -314,6 +340,8 @@ impl AppHost for LocalAppHost {
         self.cmds.remove(&id);
         self.cwds.remove(&id);
         self.respawns.remove(&id);
+        // Every other connection still has to tell its frontend.
+        self.wakers.wake_all();
     }
 
     fn pid(&self, id: AppId) -> Option<u32> {
@@ -353,15 +381,7 @@ impl AppHost for LocalAppHost {
 
     fn inject_test_image(&self, id: AppId, png: &[u8]) {
         if let Some(app) = self.apps.get(&id) {
-            let mut g = app.graphics();
-            g.insert_image_for_test(1, png.to_vec());
-            g.push_placement_for_test(Placement {
-                image_id: 1,
-                col: 0,
-                row: 0,
-                cols: 2,
-                rows: 1,
-            });
+            app.inject_test_image(1, png, Placement { image_id: 1, col: 0, row: 0, cols: 2, rows: 1 });
         }
     }
 }
