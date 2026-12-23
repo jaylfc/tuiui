@@ -55,6 +55,12 @@ try:
         for o in ("a*", "abc"): open(f"{w}/src/{o}", "w").write(o)
         rc, e = scp("-s", "-r", "--", f"box:{w}/src/a*", f"{w}/dst/")
         check(f"control: without the backslash the neighbour comes too: {sorted(os.listdir(w + '/dst'))} rc={rc}", "abc" in os.listdir(w + "/dst"), e)
+    print("-- a name on this side, to a plain folder there: no backslash, no -s")
+    for name, others in [*near.items(), (evil, []), ("a b;c", []), ("x#y", [])]:
+        n += 1; w = f"{d}/w{n}"; os.makedirs(w + "/src"); os.makedirs(w + "/dst")
+        for o in [name] + others: open(f"{w}/src/{o}", "w").write(o)
+        rc, e = scp("-r", "--", f"{w}/src/{name}", f"box:{w}/dst/"); got = os.listdir(w + "/dst"); r = ran()
+        check(f"local name {name!r}: arrived={got} ran={r} rc={rc}", got == [name] and open(f"{w}/dst/{name}").read() == name and not r, e)
     for name, others in near.items():
         for way in ("from there", "between two", "folder from there", "to there", "to there between two"):
             n += 1; w = f"{d}/w{n}"; os.makedirs(w + "/src"); os.makedirs(w + "/dst"); how = [] if plain(name) and not (way.startswith("to there") and "[" in name) else ["-s"]
