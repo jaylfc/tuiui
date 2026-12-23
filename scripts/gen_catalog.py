@@ -115,7 +115,8 @@ def main() -> int:
             "name": name,
             "bin": guess_bin(name),
             "category": {"AI Agents": "AI"}.get(category, category),
-            "description": m.group(3).strip(),
+            # Some lines have a second dash or an emoji code in front.
+            "description": re.sub(r"^(?:[-:]\s+|:\w+:\s*)+", "", m.group(3).strip()),
             "homepage": HOMEPAGES.get(name.lower(), m.group(2).strip()),
         })
 

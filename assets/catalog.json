@@ -1100,14 +1100,14 @@
   "name": "gitv",
   "bin": "gitv",
   "category": "Development",
-  "description": ": A beautiful, feature-rich and performant terminal client for GitHub issues.",
+  "description": "A beautiful, feature-rich and performant terminal client for GitHub issues.",
   "homepage": "https://github.com/jayanaxhf/gitv"
  },
  {
   "name": "gitwig",
   "bin": "gitwig",
   "category": "Development",
-  "description": "- A mouse-drivable git TUI and multi-repo dashboard built in Rust.",
+  "description": "A mouse-drivable git TUI and multi-repo dashboard built in Rust.",
   "homepage": "https://github.com/tareqmy/gitwig"
  },
  {
@@ -1488,7 +1488,7 @@
   "name": "therapist",
   "bin": "thr",
   "category": "Development",
-  "description": "- A lightweight TUI log viewer for multi-GB files with bookmarks, grep tabs and phrase highlights.",
+  "description": "A lightweight TUI log viewer for multi-GB files with bookmarks, grep tabs and phrase highlights.",
   "homepage": "https://github.com/M-Komorek/therapist"
  },
  {
@@ -2029,7 +2029,7 @@
   "name": "fml",
   "bin": "fml",
   "category": "File Managers",
-  "description": ":file_folder: A stupid simple, fast file manager written in BASH v4.2+.",
+  "description": "A stupid simple, fast file manager written in BASH v4.2+.",
   "homepage": "https://github.com/wick3dr0se/fml"
  },
  {
@@ -2366,7 +2366,7 @@
   "name": "snake",
   "bin": "snake",
   "category": "Games",
-  "description": ":video_game: A super minimal TUI snake game written in pure BASH v5.1+",
+  "description": "A super minimal TUI snake game written in pure BASH v5.1+",
   "homepage": "https://github.com/wick3dr0se/snake"
  },
  {
@@ -2768,7 +2768,7 @@
   "name": "tele",
   "bin": "tele",
   "category": "Messaging",
-  "description": "- A keyboard-first Telegram client with a TUI, CLI and background daemon",
+  "description": "A keyboard-first Telegram client with a TUI, CLI and background daemon",
   "homepage": "https://github.com/sorokin-vladimir/tele"
  },
  {
