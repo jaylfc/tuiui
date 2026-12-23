@@ -34,7 +34,13 @@ impl Account {
     }
 
     fn tuiui(&self, args: &[&str]) -> Output {
-        common::stop(args, |a| self.command(env!("CARGO_BIN_EXE_tuiui"), a))
+        // Named, though it is the default one, which only the service serves.
+        let dir = self.dir().display().to_string();
+        common::stop(args, |a| self.command(env!("CARGO_BIN_EXE_tuiui"), &[&["--instance", &dir], a].concat()))
+    }
+
+    fn dir(&self) -> PathBuf {
+        tuiui::protocol::socket_dir_of(Some(self.run.clone()), &std::env::temp_dir(), std::env::var("USER").ok())
     }
 
     fn ok(&self, args: &[&str]) {
@@ -52,7 +58,7 @@ impl Account {
     }
 
     fn server(&self) -> Option<UnixStream> {
-        UnixStream::connect(tuiui::protocol::socket_dir_of(Some(self.run.clone()), &std::env::temp_dir(), std::env::var("USER").ok()).join("apphost.sock")).ok()
+        UnixStream::connect(self.dir().join("apphost.sock")).ok()
     }
 
     /// The process of the app server.
