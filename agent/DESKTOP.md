@@ -36,8 +36,12 @@ Reading and typing into running apps (`<app>` is an id, a `launch_name` or a
 - `tuiui wait <app> --for idle|blocked|working|paused|exited|change`  wait for a
   Claude Code app's state (exit 0 reached, 3 timeout, 4 app exited)
 - `tuiui restart <app> [-- <cmd> [args...]]`  replace the program in an
-  app's pane, keeping its window
+  app's pane, keeping its window (ends the old one; confirm with the user first)
 - `tuiui kill-app <app>`             kill one app (confirm with the user first)
+- `kill-app`, `restart`, `seat stop` and `kill` stop nothing at first: they exit
+  with 6 and print what would end and the command that confirms it. Show the user
+  that list, and run the command only after they said yes.
+- `tuiui <command> --help`           how to use a command; never runs it
 
 Examples of arranging a workspace:
 
