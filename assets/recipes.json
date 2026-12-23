@@ -88,7 +88,7 @@
   "verified": true
  },
  "BrogueCE": {
-  "install": "git clone https://github.com/tmewett/BrogueCE.git && cd BrogueCE && make bin/brogue",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/BrogueCE/BrogueCE . && make TERMINAL=YES GRAPHICS=NO bin/brogue && mkdir -p ~/.local/bin && cp bin/brogue ~/.local/bin/brogue",
   "method": "source",
   "os": [
    "macos",
@@ -816,7 +816,7 @@
   "verified": true
  },
  "RadioGoGo": {
-  "install": "go install github.com/zi0p4tch0/radiogogo@latest",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/matteo-pacini/RadioGoGo . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/radiogogo .",
   "method": "go",
   "os": [
    "macos",
@@ -869,7 +869,7 @@
   "verified": true
  },
  "Slack-term": {
-  "install": "go install github.com/erroneousboat/slack-term@latest",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/jpbruinsslot/slack-term . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/slack-term .",
   "method": "go",
   "os": [
    "macos",
@@ -896,12 +896,11 @@
   "verified": true
  },
  "SuperChat": {
-  "install": "curl -fsSL https://raw.githubusercontent.com/aeolun/superchat/main/install.sh | sh",
+  "install": "cd \"$(mktemp -d)\" && curl -fsSL -o superchat \"https://github.com/serialexp/superchat/releases/latest/download/superchat-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')\" && chmod +x superchat && mkdir -p ~/.local/bin && mv superchat ~/.local/bin/superchat",
   "method": "script",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -1403,12 +1402,11 @@
   "verified": true
  },
  "bluetuith": {
-  "install": "go install github.com/darkhz/bluetuith@latest",
-  "method": "go",
+  "install": "cd \"$(mktemp -d)\" && curl -fsSL \"https://github.com/bluetuith-org/bluetuith/releases/download/v0.2.7/bluetuith_0.2.7_$(uname -s)_$(uname -m | sed 's/aarch64/arm64/;s/armv7l/armv7/;s/armv6l/armv6/;s/i686/i386/').tar.gz\" | tar xz && mkdir -p ~/.local/bin && install -m 755 bluetuith ~/.local/bin/bluetuith",
+  "method": "script",
   "os": [
    "macos",
-   "linux",
-   "windows"
+   "linux"
   ],
   "verified": true
  },
@@ -1835,7 +1833,7 @@
   "verified": true
  },
  "damon": {
-  "install": "go install github.com/hcjulz/damon/cmd/damon@latest",
+  "install": "cd \"$(mktemp -d)\" && git clone --depth 1 https://github.com/hashicorp/damon . && mkdir -p ~/.local/bin && go build -o ~/.local/bin/damon ./cmd/damon",
   "method": "go",
   "os": [
    "macos",
@@ -2189,8 +2187,8 @@
   ],
   "verified": true
  },
- "endcord": {
-  "install": "bash -c \"$(curl -fsSL https://raw.githubusercontent.com/mzivic7/endcord/main/tools/install.sh)\"",
+ "donacord": {
+  "install": "bash -c \"$(curl -fsSL https://raw.githubusercontent.com/donacord/donacord/main/tools/install.sh)\" install --install --user --yes",
   "method": "script",
   "os": [
    "macos",
@@ -3935,7 +3933,7 @@
   "verified": true
  },
  "pass-cli": {
-  "install": "brew tap arimxyer/homebrew-tap && brew install pass-cli",
+  "install": "brew install reyamira/tap/pass-cli",
   "method": "brew",
   "os": [
    "macos",
@@ -5131,14 +5129,6 @@
   ],
   "verified": true
  },
- "tizonia-openmax-il": {
-  "install": "curl -kL https://github.com/tizonia/tizonia-openmax-il/raw/master/tools/install.sh | bash",
-  "method": "script",
-  "os": [
-   "linux"
-  ],
-  "verified": true
- },
  "tlock": {
   "install": "go install github.com/eklairs/tlock@latest",
   "method": "go",
@@ -5371,7 +5361,7 @@
   "verified": true
  },
  "tui-shop": {
-  "install": "git clone https://github.com/Gcat101/tui-shop.git && cd tui-shop && chmod +x ./install.sh && sudo ./install.sh",
+  "install": "git clone https://github.com/rainbow-sh/tui-shop.git && cd tui-shop && chmod +x ./install.sh && sudo ./install.sh",
   "method": "script",
   "os": [
    "linux"
@@ -5554,12 +5544,10 @@
   "verified": true
  },
  "valveFM": {
-  "install": "go install github.com/zorig/radio-tray@latest",
-  "method": "go",
+  "install": "brew install zorig/tap/valvefm",
+  "method": "brew",
   "os": [
-   "macos",
-   "linux",
-   "windows"
+   "macos"
   ],
   "verified": true
  },
@@ -5682,7 +5670,7 @@
   "verified": true
  },
  "wb": {
-  "install": "git clone https://github.com/MertGunduz/wb.git && cd wb && chmod 755 INSTALL.sh && ./INSTALL.sh",
+  "install": "git clone https://github.com/mmertgunduz/wb.git && cd wb && chmod 755 INSTALL.sh && ./INSTALL.sh",
   "method": "script",
   "os": [
    "linux"

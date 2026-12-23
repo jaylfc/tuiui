@@ -20,6 +20,12 @@ Upgrade notes:
 - **Tested for this release:** the automatic tests on Linux and macOS, and an update from 0.3.3 with running apps and back again on both. With the installed service, an update from 0.2.19 and from 0.3.3 on Debian 13 and Ubuntu 24.04 (systemd 257 and 255), also after a reboot. Copying special file names with the `scp` of OpenSSH 8.2 to 10.5. `tuiui store install` really installed all 14 agents on Linux (x86_64 and arm64) and on an Apple-silicon Mac, without administrator rights. The store recipes that changed were really installed on Linux and macOS. **Not tested:** the other store recipes, an agent after signing in to it, a whole install as root, an Intel Mac beyond building it, CPU use on macOS and on small boards such as a Raspberry Pi, a run of several days, and the update button in Settings.
 
 ### Security
+- **Store recipes use the current address of each project.**
+  - **What was wrong:** the recipes of bluetuith, BrogueCE, endcord, pass-cli, RadioGoGo, Slack-term, SuperChat, tui-shop and wb named an account the project has since left. The addresses of damon and valveFM were gone.
+  - **Now:** each names the account the project belongs to today, checked by GitHub's own number of the project and its history. **endcord is now called donacord**, in the store too; its installer puts it into `~/.local/bin` without asking for `sudo`. **tizonia is no longer in the store:** its installer needs a server that was shut down.
+  - **Also fixed:** BrogueCE is built for the terminal and put where the launcher finds it (before, its recipe built the version with its own window). SuperChat installs the program under the name the store starts; its own installer called it `sc`.
+  - **What to do:** nothing for apps you have installed; they stay. endcord no longer shows up in the launcher by itself: install donacord from the store. valveFM can be installed on macOS only.
+  - **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version, nothing is stored.
 - **A saved machine whose address starts with `-` is refused.** `ssh` read such an address as an option, and an option can start a program on your own machine. It could only get there through `~/.config/tuiui/systems.toml` or the "Add Remote" form. Now the form does not accept it, switching to it says so, and the file manager's `ssh` and `scp` no longer take it for an option. No real machine name starts with `-`, so nothing else changes. **Upgrade:** `tuiui reload` after the update. **Rollback:** reinstall the previous version.
 
 ### Added
