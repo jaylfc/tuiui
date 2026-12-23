@@ -423,6 +423,41 @@ fn a_key_a_command_and_the_echo_do_not_wait_for_the_next_look() {
     }
 }
 
+/// At most one frame per 16 ms, also while someone types into an app that
+/// changes its window all the time. A slow machine only sends fewer.
+#[test]
+fn typing_into_a_busy_app_sends_no_more_than_one_frame_per_16_ms() {
+    let r = Root::new("bt");
+    let apphost = r.cmd(&["--apphost"]).spawn().expect("spawn apphost");
+    wait_socket(r.inst().join("apphost.sock"), 8);
+    let daemon = r.cmd(&["--daemon"]).spawn().expect("spawn daemon");
+    wait_socket(r.inst().join("daemon-ctl.sock"), 8);
+    let servers = Servers { apphost, daemon };
+    let mut c = Client::attach(&r, 100, 30);
+    c.send(&ClientMsg::Launch {
+        name: "busy".into(),
+        command: "sh".into(),
+        args: vec!["-c".into(), "while :; do seq 1000000 9000000; done".into()],
+        cwd: None,
+        maximized: false,
+        answers: vec![],
+        answer_timeout: 0,
+    });
+    c.wait_for("busy");
+    c.frames(Duration::from_secs(1));
+    let (start, mut frames) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(2) {
+        c.send(&ClientMsg::Key(b"a".to_vec()));
+        frames += c.frames(Duration::from_millis(5));
+    }
+    let limit = start.elapsed().as_millis() as usize / 16 * 6 / 5;
+    drop(servers);
+    let _ = std::fs::remove_dir_all(&r.dir);
+    println!("{frames} frames in 2 s, limit {limit}");
+    assert!(frames > 20, "only {frames} frames in 2 s: the app was not busy, so this proved nothing");
+    assert!(frames <= limit, "{frames} frames in 2 s, more than one per 16 ms ({limit} with a margin)");
+}
+
 /// A measurement, not a check:
 /// `cargo test --release --test idle_guard_tests measure -- --ignored --nocapture`
 #[test]

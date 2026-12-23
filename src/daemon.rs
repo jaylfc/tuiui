@@ -604,11 +604,25 @@ const TICK: Duration = Duration::from_millis(16);
 /// just before: the answer of an app often follows a key by a few milliseconds.
 const TICK_NO_NEWS: Duration = Duration::from_millis(4);
 
-/// How long to rest after a look. The short rest comes at most once per [`TICK`]
-/// and never by itself, or apps that change where nobody sees it would make the
-/// loop look more often than it draws.
-fn rest_after(sent: bool, input: bool, since_short: Option<Duration>) -> Duration {
-    if !sent && input && since_short.is_none_or(|t| t >= TICK) { TICK_NO_NEWS } else { TICK }
+/// How long to rest after each look. The short rest comes at most once per [`TICK`]
+/// and only after input of the attached client, or apps that change where nobody
+/// sees it would make the loop look more often than it draws.
+#[derive(Default)]
+struct Rest {
+    /// The client sent something since the last look that drew.
+    input: bool,
+    last_short: Option<Instant>,
+}
+
+impl Rest {
+    fn after_look(&mut self, sent: bool, now: Instant) -> Duration {
+        let input = std::mem::take(&mut self.input);
+        if sent || !input || self.last_short.is_some_and(|t| now - t < TICK) {
+            return TICK;
+        }
+        self.last_short = Some(now);
+        TICK_NO_NEWS
+    }
 }
 
 /// Without any event the loop looks this often, for what only time brings: a
@@ -682,9 +696,7 @@ fn serve_client(
     let mut drawn: Option<Instant> = None;
     // No look at the apps and no frame before this moment.
     let mut rest_until = Instant::now();
-    // Whether the client sent something since the last look, and the last short rest.
-    let mut input = false;
-    let mut short_rest: Option<Instant> = None;
+    let mut rest = Rest::default();
     let mut sent: Option<(Option<crate::geometry::Point>, crate::protocol::Flags, Vec<crate::protocol::ImagePlacement>)> = None;
 
     loop {
@@ -701,7 +713,7 @@ fn serve_client(
                     sent_image_ids.clear();
                 }
                 Ok(msg) => {
-                    input = true;
+                    rest.input = true;
                     core.apply(msg);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -806,12 +818,7 @@ fn serve_client(
             return; // reload flag delivered; daemon will restart, apphost untouched
         }
         let now = Instant::now();
-        let rest = rest_after(news, input, short_rest.map(|t| now - t));
-        if rest < TICK {
-            short_rest = Some(now);
-        }
-        input = false;
-        rest_until = now + rest;
+        rest_until = now + rest.after_look(news, now);
     }
 }
 
@@ -889,11 +896,21 @@ mod tests {
     /// Hidden apps that write without end must not cost more than shown ones.
     #[test]
     fn the_short_rest_needs_input_and_comes_once_per_frame() {
-        assert_eq!(rest_after(false, true, None), TICK_NO_NEWS);
-        assert_eq!(rest_after(false, true, Some(TICK)), TICK_NO_NEWS);
-        assert_eq!(rest_after(false, true, Some(TICK_NO_NEWS)), TICK, "once per frame");
-        assert_eq!(rest_after(false, false, None), TICK, "nobody did anything");
-        assert_eq!(rest_after(true, true, None), TICK, "a frame was sent");
+        let (mut rest, start) = (Rest::default(), Instant::now());
+        // What the loop does: input or none, then a look that sent a frame or not.
+        let mut look = |input: bool, sent: bool, at: Duration| {
+            rest.input |= input;
+            rest.after_look(sent, start + at)
+        };
+        let ms = Duration::from_millis;
+        assert_eq!(look(false, false, ms(0)), TICK, "nobody did anything");
+        assert_eq!(look(true, false, ms(100)), TICK_NO_NEWS, "the answer may come at once");
+        assert_eq!(look(false, false, ms(200)), TICK, "one input, one short rest");
+        assert_eq!(look(true, true, ms(300)), TICK, "a frame was sent");
+        assert_eq!(look(false, false, ms(400)), TICK, "that input is used up too");
+        assert_eq!(look(true, false, ms(500)), TICK_NO_NEWS);
+        assert_eq!(look(true, false, ms(504)), TICK, "once per frame");
+        assert_eq!(look(true, false, ms(516)), TICK_NO_NEWS, "the next frame");
     }
 
     /// Wait for the wake itself, not for a moment, so a slow machine cannot fail it.
