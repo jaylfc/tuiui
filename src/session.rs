@@ -3334,12 +3334,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 self.tray.notify(0, said, time);
                 self.changed = true;
             }
-            ClientMsg::SeatsClosed => {
-                if let Some(why) = crate::atstart::reason(&crate::protocol::socket_dir()) {
-                    self.tray.notify(0, why, crate::poller::local_time());
-                    self.changed = true;
-                }
-            }
+            ClientMsg::SeatsClosed => self.say_why_seats_are_closed(&crate::protocol::socket_dir()),
             // A stop with a note never gets here, see `stop_confirmed`.
             ClientMsg::Shutdown | ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
             ClientMsg::Reload => self.reload = true,
@@ -5970,6 +5965,15 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.seat_watch = saved.clone().of_start(crate::atstart::this_start());
         self.last_saved_watch = Some(saved);
         self.daemon_seat_watch_dir = Some(dir.to_path_buf());
+        // The notice of the desktop before this one went with it.
+        self.say_why_seats_are_closed(dir);
+    }
+
+    fn say_why_seats_are_closed(&mut self, dir: &std::path::Path) {
+        if let Some(why) = crate::atstart::reason(dir) {
+            self.tray.notify(0, why, crate::poller::local_time());
+            self.changed = true;
+        }
     }
 
     /// The focused app's content rect IFF that app currently captures the

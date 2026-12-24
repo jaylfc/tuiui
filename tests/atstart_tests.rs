@@ -191,5 +191,15 @@ fn the_desktop_shows_the_reason_as_a_notice() {
     core.apply(ClientMsg::MouseDown(tuiui::geometry::Point::new(x as i32, 0)));
     let seen = screen(&mut core);
     assert!(seen.iter().any(|l| l.contains("closed for a test")), "{}", seen.join("\n"));
+
+    // The next desktop, as after `tuiui reload`: nobody sends the message again.
+    let mut core = SessionCore::new(w, h, tuiui::config::Config::default());
+    core.load_seat_watch(&t.dir);
+    assert!(bell(&screen(&mut core)[0]).is_some(), "the notice is lost with the desktop");
+    core.shutdown();
+    forget(&t.dir);
+    let mut core = SessionCore::new(w, h, tuiui::config::Config::default());
+    core.load_seat_watch(&t.dir);
+    assert_eq!(bell(&screen(&mut core)[0]), None, "the seats are open");
     core.shutdown();
 }
