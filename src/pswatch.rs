@@ -4,6 +4,7 @@
 //!
 //! ```json
 //! {"event":"hello","proto":12,"mode":"poll","instance":"/run/user/1000/tuiui-jay","server":{"pid":410,"started":88123}}
+//! {"event":"seats","closed":null}
 //! {"event":"app","app":{"id":3,"cmd":"bash", ...the `ps --json` row without `args`}}
 //! {"event":"ready"}
 //! {"event":"gone","id":3,"pid":4100,"started":90210}
@@ -34,6 +35,9 @@ pub struct Server {
 pub enum Event<'a> {
     /// First line. A reader forgets every row it had of this instance.
     Hello { proto: u32, mode: &'static str, instance: &'a Path, server: Server },
+    /// Why saved seats were left closed at the start of the machine, or null:
+    /// see [`crate::atstart::reason`]. After `Hello`, and when it changes.
+    Seats { closed: Option<String> },
     /// A new or changed app: always the whole row, but for its launch
     /// arguments, which can hold secrets.
     App { app: Box<PsRow> },
@@ -57,9 +61,19 @@ struct Sent {
 #[derive(Default)]
 pub struct Watch {
     sent: Vec<Sent>,
+    closed: Option<Option<String>>,
 }
 
 impl Watch {
+    /// The line for the saved seats, if it is news.
+    pub fn seats(&mut self, closed: Option<String>) -> Option<Event<'static>> {
+        if self.closed.as_ref() == Some(&closed) {
+            return None;
+        }
+        self.closed = Some(closed.clone());
+        Some(Event::Seats { closed })
+    }
+
     /// Compare the list as it is `now` with what was sent; returns the lines
     /// to send. A change held back here is found again by the next call.
     pub fn step(&mut self, rows: Vec<PsRow>, now: Instant) -> Vec<Event<'static>> {
@@ -179,9 +193,10 @@ mod tests {
         let server = Server { pid: Some(4), started: Some(5) };
         let hello = Event::Hello { proto: 12, mode: "poll", instance: Path::new("/i"), server };
         assert_eq!(
-            lines(vec![hello, Event::Ready, Event::Ping, Event::ServerGone]),
+            lines(vec![hello, Event::Seats { closed: None }, Event::Ready, Event::Ping, Event::ServerGone]),
             [
                 r#"{"event":"hello","proto":12,"mode":"poll","instance":"/i","server":{"pid":4,"started":5}}"#,
+                r#"{"event":"seats","closed":null}"#,
                 r#"{"event":"ready"}"#,
                 r#"{"event":"ping"}"#,
                 r#"{"event":"server_gone"}"#,

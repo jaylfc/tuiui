@@ -622,10 +622,13 @@ neither may be a link. Write it under another name and rename it. An answer that
 fails any of this, or is for another start, counts as none, and tuiui looks again
 every 0.5 s. `open` opens the seats. `wait`, or no answer within 60 s, leaves them
 closed: the daemon runs, and the reason is in the file `seats-closed` in the
-instance directory (`{"start":..,"why":LINE}`), in the log, in a notice and in
-`tuiui ps --json` as `"seats_closed"`, a line of text or null. It is null again
-after `tuiui start` has opened the seats and after the next start of the machine;
-`tuiui seat start` leaves it. `ps --watch` does not carry it.
+instance directory (`{"start":..,"why":LINE,"seats":[NAME,..]}`), in the log, in
+a notice, in `tuiui ps --json` as `"seats_closed"`, a line of text or null, and
+in `tuiui ps --watch --json` as the event `seats`. The line names no seat and no
+folder. It is null again when none of those seats is still closed: `tuiui start`
+opened them all, or each was opened with `tuiui seat start`, stopped or removed.
+`wait` is final: the service does not look again. To open the seats later, run
+`tuiui start` as that person.
 
 **Help and mistakes.** `--help` or `-h` after any command prints how to use it
 and never runs it. In `launch`, `seat add` and `restart`, what follows the
@@ -706,6 +709,7 @@ pipe:
 
 ```
 {"event":"hello","proto":12,"mode":"poll","instance":DIR,"server":{"pid":410,"started":88123}}
+{"event":"seats","closed":null}
 {"event":"app","app":{ ...one row of `ps --json`, without `args`... }}
 {"event":"ready"}
 {"event":"gone","id":3,"pid":4100,"started":90210}
@@ -715,6 +719,9 @@ pipe:
 
 - `hello` comes first: forget every row of that instance. `server` names one run
   of the app server; app ids start from 1 again in the next.
+- `seats` comes once between `hello` and `ready`, and again when it changes:
+  `closed` is the line that says why saved seats were left closed at the start of
+  the machine, or null (see "Saved seats after a start of the machine").
 - `app` is always the whole row, new or changed, only without `args`: launch
   arguments can hold secrets. After one line for every
   present app comes `ready`.

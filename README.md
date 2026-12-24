@@ -380,7 +380,7 @@ seats keep running.
 On a machine or in a container that **taOS** looks after, `tuiui-seats.service` first asks
 whether it may open your saved seats: after a planned restart they open, after a crash they
 stay closed. If no answer comes within 60 seconds they stay closed too. The desktop runs in
-any case, and a notice, `tuiui ps --json` (`seats_closed`) and
+any case, and a notice, `tuiui ps --json` (`seats_closed`), `tuiui ps --watch --json` and
 `journalctl --user -u tuiui-seats` say why. `tuiui start` opens them all, `tuiui seat start
 NAME` one of them; a command you type never waits for taOS. Without taOS nobody is asked.
 Without a user systemd nothing asks either: the seats open when you log in.

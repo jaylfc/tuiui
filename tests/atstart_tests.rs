@@ -53,6 +53,27 @@ impl Drop for Taos {
     }
 }
 
+/// The instance of this test program, with one saved seat, "s".
+fn instance() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("atstart-instance");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tuiui")).unwrap();
+        std::env::set_var("HOME", &dir);
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        tuiui::protocol::use_instance(dir.clone());
+        let args = ["s", "--cwd", "/", "--", "sleep", "300"].map(String::from);
+        let seat = tuiui::seats::parse_add(&args, Path::new("/"), &tuiui::seats::Scope::current()).unwrap();
+        tuiui::seats::Store::open().unwrap().save(&tuiui::seats::Seats { seats: vec![seat] }).unwrap();
+        dir
+    })
+}
+
+fn s() -> Vec<String> {
+    vec!["s".into()]
+}
+
 fn now() -> String {
     this_start().unwrap()
 }
@@ -152,17 +173,20 @@ fn an_answer_that_a_session_could_have_written_does_not_count() {
 #[test]
 fn the_reason_is_there_until_a_start_and_only_after_this_one() {
     let t = Taos::new("reason");
+    instance();
     assert_eq!(reason(&t.dir), None);
-    keep(&t.dir, "closed for a test").unwrap();
+    keep(&t.dir, "closed for a test", s()).unwrap();
     assert_eq!(reason(&t.dir).as_deref(), Some("closed for a test"));
     let file = t.dir.join("seats-closed");
     assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, text.replace(&now(), "another:1")).unwrap();
     assert_eq!(reason(&t.dir), None, "of the start before");
-    keep(&t.dir, "again").unwrap();
+    keep(&t.dir, "again", s()).unwrap();
     forget(&t.dir);
     assert_eq!(reason(&t.dir), None);
+    keep(&t.dir, "again", vec!["removed since".into()]).unwrap();
+    assert_eq!(reason(&t.dir), None, "none of them is a saved seat any more");
 }
 
 /// The desktop reads the reason itself: the message carries none, so that no
@@ -170,10 +194,7 @@ fn the_reason_is_there_until_a_start_and_only_after_this_one() {
 #[test]
 fn the_desktop_shows_the_reason_as_a_notice() {
     use tuiui::session::{ClientMsg, SessionCore};
-    let t = Taos::new("notice");
-    std::env::set_var("HOME", &t.dir);
-    std::env::set_var("XDG_CONFIG_HOME", &t.dir);
-    tuiui::protocol::use_instance(t.dir.clone());
+    let dir = instance();
     let (w, h) = (120, 40);
     let mut core = SessionCore::new(w, h, tuiui::config::Config::default());
     let screen = |core: &mut SessionCore| -> Vec<String> {
@@ -185,7 +206,7 @@ fn the_desktop_shows_the_reason_as_a_notice() {
     let bell = |line: &str| line.chars().position(|c| c == '🔔');
     core.apply(ClientMsg::SeatsClosed);
     assert_eq!(bell(&screen(&mut core)[0]), None, "no reason, no notice");
-    keep(&t.dir, "closed for a test").unwrap();
+    keep(dir, "closed for a test", s()).unwrap();
     core.apply(ClientMsg::SeatsClosed);
     let x = bell(&screen(&mut core)[0]).expect("no notice");
     core.apply(ClientMsg::MouseDown(tuiui::geometry::Point::new(x as i32, 0)));
@@ -194,12 +215,12 @@ fn the_desktop_shows_the_reason_as_a_notice() {
 
     // The next desktop, as after `tuiui reload`: nobody sends the message again.
     let mut core = SessionCore::new(w, h, tuiui::config::Config::default());
-    core.load_seat_watch(&t.dir);
+    core.load_seat_watch(dir);
     assert!(bell(&screen(&mut core)[0]).is_some(), "the notice is lost with the desktop");
     core.shutdown();
-    forget(&t.dir);
+    forget(dir);
     let mut core = SessionCore::new(w, h, tuiui::config::Config::default());
-    core.load_seat_watch(&t.dir);
+    core.load_seat_watch(dir);
     assert_eq!(bell(&screen(&mut core)[0]), None, "the seats are open");
     core.shutdown();
 }

@@ -7,6 +7,7 @@
 //! able to answer for it, so a file that they could have written does not count,
 //! and neither does one of another start.
 
+use crate::seats::{Scope, Store};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -89,18 +90,44 @@ fn says(text: &str, start: &str) -> Option<bool> {
 struct Closed {
     start: Option<String>,
     why: String,
+    /// The seats that were left closed and that nobody has opened since.
+    seats: Vec<String>,
 }
 
-/// Keep in `dir` why the seats were not opened.
-pub fn keep(dir: &Path, why: &str) -> std::io::Result<()> {
-    let c = Closed { start: this_start(), why: why.into() };
-    crate::stopnote::put(dir, NAME, &serde_json::to_vec(&c).map_err(std::io::Error::other)?)
-}
-
-/// Why the seats were not opened after this start, until `tuiui start`.
-pub fn reason(dir: &Path) -> Option<String> {
+fn closed(dir: &Path) -> Option<Closed> {
     let c: Closed = serde_json::from_slice(&std::fs::read(dir.join(NAME)).ok()?).ok()?;
-    (c.start == this_start()).then_some(c.why)
+    (c.start == this_start()).then_some(c)
+}
+
+fn put(dir: &Path, c: &Closed) -> std::io::Result<()> {
+    crate::stopnote::put(dir, NAME, &serde_json::to_vec(c).map_err(std::io::Error::other)?)
+}
+
+/// Keep in `dir` why these seats were not opened.
+pub fn keep(dir: &Path, why: &str, seats: Vec<String>) -> std::io::Result<()> {
+    put(dir, &Closed { start: this_start(), why: why.into(), seats })
+}
+
+/// Why seats were not opened after this start, as long as one of them is still
+/// closed. One that was stopped or removed since does not count.
+pub fn reason(dir: &Path) -> Option<String> {
+    let c = closed(dir)?;
+    let scope = Scope::current();
+    match Store::open().and_then(|s| s.load()) {
+        Ok(all) if !c.seats.iter().any(|n| all.find(&scope, n).is_some_and(|s| s.enabled)) => None,
+        _ => Some(c.why),
+    }
+}
+
+/// This seat runs. Call with the lock of the seats file held.
+pub fn opened(dir: &Path, name: &str) {
+    let Some(mut c) = closed(dir) else { return };
+    c.seats.retain(|n| n != name);
+    if c.seats.is_empty() {
+        forget(dir);
+    } else if let Err(e) = put(dir, &c) {
+        crate::dbg_log(&format!("seat: could not note that {name} is open: {e}"));
+    }
 }
 
 /// The seats are opened.

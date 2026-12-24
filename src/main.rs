@@ -1669,7 +1669,8 @@ fn ps_watch() -> std::io::Result<()> {
         }
         sign = Some(now_sign);
 
-        for e in watch.step(rows, Instant::now()) {
+        let seats = watch.seats(tuiui::atstart::reason(&dir));
+        for e in seats.into_iter().chain(watch.step(rows, Instant::now())) {
             put(&e)?;
             last_line = Instant::now();
         }

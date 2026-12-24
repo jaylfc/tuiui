@@ -386,9 +386,11 @@ fn start_one(store: &Store, name: &str) -> Outcome {
         return Ok(Some(format!("seat {name} was stopped while starting; not started")));
     }
     if !live_ids(&running()?, name).is_empty() {
+        tuiui::atstart::opened(scope.dir(), name);
         return Ok(Some(format!("seat {name} is already running")));
     }
     let l = launch(&seat)?;
+    tuiui::atstart::opened(scope.dir(), name);
     Ok(Some(format!("seat {name} started (app {})", l.app)))
 }
 
@@ -452,16 +454,19 @@ pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
     let (mut ok, mut launched) = (true, false);
     // The file is read again every round: seats can be added, stopped or
     // removed during the pauses.
-    let next = |tried: &HashSet<String>| -> Result<Option<Seat>, String> {
+    let due = || -> Result<Vec<Seat>, String> {
         let all = store.load()?;
         let apps = running()?;
-        let mut due = all.seats.into_iter().filter(|s| scope.owns(s) && s.enabled && !tried.contains(&s.name));
-        Ok(due.find(|s| live_ids(&apps, &s.name).is_empty()))
+        Ok(all.seats.into_iter().filter(|s| scope.owns(s) && s.enabled && live_ids(&apps, &s.name).is_empty()).collect())
     };
+    let next = |tried: &HashSet<String>| Ok::<_, String>(due()?.into_iter().find(|s| !tried.contains(&s.name)));
     if let Some(why) = closed {
-        if next(&tried)?.is_some() {
+        // Nobody opens one between the look and the note.
+        let _lock = store.lock()?;
+        let names: Vec<String> = due()?.into_iter().map(|s| s.name).collect();
+        if !names.is_empty() {
             note(&why);
-            tuiui::atstart::keep(scope.dir(), &why).map_err(|e| e.to_string())?;
+            tuiui::atstart::keep(scope.dir(), &why, names).map_err(|e| e.to_string())?;
             let _ = crate::send_control(&tuiui::session::ClientMsg::SeatsClosed);
         }
         return Ok(true);

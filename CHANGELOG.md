@@ -37,7 +37,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **Limitations:** the limit counts only where systemd runs the app server. On macOS, or without the service, the desktop starts the next one each time, as before.
 - **Where taOS is installed, saved seats open by themselves only after a planned restart.**
   - **Why:** `tuiui-seats.service` opened every saved seat at each start of the machine or container, also right after a crash that one of them may have caused.
-  - **What:** the service asks taOS first. After a planned restart the seats open. After a crash, or if taOS does not answer within 60 seconds, they stay closed. The desktop runs in any case. A notice, the log and the new field `seats_closed` in `tuiui ps --json` say why. **Without taOS nothing changes.**
+  - **What:** the service asks taOS first. After a planned restart the seats open. After a crash, or if taOS does not answer within 60 seconds, they stay closed. The desktop runs in any case. A notice, the log, the new field `seats_closed` in `tuiui ps --json` and the new event `seats` in `tuiui ps --watch --json` say why, until none of those seats is closed any more. **Without taOS nothing changes.**
   - **How:** nothing to set. `tuiui start` opens all of them, `tuiui seat start NAME` one.
   - **Upgrade:** it counts from the next start of the machine. **Rollback:** reinstall the previous version; the count of recent crashes of each seat then starts over.
   - **Limitations:** it needs a user systemd. In a container without one, the seats open when you log in, as before.
