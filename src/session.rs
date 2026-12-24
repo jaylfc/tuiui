@@ -46,6 +46,9 @@ pub enum NextServer {
     Connect,
     /// Start one if none is listening.
     Start,
+    /// Start one if the last one, this process of the service, was ended by a
+    /// stop that nobody confirmed. Else answer [`Replaced::Off`].
+    StartIfStopped(u32),
 }
 
 /// How a replacement of the app server ended.
@@ -56,18 +59,29 @@ pub enum Replaced {
     Up(Box<dyn AppHost>),
     /// The old server is gone and nothing replaced it yet.
     Failed(std::io::Error),
+    /// The old server is gone and stays off until somebody opens an app. With
+    /// what to tell the person.
+    Off(Option<&'static str>),
 }
 
 /// An app server that ended without being asked to.
 struct LostServer {
-    /// The installed service ran it, so the service brings the next one.
-    by_service: bool,
+    /// Who brings the next one.
+    next: NextFrom,
     /// Launch names of the apps that ran in it, one per window.
     apps: Vec<String>,
     /// Another one was already tried.
     tried: bool,
     /// When the socket was last looked at.
     looked: Option<std::time::Instant>,
+}
+
+enum NextFrom {
+    Us,
+    /// The service that ran it, or somebody who opens an app.
+    Others,
+    /// The service ran it, as this process. How it ended decides.
+    Ending(u32),
 }
 
 /// Shortest time between two looks for the next app server.
@@ -1120,10 +1134,15 @@ impl SessionCore {
         crate::dbg_log(&format!(
             "daemon: the app server ended unexpectedly with {} app(s); {}",
             windows.len(),
-            if by_service { "waiting for the service to start the next one" } else { "starting the next one" }
+            if by_service.is_some() { "waiting for the service to start the next one" } else { "starting the next one" }
         ));
         self.lost = Some(LostServer {
-            by_service,
+            // Asked now: later the note may be another one.
+            next: match by_service {
+                None => NextFrom::Us,
+                Some(_) if self.apphost.stop_confirmed() => NextFrom::Others,
+                Some(pid) => NextFrom::Ending(pid),
+            },
             apps: windows.into_iter().map(|(_, name)| name).collect(),
             tried: false,
             looked: None,
@@ -1138,7 +1157,8 @@ impl SessionCore {
     /// Whether to go on to the next app server now. `answers` says whether one is
     /// listening already. In place of one that the
     /// service ran, none is started just like that: the service does it after a
-    /// crash, and a stop on purpose must hold until somebody opens an app.
+    /// crash, and a stop on purpose must hold until somebody opens an app. How it
+    /// ended is asked once.
     pub fn next_server_due(&mut self, answers: impl FnOnce() -> bool) -> NextServer {
         let rested = self.replace_backoff_elapsed();
         let wanted = !self.launch_queue.is_empty();
@@ -1147,14 +1167,24 @@ impl SessionCore {
         if lost.tried && !rested {
             return NextServer::Wait;
         }
-        if wanted || (rested && !lost.by_service) {
+        if wanted || (rested && matches!(lost.next, NextFrom::Us)) {
             return NextServer::Start;
         }
         if lost.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
             return NextServer::Wait;
         }
         lost.looked = Some(std::time::Instant::now());
-        if answers() { NextServer::Connect } else { NextServer::Wait }
+        if answers() {
+            return NextServer::Connect;
+        }
+        match lost.next {
+            NextFrom::Ending(pid) if rested => {
+                // Ours from here, so that a failed start is tried again.
+                lost.next = NextFrom::Us;
+                NextServer::StartIfStopped(pid)
+            }
+            _ => NextServer::Wait,
+        }
     }
 
     /// The next app server is up: open the saved seats again that ran in the
@@ -1221,6 +1251,15 @@ impl SessionCore {
             Replaced::Failed(e) => {
                 self.replace_owed = true;
                 crate::dbg_log(&format!("daemon: no app server yet: {e}; trying again"));
+            }
+            Replaced::Off(why) => {
+                self.replace_owed = true;
+                if let Some(lost) = &mut self.lost {
+                    lost.next = NextFrom::Others;
+                }
+                if let Some(why) = why {
+                    self.tray.notify(0, why.to_string(), crate::poller::local_time());
+                }
             }
             Replaced::Up(host) => {
                 self.replace_owed = false;
@@ -6622,11 +6661,13 @@ mod tests {
         /// The connection to this host has ended.
         lost: bool,
         by_service: bool,
+        /// Somebody confirmed that it ends.
+        confirmed: bool,
         metas: HashMap<u64, Vec<u8>>,
     }
     impl SeatTestHost {
         fn new() -> SeatTestHost {
-            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false, fast_exit_zero: false, lost: false, by_service: false, metas: HashMap::new() })) }
+            SeatTestHost { inner: std::sync::Arc::new(std::sync::Mutex::new(SeatTestState { next: 0, alive: HashMap::new(), exits: HashMap::new(), fail_spawn: false, fast_exit_zero: false, lost: false, by_service: false, confirmed: false, metas: HashMap::new() })) }
         }
         /// Spawn an app the test controls; returns its id (it starts alive).
         fn spawn_app(&mut self) -> AppId {
@@ -6689,7 +6730,8 @@ mod tests {
             self.inner.lock().unwrap().metas.get(&id.0).cloned()
         }
         fn connection_lost(&self) -> bool { self.inner.lock().unwrap().lost }
-        fn kept_by_service(&self) -> bool { self.inner.lock().unwrap().by_service }
+        fn kept_by_service(&self) -> Option<u32> { self.inner.lock().unwrap().by_service.then_some(7) }
+        fn stop_confirmed(&self) -> bool { self.inner.lock().unwrap().confirmed }
         fn remove(&mut self, id: AppId) {
             // Like the real host: the exit code survives the removal (bounded
             // memory), a deliberate kill left none.
@@ -6737,9 +6779,10 @@ mod tests {
     #[test]
     fn the_next_app_server_is_left_to_the_service_that_ran_the_last_one() {
         let long_ago = std::time::Instant::now().checked_sub(REPLACE_BACKOFF);
-        for by_service in [true, false] {
+        for (by_service, confirmed) in [(true, false), (true, true), (false, false)] {
             let host = SeatTestHost::new();
             let mut core = core_with_seat(&host);
+            host.ctl().lock().unwrap().confirmed = confirmed;
             host.ctl().lock().unwrap().by_service = by_service;
             host.ctl().lock().unwrap().lost = true;
             core.notice_lost_app_server();
@@ -6749,7 +6792,23 @@ mod tests {
             assert_eq!(core.next_server_due(|| true), NextServer::Connect, "one that listens is used at once, but none is started");
             core.replace_state = long_ago;
             core.lost.as_mut().unwrap().looked = None;
-            assert_eq!(core.next_server_due(|| false), if by_service { NextServer::Wait } else { NextServer::Start });
+            let due = core.next_server_due(|| false);
+            if by_service && !confirmed {
+                assert_eq!(due, NextServer::StartIfStopped(7), "the service runs, but nobody confirmed a stop");
+                core.start_replacement(|| Replaced::Off(Some("stays off")));
+                let off = core.wait_for_replacement(std::time::Duration::from_secs(5)).unwrap();
+                core.finish_replacement(off);
+                assert_eq!(core.tray.notif_count(), 1, "the person is told");
+                core.replace_state = long_ago;
+                for _ in 0..2 {
+                    core.lost.as_mut().unwrap().looked = None;
+                    assert_eq!(core.next_server_due(|| false), NextServer::Wait, "asked once");
+                }
+                core.lost.as_mut().unwrap().looked = None;
+                assert_eq!(core.next_server_due(|| true), NextServer::Connect, "`tuiui start` started one");
+            } else {
+                assert_eq!(due, if by_service { NextServer::Wait } else { NextServer::Start });
+            }
             core.launch("asked".into(), "sleep".into(), vec!["300".into()]);
             assert_eq!(core.next_server_due(|| false), NextServer::Start, "somebody opens an app");
             core.start_replacement(|| Replaced::Failed(std::io::Error::other("test")));
@@ -6757,6 +6816,25 @@ mod tests {
             core.finish_replacement(failed);
             assert_eq!(core.next_server_due(|| true), NextServer::Wait, "a failed try is not repeated at once");
         }
+    }
+
+    /// It was stopped by nobody's wish, but the next one did not start at once.
+    #[test]
+    fn a_comeback_that_failed_is_tried_again() {
+        let long_ago = std::time::Instant::now().checked_sub(REPLACE_BACKOFF);
+        let host = SeatTestHost::new();
+        let mut core = core_with_seat(&host);
+        host.ctl().lock().unwrap().by_service = true;
+        host.ctl().lock().unwrap().lost = true;
+        core.notice_lost_app_server();
+        core.replace_state = long_ago;
+        assert_eq!(core.next_server_due(|| false), NextServer::StartIfStopped(7));
+        core.start_replacement(|| Replaced::Failed(std::io::Error::other("test")));
+        let failed = core.wait_for_replacement(std::time::Duration::from_secs(5)).unwrap();
+        core.finish_replacement(failed);
+        assert_eq!(core.next_server_due(|| false), NextServer::Wait);
+        core.replace_state = long_ago;
+        assert_eq!(core.next_server_due(|| false), NextServer::Start);
     }
 
     /// The seat comes back with the next app server, the plain app does not, and

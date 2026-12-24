@@ -796,9 +796,14 @@ fn start(rest: &[String]) -> std::io::Result<()> {
             let _ = print_lines(&["tuiui: --size applies only to a fresh start (run `tuiui kill` first)".to_string()]);
         }
     };
+    tuiui::comeback::forget(&socket_dir());
     if attach_status().is_some() {
         say(false, "tuiui: already running")?;
         note_size(&size);
+        // Also without a saved seat: one that was stopped comes back here.
+        if !wait_apphost(Instant::now()) {
+            cli_seat::need_host().map_err(std::io::Error::other)?;
+        }
         return start_seats(&store, &seats);
     }
     match spawn_daemon_sized(size.as_deref()) {
@@ -1387,6 +1392,7 @@ impl ListError {
 impl std::fmt::Display for ListError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ListError::Connect(_) if tuiui::comeback::stays_off(&socket_dir()) => write!(f, "tuiui: {}", tuiui::comeback::STAYS_OFF),
             ListError::Connect(_) => f.write_str("tuiui: no apphost running (start it with `tuiui`)"),
             ListError::Io(e) => write!(f, "tuiui: {e}"),
             ListError::Refused(line) | ListError::Closed(line) => f.write_str(line),

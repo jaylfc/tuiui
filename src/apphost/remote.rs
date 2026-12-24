@@ -114,7 +114,9 @@ pub struct RemoteAppHost {
     /// Set false by the reader loop when the app server closes the connection
     /// or a read fails: nobody will answer a request any more.
     connected: Arc<AtomicBool>,
-    by_service: bool,
+    by_service: Option<u32>,
+    /// The process at the other end.
+    run: Option<crate::stopnote::Run>,
     /// Who the reader loop wakes, once somebody asked for it.
     wakers: Arc<OnceLock<Wakers>>,
     /// When it last asked for full pictures.
@@ -127,6 +129,7 @@ impl RemoteAppHost {
         let mut writer = UnixStream::connect(path)?;
         // Asked now: once it is gone, its process says nothing.
         let by_service = crate::service::runs_app_server(&writer);
+        let run = crate::stopnote::Run::behind(&writer);
         let reader = writer.try_clone()?;
         let cache: Arc<Mutex<Cache>> = Arc::new(Mutex::new(Cache::default()));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -164,7 +167,7 @@ impl RemoteAppHost {
             });
         }
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        Ok(RemoteAppHost { writer, dir, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, wakers, asked_again: None })
+        Ok(RemoteAppHost { writer, dir, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, run, wakers, asked_again: None })
     }
 
     /// The build version the app server reported on its roster (`None` until
@@ -433,8 +436,12 @@ impl AppHost for RemoteAppHost {
         !self.connected.load(Ordering::SeqCst)
     }
 
-    fn kept_by_service(&self) -> bool {
+    fn kept_by_service(&self) -> Option<u32> {
         self.by_service
+    }
+
+    fn stop_confirmed(&self) -> bool {
+        self.run.is_some_and(|r| crate::stopnote::named(&self.dir, r))
     }
 
     fn ask_replace_if_idle(&mut self) -> Option<mpsc::Receiver<bool>> {

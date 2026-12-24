@@ -104,6 +104,7 @@ pub fn run() -> std::io::Result<()> {
         }
     }
     let Some((apphost, replaced_at_startup)) = started? else { return Ok(()) };
+    crate::comeback::runs_again(&dir);
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
     core.wake_on_change(wakers.clone());
     // tsk-b7wpsh review 13436 item B: the first replacement can also happen in
@@ -332,7 +333,9 @@ fn start_apphost(ctl: &AtomicU8) -> std::io::Result<Option<(crate::apphost::Remo
     let starting = Arc::new(Mutex::new(Starting::default()));
     let (tx, rx) = mpsc::channel();
     let shared = Arc::clone(&starting);
-    std::thread::spawn(move || tx.send(ensure_apphost(&shared)));
+    std::thread::spawn(move || {
+        let _ = tx.send(ensure_apphost(&shared));
+    });
     let result = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Err(mpsc::RecvTimeoutError::Timeout) if ctl.load(Ordering::SeqCst) == CTL_SHUTDOWN => break None,
@@ -499,9 +502,12 @@ fn step_replacement(core: &mut SessionCore) {
         match core.next_server_due(|| socket_accepts(&path)) {
             NextServer::Wait => {}
             NextServer::Start => core.start_replacement(move || bring_up_job(&path)),
+            NextServer::StartIfStopped(pid) => core.start_replacement(move || {
+                come_back(&path, || crate::service::stopped_by_message(pid), || bring_up_job(&path))
+            }),
             // It may be stopped on purpose before we get there: start none then.
             NextServer::Connect => core.start_replacement(move || {
-                crate::apphost::RemoteAppHost::connect(&path).map_or_else(Replaced::Failed, |r| Replaced::Up(Box::new(r)))
+                crate::apphost::RemoteAppHost::connect(&path).map_or_else(Replaced::Failed, |r| up(&path, r))
             }),
         }
         return;
@@ -539,9 +545,33 @@ fn bring_up_job(path: &std::path::Path) -> Replaced {
     let by_service = || crate::protocol::is_default_instance() && crate::service::ensure_started();
     // Collected at once: a dead one must not stay for as long as this waits.
     match bring_up(path, by_service, || spawn_apphost().map(reap)) {
-        Ok(remote) => Replaced::Up(Box::new(remote)),
+        Ok(remote) => up(path, remote),
         Err(e) => Replaced::Failed(e),
     }
+}
+
+fn up(path: &std::path::Path, remote: crate::apphost::RemoteAppHost) -> Replaced {
+    crate::comeback::runs_again(dir_of(path));
+    Replaced::Up(Box::new(remote))
+}
+
+fn dir_of(sock: &std::path::Path) -> &std::path::Path {
+    sock.parent().unwrap_or(std::path::Path::new("."))
+}
+
+/// Bring back an app server that the service ran, if a stop message ended it:
+/// one from before stops needed a confirmed note ends on any. Not too often, or
+/// whatever sends the message keeps it going round for ever.
+fn come_back(path: &std::path::Path, stopped_by_message: impl FnOnce() -> bool, bring_up: impl FnOnce() -> Replaced) -> Replaced {
+    if !stopped_by_message() {
+        return Replaced::Off(None);
+    }
+    if !crate::comeback::once_more(dir_of(path)) {
+        crate::dbg_log(&format!("daemon: {}", crate::comeback::STAYS_OFF));
+        return Replaced::Off(Some(crate::comeback::STAYS_OFF));
+    }
+    crate::dbg_log("daemon: the app server was stopped without a confirmation; bringing it back");
+    bring_up()
 }
 
 /// Poll until the apphost socket is GONE (the old app server exited and removed
@@ -902,6 +932,30 @@ fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What sends the stop may send it again to the next one (the resumed session
+    /// that repeats its command).
+    #[test]
+    fn an_app_server_comes_back_three_times_and_only_after_a_stop_message() {
+        let dir = std::env::temp_dir().join(format!("tuiui-comeback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("apphost.sock");
+        let started = std::cell::Cell::new(0);
+        let back = |stopped: bool| {
+            come_back(&sock, || stopped, || {
+                started.set(started.get() + 1);
+                Replaced::Kept
+            })
+        };
+        assert!(matches!(back(false), Replaced::Off(None)) && started.get() == 0, "it ended another way");
+        for n in 1..=3 {
+            assert!(matches!(back(true), Replaced::Kept) && started.get() == n);
+        }
+        assert!(matches!(back(true), Replaced::Off(Some(_))) && started.get() == 3, "the fourth");
+        assert!(crate::comeback::stays_off(&dir));
+        assert!(matches!(back(false), Replaced::Off(None)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Hidden apps that write without end must not cost more than shown ones.
     #[test]

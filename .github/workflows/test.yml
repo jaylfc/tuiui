@@ -47,6 +47,15 @@ jobs:
             brew install --quiet mosh
           fi
           echo TUIUI_TEST_MOSH=1 >> "$GITHUB_ENV"
+      # One runs the last app server that ends on any stop under a real systemd.
+      - name: systemd
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          mkdir "$RUNNER_TEMP/tuiui-0.4.1"
+          curl -fsSL --retry 3 https://github.com/jaylfc/tuiui/releases/download/v0.4.1/tuiui-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP/tuiui-0.4.1"
+          test -x "$RUNNER_TEMP/tuiui-0.4.1/tuiui"
+          echo "TUIUI_TEST_SYSTEMD=$RUNNER_TEMP/tuiui-0.4.1/tuiui" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
       - name: Clippy
