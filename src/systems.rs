@@ -120,7 +120,7 @@ pub fn save(systems: &[RemoteSystem]) -> std::io::Result<()> {
     }
     let file = SystemsFile { systems: systems.to_vec() };
     let toml = toml::to_string_pretty(&file).map_err(std::io::Error::other)?;
-    std::fs::write(path, toml)
+    crate::seats::replace_file(&path, &toml)
 }
 
 /// Change whether one of `systems` is always connected to with ssh, and `save`
