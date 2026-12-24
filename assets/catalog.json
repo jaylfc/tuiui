@@ -4539,6 +4539,7 @@
  {
   "name": "xleak",
   "bin": "xleak",
+  "cli": true,
   "category": "Productivity",
   "description": "A fast terminal Excel viewer with an interactive TUI",
   "homepage": "https://github.com/bgreenwell/xleak"
