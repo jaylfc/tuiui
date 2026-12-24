@@ -20,6 +20,13 @@ carry user-visible feature work and the occasional breaking config change.
   - **Upgrade:** `tuiui reload` after the update, on the machine you sit at. The other machine needs no update. **Rollback:** reinstall the previous version. It ignores `ssh_only`, and drops it from the file when you add or remove a machine.
 - **45 more apps in the store.** Newly listed in awesome-tuis, each with a recipe that brings what it needs. Among them the coding agents AgenC Core, Keen Code and SynapsCLI, the file managers elio and FileView, and Mole, sabiql, sshs, lfk, linear-tui and xleak. Find them in the store by name or category.
 
+### Changed
+- **A typed letter shows up sooner, and the desktop rests while nothing happens.**
+  - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
+  - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings, such as a new file in the desktop folder.
+  - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
+  - **Limitations:** the program in your terminal still looks for keys and pictures in steps of up to 16 ms. While no terminal is attached nothing changes.
+
 ### Removed
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
