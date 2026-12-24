@@ -386,9 +386,11 @@ fn start_one(store: &Store, name: &str) -> Outcome {
         return Ok(Some(format!("seat {name} was stopped while starting; not started")));
     }
     if !live_ids(&running()?, name).is_empty() {
+        tuiui::atstart::opened(scope.dir(), name);
         return Ok(Some(format!("seat {name} is already running")));
     }
     let l = launch(&seat)?;
+    tuiui::atstart::opened(scope.dir(), name);
     Ok(Some(format!("seat {name} started (app {})", l.app)))
 }
 
@@ -438,21 +440,43 @@ pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
         if let Some(line) = elsewhere(known, &scope).filter(|_| scope.is_default()) {
             note(&line);
         }
+        tuiui::atstart::forget(scope.dir());
         return Ok(true);
     }
     need_host()?;
+    // Only the service asks. A person who types `tuiui start` wants them open.
+    let closed = if crate::run_by_seats_unit() { tuiui::atstart::ask(&tuiui::atstart::Place::of_taos(), tuiui::atstart::LIMIT) } else { None };
+    // Held before the reason is kept or removed: a person may have opened the
+    // seats while the service waited for the answer.
     let _turn = take_turn()?;
     let pause = Duration::from_secs(tuiui::config::Config::load().seat_stagger_secs);
     let mut tried: HashSet<String> = HashSet::new();
     let (mut ok, mut launched) = (true, false);
     // The file is read again every round: seats can be added, stopped or
     // removed during the pauses.
-    let next = |tried: &HashSet<String>| -> Result<Option<Seat>, String> {
+    let due = || -> Result<Vec<Seat>, String> {
         let all = store.load()?;
         let apps = running()?;
-        let mut due = all.seats.into_iter().filter(|s| scope.owns(s) && s.enabled && !tried.contains(&s.name));
-        Ok(due.find(|s| live_ids(&apps, &s.name).is_empty()))
+        Ok(all.seats.into_iter().filter(|s| scope.owns(s) && s.enabled && live_ids(&apps, &s.name).is_empty()).collect())
     };
+    let next = |tried: &HashSet<String>| Ok::<_, String>(due()?.into_iter().find(|s| !tried.contains(&s.name)));
+    if let Some(why) = closed {
+        // Nobody opens one between the look and the note.
+        let _lock = store.lock()?;
+        let names: Vec<String> = due()?.into_iter().map(|s| s.name).collect();
+        if !names.is_empty() {
+            note(&why);
+            tuiui::atstart::keep(scope.dir(), &why, names).map_err(|e| e.to_string())?;
+            let _ = crate::send_control(&tuiui::session::ClientMsg::SeatsClosed);
+        }
+        return Ok(true);
+    }
+    {
+        // Not between the look and the note of a `seat start`, which would put
+        // the reason back.
+        let _lock = store.lock()?;
+        tuiui::atstart::forget(scope.dir());
+    }
     loop {
         if next(&tried)?.is_none() {
             return Ok(ok);

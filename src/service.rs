@@ -636,7 +636,7 @@ pub fn runs_app_server(s: &std::os::unix::net::UnixStream) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 fn systemd_runs(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| in_app_unit(&text))
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| in_unit(&text, SYSTEMD_UNIT))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -644,10 +644,15 @@ fn systemd_runs(_: u32) -> bool {
     false
 }
 
-/// Whether the text of a `/proc/<pid>/cgroup` names our app server's unit.
-#[cfg(target_os = "linux")]
-fn in_app_unit(cgroup: &str) -> bool {
-    cgroup.lines().any(|l| l.split('/').any(|part| part == SYSTEMD_UNIT))
+/// Whether the text of a `/proc/<pid>/cgroup` names `unit`.
+fn in_unit(cgroup: &str, unit: &str) -> bool {
+    cgroup.lines().any(|l| l.split('/').any(|part| part == unit))
+}
+
+/// Whether this process belongs to `tuiui-seats.service`. The desktop that it
+/// started does too, and so may an app of that desktop.
+pub fn in_seats_unit() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|text| in_unit(&text, SYSTEMD_SEATS_UNIT))
 }
 
 /// How the main process of a unit ended.
@@ -1712,10 +1717,10 @@ mod tests {
     #[test]
     fn the_service_is_told_from_an_app_server_started_by_hand() {
         let base = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/";
-        assert!(in_app_unit(&format!("{base}tuiui-apphost.service\n")));
-        assert!(in_app_unit(&format!("{base}tuiui-apphost.service/sub\n")));
+        assert!(in_unit(&format!("{base}tuiui-apphost.service\n"), SYSTEMD_UNIT));
+        assert!(in_unit(&format!("{base}tuiui-apphost.service/sub\n"), SYSTEMD_UNIT));
         for other in ["tuiui-seats.service", "my-tuiui-apphost.service", "session-3.scope"] {
-            assert!(!in_app_unit(&format!("{base}{other}\n")), "{other}");
+            assert!(!in_unit(&format!("{base}{other}\n"), SYSTEMD_UNIT), "{other}");
         }
     }
 }

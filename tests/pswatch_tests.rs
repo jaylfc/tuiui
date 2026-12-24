@@ -207,6 +207,46 @@ fn a_tool_typed_into_a_shell_is_followed() {
     s.tool(Some("grok"), "unknown");
 }
 
+/// Why saved seats were left closed: before `ready`, and a line when none of
+/// them is closed any more, whether a person opened, stopped or removed it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_stream_says_as_long_as_seats_are_kept_closed() {
+    let e = Env::new("kept");
+    let names = ["one", "two", "three", "four"];
+    let ok = |args: &[&str]| assert!(e.cmd(args).output().unwrap().status.success(), "{args:?}");
+    for n in names {
+        ok(&["seat", "add", n, "--cwd", "/", "--", "sleep", "300"]);
+    }
+    let inst = e.root.join("inst");
+    let s = e.watch();
+    s.until("hello", |v| v["event"] == "hello");
+    let first = s.until("the next line", |_| true);
+    assert_eq!(first.to_string(), r#"{"closed":null,"event":"seats"}"#);
+    s.until("ready", |v| v["event"] == "ready");
+
+    tuiui::atstart::keep(&inst, "closed for a test", names.map(String::from).to_vec()).unwrap();
+    let why = s.until("the reason", |v| v["event"] == "seats");
+    assert_eq!(why["closed"], "closed for a test");
+    let again = e.watch();
+    assert_eq!(again.until("the reason at once", |v| v["event"] == "seats")["closed"], "closed for a test");
+
+    let closed = || e.json(&["ps", "--json"])["seats_closed"].clone();
+    ok(&["seat", "start", "one"]);
+    ok(&["seat", "remove", "two"]);
+    assert!(common::stop(&["seat", "stop", "three"], |a| e.cmd(a).output().unwrap()).status.success());
+    assert_eq!(closed(), "closed for a test", "four is still closed");
+    ok(&["seat", "start", "four"]);
+    assert_eq!(closed(), Value::Null);
+    let open = s.until("nothing is closed", |v| v["event"] == "seats");
+    assert_eq!(open["closed"], Value::Null, "no line while one was still closed");
+
+    // A seat that ends later was not left closed by the start.
+    assert!(common::stop(&["kill-app", "one"], |a| e.cmd(a).output().unwrap()).status.success());
+    ok(&["seat", "add", "five", "--cwd", "/", "--", "sleep", "300"]);
+    assert_eq!(closed(), Value::Null);
+}
+
 /// Apps come and go with a line each, and the end of the app server ends the
 /// stream with its own line and exit code.
 #[test]
@@ -215,7 +255,7 @@ fn apps_and_the_app_server_leave_with_a_line() {
     let app = e.shell();
     let mut s = e.watch();
     s.until("hello", |v| v["event"] == "hello");
-    let row = s.until("the shell", |_| true)["app"].clone();
+    let row = s.until("the shell", |v| v["event"] != "seats")["app"].clone();
     assert_eq!(row["id"].to_string(), app, "listed before ready");
     s.until("ready", |v| v["event"] == "ready");
 

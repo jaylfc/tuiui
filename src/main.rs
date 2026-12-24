@@ -1123,6 +1123,12 @@ fn caller(apps: &[tuiui::apphost::AppListEntry]) -> Caller {
     own.map_or(Caller::Outside, |a| Caller::App(a.app))
 }
 
+/// Whether `tuiui-seats.service` runs this command, and not somebody inside an
+/// app of the desktop that the unit started.
+fn run_by_seats_unit() -> bool {
+    tuiui::service::in_seats_unit() && matches!(caller(&[]), Caller::Outside)
+}
+
 /// What `cmd args` would end: the running ones of `apps` that `ends` picks.
 fn stop_plan(cmd: &'static str, args: &[String], list: Result<&AppList, String>, ends: impl Fn(u64) -> bool) -> Plan {
     let apps = list.as_ref().map_or(&[][..], |l| &l.apps);
@@ -1576,6 +1582,7 @@ fn ps(args: &[String]) -> std::io::Result<()> {
         let doc = tuiui::pslist::PsList {
             proto,
             instance: socket_dir(),
+            seats_closed: tuiui::atstart::reason(&socket_dir()),
             apps: ps_rows(&apps, &tuiui::pslist::Probe::new()),
         };
         return put_line(&serde_json::to_string(&doc).map_err(std::io::Error::other)?);
@@ -1662,7 +1669,8 @@ fn ps_watch() -> std::io::Result<()> {
         }
         sign = Some(now_sign);
 
-        for e in watch.step(rows, Instant::now()) {
+        let seats = watch.seats(tuiui::atstart::reason(&dir));
+        for e in seats.into_iter().chain(watch.step(rows, Instant::now())) {
             put(&e)?;
             last_line = Instant::now();
         }

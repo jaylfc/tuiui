@@ -162,6 +162,10 @@ impl SeatWatchEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeatWatchState {
+    /// The start of the machine it belongs to ([`crate::atstart::this_start`]).
+    /// Nothing that was pending before a restart of the machine still is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
     #[serde(default, rename = "seat", skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<SeatWatchEntryFor>,
 }
@@ -176,6 +180,13 @@ pub struct SeatWatchEntryFor {
 }
 
 impl SeatWatchState {
+    /// What still counts after the start `now`. A file of an older tuiui names
+    /// no start and counts.
+    pub fn of_start(self, now: Option<String>) -> SeatWatchState {
+        let kept = if self.start.is_some() && self.start != now { SeatWatchState::default() } else { self };
+        SeatWatchState { start: now, ..kept }
+    }
+
     /// Parse the watch file. A missing or empty file holds no state; a corrupt
     /// one is treated as empty (the daemon starts the count over rather than
     /// failing to restart seats).

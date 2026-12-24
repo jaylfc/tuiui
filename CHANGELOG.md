@@ -50,6 +50,12 @@ carry user-visible feature work and the occasional breaking config change.
   - **How:** nothing to set. `tuiui start` opens it again and starts the count over; now it also does so without a saved seat, while the desktop runs. After `tuiui kill` or `systemctl --user stop tuiui-apphost` it stays off as before.
   - **Upgrade:** `tuiui reload` is enough. **Rollback:** reinstall the previous version and `tuiui reload`.
   - **Limitations:** the limit counts only where systemd runs the app server. On macOS, or without the service, the desktop starts the next one each time, as before.
+- **Where taOS is installed, saved seats open by themselves only after a planned restart.**
+  - **Why:** `tuiui-seats.service` opened every saved seat at each start of the machine or container, also right after a crash that one of them may have caused.
+  - **What:** the service asks taOS first. After a planned restart the seats open. After a crash, or if taOS does not answer within 60 seconds, they stay closed. The desktop runs in any case. A notice, the log, the new field `seats_closed` in `tuiui ps --json` and the new event `seats` in `tuiui ps --watch --json` say why, until none of those seats is closed any more. **Without taOS nothing changes.**
+  - **How:** nothing to set. `tuiui start` opens all of them, `tuiui seat start NAME` one.
+  - **Upgrade:** it counts from the next start of the machine. **Rollback:** reinstall the previous version; the count of recent crashes of each seat then starts over.
+  - **Limitations:** it needs a user systemd. In a container without one, the seats open when you log in, as before.
 
 ### Removed
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
@@ -73,6 +79,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **The question "Restart the app server?" closes by itself when the app server has been replaced meanwhile.** Its apps were no longer the ones in the question.
 - **In a very narrow window, under 30 columns, Cancel and the button beside it no longer overlap** in the Shut Down, Remove and Add Remote dialogs, where a click on Cancel could confirm.
 - **`tuiui send APP -h` shows the help since 0.4.1,** as every other command does. To type `-h` into an app: `tuiui send APP -- -h`. (This was missing from the notes of 0.4.1.)
+- **A crashed seat no longer opens by itself after `tuiui kill` or a restart of the machine.** If it was waiting to be started again when the desktop ended, the next desktop opened it, even if you had not asked for your seats. Now `tuiui start` or `tuiui seat start NAME` opens it; `tuiui reload` keeps the wait as before.
 
 ## [0.4.1] - 2026-12-23
 
