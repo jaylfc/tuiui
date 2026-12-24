@@ -2,7 +2,8 @@
 //! apphost server over a socket and serving reads from a locally-cached copy of
 //! the last frame each app pushed.
 
-use crate::apphost::proto::{recv, send, HostEvt, HostReq, InputOutcome};
+use crate::apphost::proto::{recv, send, HostEvt, HostReq, InputOutcome, PICTURES_PROTO};
+use crate::apphost::rows::Rows;
 use crate::apphost::wake::Wakers;
 use crate::apphost::{AppHost, AppId};
 use crate::buffer::CellBuffer;
@@ -18,6 +19,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct Cached {
     grid: Option<CellBuffer>,
+    /// The number of the last picture that came as rows. `None`: the next has to be a full one.
+    seq: Option<u64>,
+    /// A picture was lost, so the app's rows on the screen may be old ones.
+    lost_rows: bool,
     placements: Vec<Placement>,
     images: HashMap<u32, Vec<u8>>,
     alive: bool,
@@ -58,6 +63,14 @@ struct Cached {
     exit: Option<u32>,
     /// The latest input of ours the app did not get, until it is read (v12+).
     refused: Option<InputOutcome>,
+}
+
+impl Cached {
+    fn take_rows(&mut self, rows: Rows) {
+        let next = rows.full || self.seq.is_some_and(|last| rows.seq == last + 1);
+        self.seq = (next && rows.apply(&mut self.grid)).then_some(rows.seq);
+        self.lost_rows = self.seq.is_none();
+    }
 }
 
 #[derive(Default)]
@@ -102,12 +115,14 @@ pub struct RemoteAppHost {
     by_service: bool,
     /// Who the reader loop wakes, once somebody asked for it.
     wakers: Arc<OnceLock<Wakers>>,
+    /// When it last asked for full pictures.
+    asked_again: Option<Instant>,
 }
 
 impl RemoteAppHost {
     /// Connect to an already-running apphost at `path`.
     pub fn connect(path: &Path) -> std::io::Result<Self> {
-        let writer = UnixStream::connect(path)?;
+        let mut writer = UnixStream::connect(path)?;
         // Asked now: once it is gone, its process says nothing.
         let by_service = crate::service::runs_app_server(&writer);
         let reader = writer.try_clone()?;
@@ -131,6 +146,9 @@ impl RemoteAppHost {
             Err(e) => return Err(no_roster(e.to_string())),
         }
         buf_reader.get_ref().set_read_timeout(None)?;
+        if cache.lock().unwrap().proto >= PICTURES_PROTO {
+            let _ = send(&mut writer, &HostReq::Pictures { again: vec![] });
+        }
 
         {
             let cache = cache.clone();
@@ -143,7 +161,7 @@ impl RemoteAppHost {
                 reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected, &wakers);
             });
         }
-        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, wakers })
+        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, wakers, asked_again: None })
     }
 
     /// Tell the apphost process to exit (full shutdown). Best-effort.
@@ -226,10 +244,13 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending
                 let _ = tx.send(Err(error));
             }
         }
-        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste, scroll_offset } => {
+        HostEvt::Frame { app, grid, placements, images, alive, mouse, bells, clip, title, cursor, bracketed_paste, scroll_offset, rows } => {
             let mut c = cache.lock().unwrap();
             let entry = c.apps.entry(AppId(app)).or_default();
-            entry.grid = Some(grid);
+            match rows {
+                Some(rows) => entry.take_rows(rows),
+                None => entry.grid = Some(grid),
+            }
             entry.title = title;
             entry.placements = placements;
             entry.alive = alive;
@@ -382,6 +403,18 @@ impl AppHost for RemoteAppHost {
 
     fn change_count(&self) -> Option<u64> {
         Some(self.cache.lock().unwrap().changes)
+    }
+
+    fn ask_for_lost_pictures(&mut self) {
+        if self.asked_again.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let again: Vec<u64> = self.cache.lock().unwrap().apps.iter().filter(|(_, a)| a.alive && a.lost_rows).map(|(id, _)| id.0).collect();
+        if !again.is_empty() {
+            crate::dbg_log(&format!("frontend: a picture was lost, asking again for apps {again:?}"));
+            self.asked_again = Some(Instant::now());
+            let _ = send(&mut self.writer, &HostReq::Pictures { again });
+        }
     }
 
     fn wake_on_change(&mut self, wakers: &Wakers) {
@@ -575,6 +608,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     use crate::apphost::AppHost;
+
+    /// A stand-in app server of protocol `proto`. Returns the desktop's side and
+    /// the server's side of the connection, after the roster.
+    fn stand_in(name: &str, proto: u32) -> (RemoteAppHost, BufReader<UnixStream>) {
+        let dir = std::env::temp_dir().join(format!("tuiui-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let apps = vec![crate::apphost::proto::RosterEntry { app: 1, meta: vec![], pid: None }];
+            send(&mut stream, &HostEvt::Roster { apps, proto, build: None }).unwrap();
+            stream
+        });
+        let host = RemoteAppHost::connect(&path).unwrap();
+        let stream = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (host, BufReader::new(stream))
+    }
+
+    fn frame(grid: CellBuffer, rows: Option<Rows>) -> HostEvt {
+        HostEvt::Frame {
+            app: 1, grid, placements: vec![], images: vec![], alive: true, mouse: Default::default(), bells: 0,
+            clip: None, title: None, cursor: None, bracketed_paste: false, scroll_offset: 0, rows,
+        }
+    }
+
+    /// `n` in the first row of a small screen.
+    fn picture(n: u32) -> CellBuffer {
+        let mut p = CellBuffer::new(20, 4);
+        p.write_str(0, (n % 4) as i32, &format!("picture {n}"), crate::cell::Rgba::rgb(1, 2, 3), crate::cell::Rgba::TRANSPARENT);
+        p
+    }
+
+    fn shows(host: &RemoteAppHost, want: &CellBuffer) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if host.snapshot(AppId(1)).as_ref() == Some(want) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    #[test]
+    fn a_lost_picture_is_asked_for_again() {
+        let (mut host, mut server) = stand_in("lostrows", PICTURES_PROTO);
+        assert!(matches!(recv(&mut server), Ok(Some(HostReq::Pictures { again })) if again.is_empty()));
+        let sent = |server: &mut BufReader<UnixStream>, old: Option<u32>, new: u32, seq| {
+            let rows = Rows::between(old.map(picture).as_ref(), &picture(new), seq);
+            send(server.get_mut(), &frame(CellBuffer::default(), Some(rows))).unwrap();
+        };
+        sent(&mut server, None, 1, 1);
+        sent(&mut server, Some(1), 2, 2);
+        assert!(shows(&host, &picture(2)));
+        host.ask_for_lost_pictures();
+        // Number 3 never arrives. What builds on it must not be drawn.
+        sent(&mut server, Some(3), 4, 4);
+        let before = host.change_count();
+        sent(&mut server, Some(4), 5, 5);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !host.cache.lock().unwrap().apps[&AppId(1)].lost_rows || host.change_count() == before {
+            assert!(Instant::now() < end, "nobody noticed the lost picture");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(host.snapshot(AppId(1)), Some(picture(2)));
+        host.ask_for_lost_pictures();
+        host.ask_for_lost_pictures();
+        assert!(matches!(recv(&mut server), Ok(Some(HostReq::Pictures { again })) if again == [1]));
+        sent(&mut server, None, 6, 6);
+        assert!(shows(&host, &picture(6)));
+        // Asked once only: the next request is this one.
+        host.scroll(AppId(1), 1);
+        assert!(matches!(recv(&mut server), Ok(Some(HostReq::Scroll { .. }))));
+    }
+
+    /// An app server of the version before is not asked, and sends whole grids.
+    #[test]
+    fn an_older_app_server_is_not_asked_for_rows() {
+        let (mut host, mut server) = stand_in("oldrows", PICTURES_PROTO - 1);
+        send(server.get_mut(), &frame(picture(1), None)).unwrap();
+        assert!(shows(&host, &picture(1)));
+        host.ask_for_lost_pictures();
+        host.scroll(AppId(1), 1);
+        assert!(matches!(recv(&mut server), Ok(Some(HostReq::Scroll { .. }))));
+    }
+
+    /// The desktop shows what the app server has, after many small changes.
+    #[test]
+    fn the_desktop_has_the_same_picture_as_the_app_server() {
+        let dir = std::env::temp_dir().join(format!("tuiui-samerows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let local = Arc::new(Mutex::new(crate::apphost::LocalAppHost::new()));
+        let its = local.clone();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            crate::apphost::server::server_serve_for_test(&its, stream, &AtomicBool::new(false));
+        });
+        let mut remote = RemoteAppHost::connect(&path).unwrap();
+        let script = "i=0; while [ $i -lt 60 ]; do printf '\\033[3%dm\\033[%d;%dH%d 界é' $((i%8)) $((i%9+1)) $((i%30+1)) $i; i=$((i+1)); sleep 0.01; done; printf '\\033[10;1Hend'; exec sleep 60";
+        let id = remote.spawn("sh", &["-c".into(), script.into()], None, 40, 10).unwrap();
+        let ended = |g: &CellBuffer| (0..3).map(|x| g.get(x, 9).unwrap().ch).eq("end".chars());
+        let end = Instant::now() + Duration::from_secs(20);
+        while !remote.snapshot(id).is_some_and(|g| ended(&g)) {
+            assert!(Instant::now() < end, "the last picture did not arrive");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(remote.snapshot(id), local.lock().unwrap().snapshot(id));
+        assert!(remote.cache.lock().unwrap().apps[&id].seq.is_some_and(|n| n > 3), "it came as rows, in several pictures");
+        remote.kill(id);
+        remote.shutdown_apphost();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn loopback_spawn_and_frame() {

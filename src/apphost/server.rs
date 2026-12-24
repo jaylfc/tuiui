@@ -11,6 +11,7 @@
 //! hung while a desktop was attached).
 
 use crate::apphost::proto::{recv_capped, send, AppListEntry, HostEvt, HostReq, ImgBlob, InputOutcome, RosterEntry, MAX_READ_LINES};
+use crate::apphost::rows::Rows;
 use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
 use crate::rebind::RebindListener;
@@ -167,6 +168,8 @@ struct ConnState {
     /// nothing below can differ, so the screen is not even copied.
     last_stamp: HashMap<AppId, u64>,
     last_grid: HashMap<AppId, crate::buffer::CellBuffer>,
+    /// Pictures sent as rows, for each app; `None` until it asked for them.
+    rows_sent: Option<HashMap<AppId, u64>>,
     last_placements: HashMap<AppId, Vec<crate::kittygfx::Placement>>,
     last_mouse: HashMap<AppId, crate::mouse::AppMouse>,
     last_paste: HashMap<AppId, bool>,
@@ -211,6 +214,16 @@ impl ConnState {
         self.respawn_seen.remove(&id);
         self.known.remove(&id);
         self.text_lost.remove(&id);
+        if let Some(sent) = &mut self.rows_sent {
+            sent.remove(&id);
+        }
+    }
+
+    /// The next picture of this app is a full one. Bells, clipboard stores and
+    /// respawns stay told, or they would all come a second time.
+    fn picture_again(&mut self, id: AppId) {
+        self.last_stamp.remove(&id);
+        self.last_grid.remove(&id);
     }
 
     fn watches(&self, id: AppId) -> bool {
@@ -326,6 +339,18 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                         st.forget(id);
                     }
                     // The apps it asks for now are owed a picture.
+                    waiter.set(0);
+                    None
+                }
+                HostReq::Pictures { again } => {
+                    if st.rows_sent.is_none() {
+                        st.rows_sent = Some(HashMap::new());
+                        st.last_stamp.clear();
+                        st.last_grid.clear();
+                    }
+                    for app in again {
+                        st.picture_again(AppId(app));
+                    }
                     waiter.set(0);
                     None
                 }
@@ -468,7 +493,7 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
         }
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),
         // Handled by the caller (they touch connection / process state).
-        HostReq::Shutdown | HostReq::Watch { .. } | HostReq::Input { .. } => None,
+        HostReq::Shutdown | HostReq::Watch { .. } | HostReq::Pictures { .. } | HostReq::Input { .. } => None,
         // Handled by the caller: it decides under the host lock whether to exit
         // (tsk-b7wpsh), which this generic path cannot do.
         HostReq::ReplaceIfIdle { .. } => None,
@@ -591,9 +616,17 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
             || st.last_title.get(&id) != Some(&title)
             || st.last_cursor.get(&id) != Some(&cursor);
         if changed || !images.is_empty() || bells > 0 || clip.is_some() {
+            let (grid_now, rows) = match &mut st.rows_sent {
+                None => (grid.clone(), None),
+                Some(sent) => {
+                    let seq = sent.entry(id).or_insert(0);
+                    *seq += 1;
+                    (Default::default(), Some(Rows::between(st.last_grid.get(&id), &grid, *seq)))
+                }
+            };
             out.push(HostEvt::Frame {
                 app: id.0,
-                grid: grid.clone(),
+                grid: grid_now,
                 placements: placements.clone(),
                 images,
                 alive: true,
@@ -604,6 +637,7 @@ fn collect_frames(host: &mut LocalAppHost, st: &mut ConnState) -> Vec<HostEvt> {
                 cursor,
                 bracketed_paste,
                 scroll_offset,
+                rows,
             });
             st.last_grid.insert(id, grid);
             st.last_placements.insert(id, placements);
@@ -782,6 +816,36 @@ mod tests {
             one.frame_with("the new program", |f| text(f).contains(&format!("run{n}")));
             one.settle();
         }
+    }
+
+    /// One typed letter does not send the whole screen again.
+    #[test]
+    fn a_typed_letter_is_a_small_message() {
+        let mut one = One::new("echo ready; exec cat");
+        one.host.resize(one.id, 200, 50);
+        one.st.rows_sent = Some(HashMap::new());
+        one.st.picture_again(one.id);
+        let full = one.frame_with("the full picture", |f| matches!(f, HostEvt::Frame { rows: Some(r), .. } if r.full));
+        one.settle();
+        one.input("x");
+        let letter = one.frame_with("the letter", |f| matches!(f, HostEvt::Frame { .. }));
+        let size = |e: &HostEvt| serde_json::to_vec(e).unwrap().len();
+        println!("200 x 50: full {} bytes, one letter {} bytes", size(&full), size(&letter));
+        assert!(matches!(&letter, HostEvt::Frame { rows: Some(r), .. } if !r.full && r.rows.len() == 1), "{letter:?}");
+        assert!(size(&letter) < 4096 && size(&full) < 64 * 1024);
+    }
+
+    /// The bell, the clipboard store and the respawn were told already.
+    #[test]
+    fn a_picture_sent_again_repeats_nothing_else() {
+        let mut one = One::new("echo ready; exec sleep 60");
+        one.host.respawn(one.id, None, Some(&["-c".into(), "echo ready; printf '\\a\\033]52;c;aGk=\\007'; exec sleep 60".into()]), None).unwrap();
+        one.frame_with("the clipboard store", |f| matches!(f, HostEvt::Frame { clip: Some(_), .. }));
+        one.settle();
+        one.st.rows_sent = Some(HashMap::new());
+        one.st.picture_again(one.id);
+        let f = collect_frames(&mut one.host, &mut one.st);
+        assert!(matches!(&f[..], [HostEvt::Frame { bells: 0, clip: None, rows: Some(r), .. }] if r.full), "{f:?}");
     }
 
     /// Also when it stops watching an app and takes it up again.

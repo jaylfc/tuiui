@@ -30,6 +30,11 @@ carry user-visible feature work and the occasional breaking config change.
   - **Why:** the clock started the program `date` three times a second, and the numbers for the network, the volume and Bluetooth were asked for all day, also when nobody was looking.
   - **What:** the clock asks only when a new minute begins. While no terminal is attached the menu bar asks for nothing; when you attach, the time is right at once and the rest follows within a moment.
   - **Limitations:** another time zone shows with the next minute, not the next second. For about a second after you attach, the processor number is the average of the time you were away. While a terminal is attached, the network, volume and Bluetooth tools still run every three seconds, and on macOS the battery is asked for every second.
+- **The app server sends only the rows of a screen that changed.**
+  - **Why:** for each typed letter it sent the whole screen to the desktop, about 150 bytes for every cell: 1.5 MB for a window of 200 x 50. On a small machine that took longer than everything else.
+  - **What:** only rows that differ are sent, and neighbouring cells that look the same share one description. If a message is lost, the desktop asks for the whole screen again.
+  - **Upgrade:** it needs the new app server. After an update tuiui starts the new one by itself as soon as no app is running; until then everything works as before, at the old speed. **Rollback:** reinstall the previous version and `tuiui reload`; old and new versions understand each other. Nothing is stored.
+  - **Limitations:** `tuiui view` still gets whole screens, and so does your terminal's side of the desktop its cells one by one.
 
 ### Removed
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.

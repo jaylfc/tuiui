@@ -176,6 +176,9 @@ pub trait AppHost: Send {
     /// the caller must assume a change every time it looks.
     fn change_count(&self) -> Option<u64> { None }
 
+    /// Ask for a full picture of each app of which one was lost. Default no-op.
+    fn ask_for_lost_pictures(&mut self) {}
+
     /// Wake these threads after every change that `change_count` counts, and
     /// when the connection is lost. Default no-op: a host that does not count.
     fn wake_on_change(&mut self, wakers: &crate::apphost::wake::Wakers) { let _ = wakers; }

@@ -539,6 +539,7 @@ mod tests {
                 HostReq::Shutdown => "Shutdown",
                 HostReq::Watch { .. } => "Watch",
                 HostReq::ReadText { .. } => "ReadText",
+                HostReq::Pictures { .. } => "Pictures",
                 HostReq::Respawn { .. } => "Respawn",
                 HostReq::ReplaceIfIdle { .. } => "ReplaceIfIdle",
             };
@@ -567,6 +568,7 @@ mod tests {
         assert!(!sink.allows(&HostReq::Watch { apps: vec![1, 2, 3] }), "multi-app Watch");
         assert!(!sink.allows(&HostReq::Watch { apps: vec![2] }), "other app's Watch");
         assert!(!sink.allows(&HostReq::Watch { apps: vec![] }), "empty Watch");
+        assert!(!sink.allows(&HostReq::Pictures { again: vec![] }));
         assert!(!sink.allows(&HostReq::ReadText { req_id: 1, app: 2, from: 0, count: 1 }), "other app's text");
     }
 
