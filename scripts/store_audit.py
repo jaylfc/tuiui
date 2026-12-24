@@ -36,21 +36,33 @@ class NoAnswer(Exception):
     pass
 
 
+# How often in a row a host gave no answer. After a few times it is not asked
+# any more, or a registry that is down would take the whole run.
+SILENT, ENOUGH = {}, 4
+
+
 def get(url, head=False):
     """The body, or None if there is no such thing (404, 410)."""
+    host = urllib.parse.urlsplit(url).netloc
+    if SILENT.get(host, 0) >= ENOUGH:
+        raise NoAnswer(f"{url}: not asked, {host} did not answer {ENOUGH} times in a row")
     why = ""
     for wait in (0, 2, 8):
         time.sleep(wait)
         try:
             req = urllib.request.Request(url, headers=AGENT, method="HEAD" if head else "GET")
             with urllib.request.urlopen(req, timeout=30) as r:
-                return b"" if head else r.read()
+                body = b"" if head else r.read()
+                SILENT[host] = 0
+                return body
         except urllib.error.HTTPError as e:
             if e.code in (404, 410):
+                SILENT[host] = 0
                 return None
             why = f"HTTP {e.code}"
         except OSError as e:
             why = str(e)[:80]
+    SILENT[host] = SILENT.get(host, 0) + 1
     raise NoAnswer(f"{url}: {why}")
 
 
@@ -282,7 +294,7 @@ def clone(args):
 
 def repos_named(text):
     """Every repository on GitHub that a text names, the taps of Homebrew too."""
-    found = re.findall(r"(?:github\.com[/:]|raw\.githubusercontent\.com/)(?!features/)([\w.-]+/[\w.-]+)", text)
+    found = re.findall(r"(?:github\.com[/:]|\bgithub:|raw\.githubusercontent\.com/)(?!features/)([\w.-]+/[\w.-]+)", text)
     # A tap that was added with an address of its own is named by that.
     own = {(u, t) for u, t in re.findall(r"\bbrew tap ([\w-]+)/([\w-]+) +['\"]?https?:", text)}
     for args in re.findall(r"\bbrew (?:install|tap) ([^;&|]+)", text):

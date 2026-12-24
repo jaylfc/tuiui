@@ -310,6 +310,26 @@ impl PowerMenu {
         self.confirm.is_some()
     }
 
+    /// Whether a dialog about one saved system is showing. Its keys are not for
+    /// the app behind it.
+    pub fn system_dialog_open(&self) -> bool {
+        self.link.is_some() || self.forget.is_some()
+    }
+
+    /// Enter in such a dialog: save how to connect. Removing takes a click.
+    pub fn system_dialog_enter(&mut self) -> Option<PowerOutcome> {
+        let l = self.link.take()?;
+        self.back_to_systems();
+        Some(PowerOutcome::SshOnly { name: l.sys.name, host: l.sys.host, port: l.sys.port, ssh_only: l.ssh_only })
+    }
+
+    /// Leave such a dialog for the list of systems.
+    pub fn back_to_systems(&mut self) {
+        self.close();
+        self.open = true;
+        self.systems_open = true;
+    }
+
     /// Show the Shut Down dialog, with Cancel selected.
     pub fn ask_shutdown(&mut self) {
         self.close();
@@ -479,9 +499,7 @@ impl PowerMenu {
             }
             if cancel.contains(p) {
                 // Back to the Systems submenu so a mis-click isn't a dead end.
-                self.forget = None;
-                self.open = true;
-                self.systems_open = true;
+                self.back_to_systems();
                 return PowerClick::Consumed;
             }
             if !forget_dialog_rect(w, h).contains(p) {
@@ -502,12 +520,12 @@ impl PowerMenu {
                 self.close();
                 return PowerClick::Act(PowerOutcome::Switch(spec));
             }
-            let saved = save.contains(p).then(|| PowerOutcome::SshOnly { name: l.sys.name.clone(), host: l.sys.host.clone(), port: l.sys.port, ssh_only: l.ssh_only });
-            if saved.is_some() || cancel.contains(p) {
-                self.link = None;
-                self.open = true;
-                self.systems_open = true;
-                return saved.map_or(PowerClick::Consumed, PowerClick::Act);
+            if save.contains(p) {
+                return self.system_dialog_enter().map_or(PowerClick::Consumed, PowerClick::Act);
+            }
+            if cancel.contains(p) {
+                self.back_to_systems();
+                return PowerClick::Consumed;
             }
             if !link_dialog_rect(w, h).contains(p) {
                 self.close();
