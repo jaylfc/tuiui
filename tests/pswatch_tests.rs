@@ -255,7 +255,7 @@ fn apps_and_the_app_server_leave_with_a_line() {
     let app = e.shell();
     let mut s = e.watch();
     s.until("hello", |v| v["event"] == "hello");
-    let row = s.until("the shell", |_| true)["app"].clone();
+    let row = s.until("the shell", |v| v["event"] != "seats")["app"].clone();
     assert_eq!(row["id"].to_string(), app, "listed before ready");
     s.until("ready", |v| v["event"] == "ready");
 

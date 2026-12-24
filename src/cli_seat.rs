@@ -471,7 +471,12 @@ pub fn start_enabled(store: &Store, known: &Seats) -> Result<bool, String> {
         }
         return Ok(true);
     }
-    tuiui::atstart::forget(scope.dir());
+    {
+        // Not between the look and the note of a `seat start`, which would put
+        // the reason back.
+        let _lock = store.lock()?;
+        tuiui::atstart::forget(scope.dir());
+    }
     loop {
         if next(&tried)?.is_none() {
             return Ok(ok);

@@ -725,6 +725,7 @@ pipe:
 - `app` is always the whole row, new or changed, only without `args`: launch
   arguments can hold secrets. After one line for every
   present app comes `ready`.
+- Skip an event you do not know: a later version may add more.
 - `gone`: the app left the list. A tool that ends in a shell that stays open is
   not `gone`: the row comes again with `tool` `null`.
 - `ping` comes after 20 seconds without another line.
