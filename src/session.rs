@@ -2781,6 +2781,9 @@ or a remote-side error — its authorized_keys was left untouched)",
                     }
                     return;
                 }
+                if self.power_menu.system_dialog_open() {
+                    return;
+                }
                 if self.confirm_close.is_open() {
                     match bytes.as_slice() {
                         b"\x1b[C" | b"\t" => { // Right arrow or Tab
@@ -3250,6 +3253,12 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             ClientMsg::ConfirmCloseNo if self.compat_dialog => self.keep_apps(),
             ClientMsg::ConfirmCloseNo if self.power_menu.confirm_open() => self.power_menu.close(),
+            ClientMsg::ConfirmCloseYes if self.power_menu.system_dialog_open() => {
+                if let Some(outcome) = self.power_menu.system_dialog_enter() {
+                    self.apply_power_outcome(outcome);
+                }
+            }
+            ClientMsg::ConfirmCloseNo if self.power_menu.system_dialog_open() => self.power_menu.back_to_systems(),
             ClientMsg::ConfirmCloseYes => {
                 if let Some(action) = self.confirm_close.confirm() {
                     match action {
@@ -4947,7 +4956,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             filemanager_context: self.filemanager_context(),
             desktop_editing: self.desktop_editing(),
             renaming: self.renaming(),
-            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
+            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open() || self.power_menu.system_dialog_open() || self.compat_dialog,
             confirm_close_nav: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
             launch_warn: self.launch_warn_open(),
             power_editing: self.power_form_editing(),

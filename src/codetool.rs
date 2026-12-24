@@ -51,7 +51,7 @@ fn by_name(name: &str) -> Option<&'static str> {
 }
 
 fn by_folder(path: &str) -> Option<&'static str> {
-    TOOLS.iter().find(|(_, _, dirs)| dirs.iter().any(|d| if d.ends_with(".js") { path.ends_with(&format!("/{d}")) } else { path.contains(&format!("/{d}/")) })).map(|t| t.0)
+    TOOLS.iter().find(|(_, _, dirs)| dirs.iter().any(|d| if d.ends_with(".js") { path == *d || path.ends_with(&format!("/{d}")) } else { path.contains(&format!("/{d}/")) })).map(|t| t.0)
 }
 
 /// The tool a command line runs, if it is a known one. A tool's name as a
@@ -201,6 +201,8 @@ mod tests {
             ("node /home/u/src/hermes-agent/scripts/build.js", None),
             ("node --expose-gc /home/u/src/hermes-agent/ui-tui/build.js", None),
             ("node /home/u/.hermes/hermes-agent/ui-tui/dist/maintenance.js", None),
+            ("node hermes-agent/ui-tui/dist/entry.js", Some("hermes")),
+            ("node my-hermes-agent/ui-tui/dist/entry.js", None),
             ("node --expose-gc /home/u/src/other/ui-tui/dist/entry.js", None),
             ("agent", None),
             ("cmd", None),
