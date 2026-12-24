@@ -2347,12 +2347,10 @@ impl SessionCore {
     /// Keep whether a saved system is always connected to with ssh.
     /// Two of them can have the same name.
     fn set_ssh_only(&mut self, (name, host, port): (&str, &str, Option<u16>), ssh_only: bool) {
-        let is_it = |s: &&mut crate::systems::RemoteSystem| s.name == name && s.host == host && s.port == port;
-        let Some(system) = self.systems.iter_mut().find(is_it).filter(|s| s.ssh_only != ssh_only) else { return };
-        system.ssh_only = ssh_only;
-        crate::dbg_log(&format!("systems: '{name}' ({host}) ssh_only={ssh_only}"));
-        if let Err(e) = crate::systems::save(&self.systems) {
-            crate::dbg_log(&format!("systems: save failed: {e}"));
+        match crate::systems::set_ssh_only(&mut self.systems, (name, host, port), ssh_only, crate::systems::save) {
+            None => {}
+            Some(Ok(())) => crate::dbg_log(&format!("systems: '{name}' ({host}) ssh_only={ssh_only}")),
+            Some(Err(e)) => crate::dbg_log(&format!("systems: '{name}' ({host}) ssh_only={ssh_only}, save failed: {e}")),
         }
     }
 
@@ -2767,6 +2765,9 @@ or a remote-side error — its authorized_keys was left untouched)",
                     if switch {
                         self.power_menu.confirm_switch();
                     }
+                    return;
+                }
+                if self.power_menu.system_dialog_open() {
                     return;
                 }
                 if self.confirm_close.is_open() {
@@ -3238,6 +3239,12 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             ClientMsg::ConfirmCloseNo if self.compat_dialog => self.keep_apps(),
             ClientMsg::ConfirmCloseNo if self.power_menu.confirm_open() => self.power_menu.close(),
+            ClientMsg::ConfirmCloseYes if self.power_menu.system_dialog_open() => {
+                if let Some(outcome) = self.power_menu.system_dialog_enter() {
+                    self.apply_power_outcome(outcome);
+                }
+            }
+            ClientMsg::ConfirmCloseNo if self.power_menu.system_dialog_open() => self.power_menu.back_to_systems(),
             ClientMsg::ConfirmCloseYes => {
                 if let Some(action) = self.confirm_close.confirm() {
                     match action {
@@ -4935,7 +4942,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             filemanager_context: self.filemanager_context(),
             desktop_editing: self.desktop_editing(),
             renaming: self.renaming(),
-            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
+            confirm_close: self.confirm_close_open() || self.power_menu.confirm_open() || self.power_menu.system_dialog_open() || self.compat_dialog,
             confirm_close_nav: self.confirm_close_open() || self.power_menu.confirm_open() || self.compat_dialog,
             launch_warn: self.launch_warn_open(),
             power_editing: self.power_form_editing(),

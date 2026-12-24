@@ -44,7 +44,11 @@ fn always_use_ssh_is_kept_in_the_file_until_mosh_is_wanted() {
     open_connection_dialog(&mut core);
     click(&mut core, "☐ Always use ssh");
     assert_eq!(saved(), before, "nothing is kept before Save");
+    let mut old = std::fs::File::open(&file).unwrap();
     click(&mut core, "Save");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut old, &mut text).unwrap();
+    assert!(text.contains("theme = \"nord\"") && !text.contains("ssh_only"), "the old file was written over in place: {text}");
     let after = saved();
     assert!(after[0].ssh_only, "Save keeps it");
     assert_eq!(after[1], before[1], "the other one of that name is left alone");
@@ -69,6 +73,26 @@ fn always_use_ssh_is_kept_in_the_file_until_mosh_is_wanted() {
     assert_eq!(saved(), after, "only for that machine");
     core.apply(works("me@pi.example", Some(2222)));
     assert_eq!(saved(), before, "mosh works there, so the ssh setting is taken back");
+    core.shutdown();
+
+    // The keyboard belongs to the dialog, not to the app behind it.
+    let mut core = SessionCore::new(W, H, Config::default());
+    open_connection_dialog(&mut core);
+    assert!(core.frame_flags().confirm_close);
+    click(&mut core, "☐ Always use ssh");
+    core.apply(ClientMsg::ConfirmCloseNo);
+    assert!(!core.frame_flags().confirm_close && core.power_menu_open(), "Esc goes back to the list");
+    assert_eq!(saved(), before, "and saves nothing");
+    click(&mut core, "⚙");
+    click(&mut core, "☐ Always use ssh");
+    core.apply(ClientMsg::ConfirmCloseYes);
+    assert_eq!(saved(), after, "Enter saves");
+    click(&mut core, "✕");
+    assert!(core.frame_flags().confirm_close, "so it is in the one that removes a machine");
+    core.apply(ClientMsg::ConfirmCloseYes);
+    assert!(core.frame_flags().confirm_close, "Enter alone removes nothing");
+    core.apply(ClientMsg::ConfirmCloseNo);
+    assert_eq!(saved(), after);
     core.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

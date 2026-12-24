@@ -166,16 +166,18 @@ fn find(name: &str, path: Option<std::ffi::OsString>, dirs: &[&str]) -> Option<S
 }
 
 /// Whether mosh can run on this machine, and how it is called.
-fn here(p: &Programs) -> Result<String, Why> {
+fn here(p: &Programs, utf8: bool) -> Result<String, Why> {
+    // First: without it an installation would not help.
+    if !utf8 {
+        return Err(Why::NoUtf8);
+    }
     let mosh = find(&p.mosh, std::env::var_os("PATH"), &BREW).ok_or(Why::NotHere)?;
     // It is there, so whatever went wrong, installing it is not the answer.
     let said = crate::system::run_capped(&mosh, &["--version"], 5).ok_or(Why::NoAnswerHere)?;
     match Version::parse(&said) {
-        Some(v) if v >= OLDEST => {}
-        _ => return Err(Why::OldHere),
+        Some(v) if v >= OLDEST => Ok(mosh),
+        _ => Err(Why::OldHere),
     }
-    let var = |k| std::env::var(k).ok();
-    if is_utf8(var("LC_ALL"), var("LC_CTYPE"), var("LANG")) { Ok(mosh) } else { Err(Why::NoUtf8) }
 }
 
 /// The first of the three that is set decides, as in the C library.
@@ -288,7 +290,7 @@ enum Offered {
 /// Offer to run `command`, which installs mosh on `machine`, and run it with
 /// `run` after a yes. After a no the question for `entry` is not asked again,
 /// unless the person asks for it in the menu.
-fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, entry): (&str, &str), command: Result<String, NoWay>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> Offered {
+fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, entry): (&str, &str), over: Option<&Shared>, command: Result<String, NoWay>, run: impl FnOnce(&str) -> io::Result<ExitStatus>) -> Offered {
     if !spec.offer_mosh && is_unwanted(entry, p) {
         return Offered::Not;
     }
@@ -304,6 +306,7 @@ fn offer(spec: &SwitchSpec, p: &Programs, person: &mut dyn Person, (machine, ent
     };
     person.tell(&format!("mosh is not installed on {machine}. With it, a session survives a closed lid and a change of network."));
     person.tell(&format!("This would install it there: {command}"));
+    let _held = over.and_then(Shared::hold);
     match person.agrees(&format!("Install mosh on {machine}?")) {
         Some(true) => {}
         Some(false) => {
@@ -401,12 +404,20 @@ impl<'a> Shared<'a> {
     /// Without the connection these fail at once, they never ask for anything.
     const OVER_IT: [&'static str; 4] = ["-o", "ControlMaster=no", "-o", "BatchMode=yes"];
 
+    /// Keeps the connection in use while a person thinks about a question: ssh
+    /// would close it after its minute without use, and ask for the password
+    /// again. It ends with this process too, because its input does.
+    fn hold(&self) -> Option<Held> {
+        let quiet = self.command(&Self::OVER_IT).arg(&self.spec.host).arg("cat > /dev/null").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        quiet.ok().map(Held)
+    }
+
     /// What `script` prints there.
     fn ask(&self, script: &str) -> Option<String> {
         let mut args = self.args(&Self::OVER_IT);
         args.extend([self.spec.host.clone(), format!("sh -c {}", sh_quote(script))]);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        crate::system::run_capped(self.ssh, &args, LOOK.as_secs())
+        crate::system::run_capped_lossy(self.ssh, &args, LOOK.as_secs())
     }
 
     /// mosh over this connection, running `command` there.
@@ -431,6 +442,15 @@ MOSH_SERVER_NETWORK_TMOUT=604800 MOSH_SERVER_SIGNAL_TMOUT=60 {}",
         ];
         a.extend(command.iter().map(|s| s.to_string()));
         a
+    }
+}
+
+struct Held(std::process::Child);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -584,12 +604,14 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
     if spec.ssh_only || !crate::systems::is_target(&spec.host) {
         return plain_ssh();
     }
-    let mut on_this = here(p);
+    let var = |k| std::env::var(k).ok();
+    let utf8 = is_utf8(var("LC_ALL"), var("LC_CTYPE"), var("LANG"));
+    let mut on_this = here(p, utf8);
     if on_this == Err(Why::NotHere) {
-        let said = crate::system::run_capped(&p.sh, &["-c", LOOK_SCRIPT], 10);
+        let said = crate::system::run_capped_lossy(&p.sh, &["-c", LOOK_SCRIPT], 10);
         let command = said.ok_or(NoWay::Unknown).and_then(|said| install_command(&said));
-        match offer(spec, p, person, (HERE, HERE), command, |c| Command::new(&p.sh).arg("-c").arg(c).status()) {
-            Offered::Installed => on_this = here(p),
+        match offer(spec, p, person, (HERE, HERE), None, command, |c| Command::new(&p.sh).arg("-c").arg(c).status()) {
+            Offered::Installed => on_this = here(p, utf8),
             Offered::TooOld => on_this = Err(Why::OldOfferHere),
             Offered::Not => {}
         }
@@ -612,7 +634,7 @@ pub fn connect(spec: &SwitchSpec, p: &Programs, truecolor: bool, person: &mut dy
     // The name is free text: a machine can be called "this machine".
     let machine = plain(&format!("{} ({})", spec.name, entry(spec)));
     let mut install = |said: &str| {
-        offer(spec, p, person, (&machine, &entry(spec)), install_command(said), |c| {
+        offer(spec, p, person, (&machine, &entry(spec)), Some(&shared), install_command(said), |c| {
             // In a terminal, so that sudo asks the person and nobody else.
             shared.command(&["-t", "-o", "ControlMaster=no"]).arg(&spec.host).arg(format!("sh -c {}", sh_quote(c))).status()
         })
@@ -639,7 +661,9 @@ const SERVER_FILE: &str = "$HOME/.cache/tuiui/mosh-server";
 /// Run there before tuiui, in a shell. A mosh client that died, with its
 /// machine or its battery, leaves its session there, and tuiui serves one
 /// client at a time. The signal ends mosh-server only if nothing came from its
-/// client for 60 seconds. The number alone may belong to another program by
+/// client for 60 seconds, and a client that is there sends something every 3.
+/// It looks at that only when the signal comes, so a session that is too young
+/// now needs the next switch. The number alone may belong to another program by
 /// now, so the time it started is compared too. Leaves `$old` at 1 if the
 /// session goes on.
 pub(crate) fn end_dead_session() -> String {
@@ -648,7 +672,7 @@ pub(crate) fn end_dead_session() -> String {
 if [ -n \"$t\" ] && [ \"$(echo $(LC_ALL=C ps -o lstart= -p \"$p\" 2>/dev/null))\" = \"$t\" ]; then \
 kill -USR1 \"$p\" 2>/dev/null; old=1; \
 for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.2; kill -0 \"$p\" 2>/dev/null || {{ old=0; break; }}; done; \
-[ $old = 0 ] || echo \"tuiui: a mosh connection to this desktop is still open. If its machine is gone, it ends a minute after the last sign of it.\"; \
+[ $old = 0 ] || echo \"tuiui: a mosh connection to this desktop is still open. If its machine is gone, switch here again a minute later: that ends it.\"; \
 fi; fi; "
     )
 }
@@ -664,6 +688,22 @@ echo \"$PPID\" $(LC_ALL=C ps -o lstart= -p \"$PPID\") > \"{SERVER_FILE}\"; fi; "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Or an installation is offered that does not help.
+    #[test]
+    fn a_terminal_without_utf8_is_seen_before_a_missing_mosh() {
+        let p = Programs { ssh: "/none/ssh".into(), mosh: "/none/mosh".into(), sh: "/none/sh".into(), not_wanted: None };
+        assert_eq!(here(&p, false), Err(Why::NoUtf8));
+        assert_eq!(here(&p, true), Err(Why::NotHere));
+    }
+
+    #[test]
+    fn a_greeting_in_another_encoding_does_not_hide_the_answer() {
+        let said = "printf 'Gr\\374\\337e\\n@@tuiui\\nmosh=/usr/bin/mosh-server\\nmosh-server (mosh 1.4.0) [build x]\\n@@end\\n'";
+        assert_eq!(crate::system::run_capped("sh", &["-c", said], 10), None, "not UTF-8");
+        let said = crate::system::run_capped_lossy("sh", &["-c", said], 10).unwrap();
+        assert_eq!(there(&said).as_deref(), Ok("/usr/bin/mosh-server"));
+    }
 
     #[test]
     fn a_mosh_that_is_not_on_the_path_is_found() {

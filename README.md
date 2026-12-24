@@ -436,7 +436,7 @@ If one of these is missing, the switch goes over ssh as before, and one line say
 
 If the other machine goes away for good, mosh keeps waiting for it and shows `Last contact … [To quit: Ctrl-^ .]`: press `Ctrl+^`, then `.`, to get back to your own desktop.
 
-**mosh shows no pictures, and it passes on neither your ssh agent nor forwarded ports.** If you want them on a machine, keep it on ssh: **host name ▾ → Systems**, the **⚙** next to the machine, **Always use ssh**. The same dialog has **Install mosh and connect…**, also after an earlier `n` (the machines you said no for are the lines of `~/.config/tuiui/mosh-not-wanted`). In `~/.config/tuiui/systems.toml` the setting is `ssh_only = true`:
+**mosh shows no pictures, and it passes on neither your ssh agent nor forwarded ports.** If you want them on a machine, keep it on ssh: **host name ▾ → Systems**, the **⚙** next to the machine, **Always use ssh**. The same dialog has **Install mosh and connect…**, also after an earlier `n` (the machines you said no for are the lines of `~/.config/tuiui/mosh-not-wanted`). In `~/.config/tuiui/systems.toml` the setting is `ssh_only = true`; run `tuiui reload` after you change the file:
 
 ```toml
 [[systems]]
