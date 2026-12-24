@@ -251,27 +251,33 @@ impl Store {
     }
 
     fn write(&self, seats: &Seats) -> std::io::Result<()> {
-        let text = toml::to_string_pretty(seats).map_err(std::io::Error::other)?;
-        // A symlinked file (a dotfiles folder) stays a symlink.
-        let target = match std::fs::canonicalize(&self.path) {
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(&self.path).is_err() => self.path.clone(),
-            Err(e) => return Err(e),
-        };
-        let tmp = target.with_file_name(format!(".seats.toml.{}", std::process::id()));
-        // Left by a crashed process that had our pid.
-        let _ = std::fs::remove_file(&tmp);
-        let done = (|| {
-            let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &target)
-        })();
-        if done.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        done
+        replace_file(&self.path, &toml::to_string_pretty(seats).map_err(std::io::Error::other)?)
     }
+}
+
+/// Write `text` to `path` in one step, mode `0600`: whatever goes wrong, the
+/// file is the old one or the new one.
+pub fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    // A symlinked file (a dotfiles folder) stays a symlink.
+    let target = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => path.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = target.with_file_name(format!(".{name}.{}", std::process::id()));
+    // Left by a crashed process that had our pid.
+    let _ = std::fs::remove_file(&tmp);
+    let done = (|| {
+        let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// Parse the arguments after `seat add` into a seat for `scope`. Every error is
