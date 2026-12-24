@@ -388,7 +388,8 @@ An app server from 0.4.1 or older still ends on any stop message, also one that 
 confirmed. On systemd the desktop then starts it again and opens the saved seats that were
 running. After three times within 10 minutes it stays off, and a notice and `tuiui ps` say
 so: something keeps sending stops, and `~/tuiui-debug.log` may show what. `tuiui start` opens
-it again.
+it again. This limit is for Linux with systemd only: on macOS, or without the service, the
+desktop starts the next one each time.
 
 The installer bakes your current `PATH`/`HOME`/`SHELL`/`LANG` into the service so it
 can find and launch your apps, and `USER`/`TMPDIR`/`XDG_RUNTIME_DIR`/`XDG_CONFIG_HOME`
