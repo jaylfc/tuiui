@@ -104,6 +104,8 @@ type Inflight = Arc<Mutex<HashMap<u64, (String, Vec<String>)>>>;
 
 pub struct RemoteAppHost {
     writer: UnixStream,
+    /// The instance folder, where its socket is.
+    dir: std::path::PathBuf,
     cache: Arc<Mutex<Cache>>,
     pending: Pending,
     pending_replace: PendingReplace,
@@ -161,12 +163,8 @@ impl RemoteAppHost {
                 reader_loop_buffered(buf_reader, cache, pending, pending_replace, inflight, connected, &wakers);
             });
         }
-        Ok(RemoteAppHost { writer, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, wakers, asked_again: None })
-    }
-
-    /// Tell the apphost process to exit (full shutdown). Best-effort.
-    pub fn shutdown_apphost(&mut self) {
-        let _ = send(&mut self.writer, &HostReq::Shutdown);
+        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        Ok(RemoteAppHost { writer, dir, cache, pending, pending_replace, inflight, next_req: AtomicU64::new(1), connected, by_service, wakers, asked_again: None })
     }
 
     /// The build version the app server reported on its roster (`None` until
@@ -536,7 +534,14 @@ impl AppHost for RemoteAppHost {
         Some((cmd, args))
     }
 
+    /// Best effort. Only for a stop that somebody confirmed: it writes the note
+    /// that the app server asks for, for this process too, which may be next.
     fn shutdown_host(&mut self) {
+        use crate::stopnote::{write, Run};
+        let both: Vec<Run> = Run::of(std::process::id()).into_iter().chain(Run::behind(&self.writer)).collect();
+        if let Err(e) = write(&self.dir, &both) {
+            crate::dbg_log(&format!("daemon: could not note that the stop is confirmed: {e}"));
+        }
         let _ = send(&mut self.writer, &HostReq::Shutdown);
     }
 
@@ -722,7 +727,7 @@ mod tests {
         assert_eq!(remote.snapshot(id), local.lock().unwrap().snapshot(id));
         assert!(remote.cache.lock().unwrap().apps[&id].seq.is_some_and(|n| n > 3), "it came as rows, in several pictures");
         remote.kill(id);
-        remote.shutdown_apphost();
+        remote.shutdown_host();
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -770,7 +775,7 @@ mod tests {
         assert!(remote.is_alive(id));
 
         remote.kill(id);
-        remote.shutdown_apphost();
+        remote.shutdown_host();
         let _ = std::fs::remove_file(&path);
         let _ = server.join();
     }
@@ -816,7 +821,7 @@ mod tests {
         remote.scroll(id, -1000);
         assert_eq!(wait_offset(&remote, 0), 0, "back to live");
         remote.kill(id);
-        remote.shutdown_apphost();
+        remote.shutdown_host();
         let _ = std::fs::remove_file(&path);
         let _ = server.join();
     }
@@ -943,6 +948,7 @@ mod tests {
 
         // Tell the apphost to shut down; the background reader will hit EOF
         // and exit, the server returns, the thread joins.
+        crate::stopnote::write(path.parent().unwrap(), &[crate::stopnote::Run::of(std::process::id()).unwrap()]).unwrap();
         send(&mut writer, &HostReq::Shutdown).unwrap();
         drop(writer);
         let _ = std::fs::remove_file(&path);
@@ -1051,6 +1057,7 @@ mod tests {
             other => panic!("expected Text, got {other:?}"),
         }
 
+        crate::stopnote::write(path.parent().unwrap(), &[crate::stopnote::Run::of(std::process::id()).unwrap()]).unwrap();
         send(&mut writer, &HostReq::Shutdown).unwrap();
         drop(writer);
         let _ = std::fs::remove_file(&path);
@@ -1096,7 +1103,7 @@ mod tests {
         // (dropping the remote's writer would also work, but a 16ms tick in
         // the server's frame-push loop can occasionally race with the reader
         // thread on close — sending Shutdown is deterministic).
-        remote.shutdown_apphost();
+        remote.shutdown_host();
         drop(remote);
         let _ = std::fs::remove_file(&path);
         let _ = server.join();
@@ -1222,7 +1229,7 @@ mod tests {
         assert!(desktop_gone, "desktop also learns the app is gone");
 
         desktop.kill(titled);
-        desktop.shutdown_apphost();
+        desktop.shutdown_host();
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
     }
@@ -1371,7 +1378,7 @@ mod tests {
         }
         assert_eq!(got_kill, Some(None), "a deliberate stop reports no code");
 
-        first.shutdown_apphost();
+        first.shutdown_host();
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
     }
@@ -1476,7 +1483,7 @@ mod tests {
         }
         assert!(saw_bcast, "a respawn must be broadcast to every connection");
 
-        desktop.shutdown_apphost();
+        desktop.shutdown_host();
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
     }
@@ -1567,7 +1574,7 @@ mod tests {
         }
         assert!(got_text, "the ReadText reply must still arrive");
 
-        desktop.shutdown_apphost();
+        desktop.shutdown_host();
         let _ = server.join();
         let _ = std::fs::remove_file(&path);
     }

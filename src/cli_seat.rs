@@ -1,12 +1,13 @@
 //! `tuiui seat add|list|remove|start|stop`, and the part of `tuiui start` that
 //! brings the saved seats up. The file and its rules are in `tuiui::seats`.
 
-use crate::{bound, launch_app, put_line, query_app_list, send_and_drain, wait_apphost, Launched};
+use crate::{bound, launch_app, put_line, query_app_list, send_and_drain, wait_apphost, Launched, STOP_WAIT};
 use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 use tuiui::apphost::AppListEntry;
+use tuiui::stopask::Plan;
 use tuiui::seats::{parse_add, Scope, Seat, Seats, Store, ADD_USAGE};
 
 const USAGE: &str = tuiui::clihelp::SEAT_USAGE;
@@ -17,9 +18,6 @@ const HOST_WAIT: Duration = Duration::from_secs(30);
 
 /// How long the installed service has to bring the app server back by itself.
 const SERVICE_WAIT: Duration = Duration::from_secs(5);
-
-/// How long `seat stop` waits for the apps to be gone.
-const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// A failed command: what to print and the exit code.
 struct Failure(i32, String);
@@ -287,13 +285,9 @@ fn stop(args: &[String]) -> Outcome {
     let scope = Scope::current();
     let store = Store::open()?;
     let asked = names_of(&which, &store.load()?, &scope)?;
-    // Before anything is saved: a "no" leaves the seats as they are.
-    crate::ask_stop(&taken, || crate::seats_plan(&taken.rest, |apps| asked.iter().flat_map(|n| live_ids(apps, n)).collect()))
-        .map_err(|e| Failure(1, e.to_string()))?;
-    let names = {
-        // Saved as stopped before anything is killed: a starter running at the
-        // same time must not bring it straight back.
-        let _lock = store.lock()?;
+    // Saved as stopped before anything is killed: a starter running at the
+    // same time must not bring it straight back. Call with the lock held.
+    let switch_off = || -> Result<Vec<String>, Failure> {
         let mut all = store.load()?;
         let names = names_of(&which, &all, &scope)?;
         // A seat added since was in no question.
@@ -305,28 +299,34 @@ fn stop(args: &[String]) -> Outcome {
         if changed {
             store.save(&all)?;
         }
-        names
+        Ok(names)
     };
-    let left = || -> Result<Vec<(String, Vec<u64>)>, String> {
-        let apps = running()?;
-        Ok(names.iter().map(|n| (n.clone(), live_ids(&apps, n))).filter(|(_, ids)| !ids.is_empty()).collect())
-    };
-    for (name, ids) in left()? {
-        tuiui::dbg_log(&format!("seat: stopping {name} (apps {ids:?})"));
-        for id in ids {
-            kill(id).map_err(|e| format!("could not reach the app server to end {name}: {e}"))?;
-        }
+    let look = || crate::seats_plan(&taken.rest, |apps| asked.iter().flat_map(|n| live_ids(apps, n)).collect());
+    if let Err(e) = look() {
+        // Nothing ends here, but the seats must not open again later.
+        let _lock = store.lock()?;
+        let names = switch_off()?;
+        return Err(Failure(1, format!("{e}\nNothing was stopped. Switched off, so that they do not open again: {}", names.join(", "))));
     }
-    let deadline = Instant::now() + STOP_WAIT;
-    loop {
-        let rest: Vec<String> = left()?.into_iter().map(|(n, _)| n).collect();
-        if rest.is_empty() {
-            break;
+    let (names, sessions) = loop {
+        // Before anything is saved: a "no" leaves the seats as they are.
+        let plan = crate::ask_stop(&taken, look).map_err(|e| Failure(1, e.to_string()))?;
+        let _lock = store.lock()?;
+        // The lock may have taken a while, and a seat may be another process
+        // by now: ask about that one.
+        let now = look().map_err(|e| Failure(1, e.to_string()))?;
+        if now.as_ref().map(Plan::code) == plan.as_ref().map(Plan::code) {
+            break (switch_off()?, plan.and_then(|p| p.sessions.ok()).unwrap_or_default());
         }
-        if Instant::now() >= deadline {
-            return Err(Failure(1, format!("still running after {}s: {}", STOP_WAIT.as_secs(), rest.join(", "))));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        tuiui::dbg_log("stop: what runs has changed since, nothing was stopped, asking again");
+    };
+    for s in &sessions {
+        tuiui::dbg_log(&format!("seat: stopping {} (app {})", s.name, s.id));
+        kill(s.id).map_err(|e| format!("could not reach the app server to end {}: {e}", s.name))?;
+    }
+    let left = crate::wait_gone(&sessions, STOP_WAIT);
+    if !left.is_empty() {
+        return Err(Failure(1, format!("still running after {}s: {}", STOP_WAIT.as_secs(), left.join(", "))));
     }
     if taken.json {
         return Ok(Some(serde_json::json!({ "stopped": true, "seats": names }).to_string()));

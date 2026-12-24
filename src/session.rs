@@ -466,11 +466,17 @@ pub enum ClientMsg {
     LaunchWarnYes,
     /// Dismiss the launch-warning dialog (Esc / n) without launching.
     LaunchWarnNo,
-    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill`,
-    /// after it has asked.
+    /// Shut down the daemon entirely (kills all apps). Sent by `tuiui kill` on
+    /// the control socket, after it has asked and left a note
+    /// ([`crate::stopnote`]). Without the note nothing stops. From an attached
+    /// client it only opens the dialog, like [`ClientMsg::AskShutdown`].
     Shutdown,
     /// Open the "Shut down tuiui?" dialog (`Ctrl+Space` then `Q`).
     AskShutdown,
+    /// Tell the person about a stop that nobody had confirmed. The daemon makes
+    /// it for itself; it never comes over a socket.
+    #[serde(skip)]
+    StopRefused(String),
     /// Restart the frontend only, keeping the apphost (and apps) alive.
     Reload,
     /// Detach the currently attached client (apps keep running). Sent on the
@@ -1523,6 +1529,8 @@ impl SessionCore {
     pub fn set_apphost(&mut self, apphost: Box<dyn AppHost>) {
         self.apphost = apphost;
         self.apphost.wake_on_change(&self.wakers);
+        // It asked about the apps of the server that is gone.
+        self.compat_dialog = false;
         // tsk-b7wpsh review 13436 item B: `set_apphost` is only ever called to
         // swap in a replacement after an old-build app server has exited, so a
         // swap means a replacement has been performed this daemon life. Record
@@ -2296,6 +2304,11 @@ impl SessionCore {
     /// Whether the session itself changed since the last call.
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    /// `tuiui kill`, with the note that somebody confirmed it.
+    pub fn stop_confirmed(&mut self) {
+        self.shutdown = true;
     }
 
     /// Whether `tuiui kill` requested a full daemon shutdown.
@@ -3283,8 +3296,13 @@ or a remote-side error — its authorized_keys was left untouched)",
                 }
             }
             ClientMsg::LaunchWarnNo => self.launch_warn.cancel(),
-            ClientMsg::Shutdown => self.shutdown = true,
-            ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
+            ClientMsg::StopRefused(said) => {
+                let time = crate::poller::local_time();
+                self.tray.notify(0, said, time);
+                self.changed = true;
+            }
+            // A stop with a note never gets here, see `stop_confirmed`.
+            ClientMsg::Shutdown | ClientMsg::AskShutdown => self.power_menu.ask_shutdown(),
             ClientMsg::Reload => self.reload = true,
             ClientMsg::DetachClient => {
                 self.quit = true;
@@ -6524,12 +6542,25 @@ mod tests {
         }
     }
 
+    /// The question names the apps of the server that is gone.
+    #[test]
+    fn another_app_server_closes_the_restart_question() {
+        let mut core = SessionCore::new(100, 30, Config::default());
+        core.open_compat_dialog();
+        core.set_apphost(Box::new(LocalAppHost::new()));
+        assert!(!core.compat_dialog_open());
+        core.shutdown();
+    }
+
     /// Whoever runs these tests has settings and a desktop of their own.
     #[test]
     fn unit_tests_do_not_write_into_the_real_settings_or_desktop() {
         let tmp = std::env::temp_dir();
         let config = Config::path().unwrap();
         assert!(config.starts_with(&tmp), "{config:?}");
+        // Made for this run, by this run: nobody else's files are in it.
+        let dir = config.parent().unwrap().metadata().unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&dir.permissions()) & 0o777, 0o700);
         assert_ne!(reopen_hint_path().parent(), Some(crate::protocol::socket_dir().as_path()));
     }
 

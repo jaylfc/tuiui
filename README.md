@@ -307,6 +307,13 @@ code=$(tuiui kill-app work --json | jq -r '.confirm // empty')    # .sessions li
 [ -z "$code" ] || tuiui kill-app --confirm "$code" work
 ```
 
+The desktop and the app server check this themselves: they end only for a stop
+that was confirmed for them within the last minute. If an older copy of `tuiui`
+or another program sends a stop, nothing ends, and a notice names the process.
+
+`tuiui kill` and `kill-app` return once everything has ended, or exit 1 after 10
+seconds and name what still runs.
+
 `tuiui reload` ends no app and does not ask. Every stop leaves one line in
 `~/tuiui-debug.log`: which command, from which process or app, and how it was
 confirmed.

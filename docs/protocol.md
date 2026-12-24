@@ -204,8 +204,9 @@ Lifecycle:
 - `DetachClient`: detach the attached client (apps keep running); sent on the
   control socket by `tuiui attach --takeover`.
 - `Shutdown`: shut the daemon down (kills all apps); sent by `tuiui kill` once
-  it is confirmed. The socket itself does not ask: a client that sends this has
-  to ask first. `tuiui msg` refuses it.
+  it is confirmed. On the control socket it counts only with the note of a
+  confirmed stop (section 13, "The note of a confirmed stop"); on the client
+  socket it is `AskShutdown`. `tuiui msg` refuses it.
 - `AskShutdown`: open the Shut Down dialog on screen (`Ctrl+Space` then `Q`),
   with Cancel selected. While it is open, `ConfirmCloseYes` carries out the
   selected button and `ConfirmCloseNo` cancels.
@@ -579,8 +580,22 @@ the command, its arguments, the instance, and the pid and start time of the
 server and of every app that would end; titles and states do not change it. If
 it does not fit, the answer is a new refusal with `"reason":"changed"`. Nothing
 to end means no question. After a confirmed stop, `kill`, `kill-app` and `seat
-stop` print a line with `"stopped":true` for `--json`; `restart` prints what is
-described above.
+stop` wait until the processes are gone, 10 s at most, and print a line with
+`"stopped":true` for `--json`; `restart` prints what is described above. If a
+process still runs, `kill` and `kill-app` exit 1, with `--json`:
+`{"stopped":false,"reason":"still running",..}`. For `kill` that also holds while
+either socket still answers (`"answering"` names whose): a server whose pid or
+start time cannot be read is in no note, so it refuses the stop.
+
+**The note of a confirmed stop.** The daemon and the apphost carry out
+`Shutdown` only if the file `stop-confirmed` in the instance directory names
+them: `{"time":SECONDS,"processes":[{"pid":N,"started":N}]}`, mode 0600, written
+under a temporary name and renamed. `started` is the start time as the system
+counts it. The note is good for 60 s. One that is missing, unreadable, older,
+from the future or for another process counts as none: nothing ends, and the log
+and a notice on screen name the sender (pid and program). `Shutdown` from an
+attached client opens the Shut Down dialog. Where the system tells no start
+times, no note is needed.
 
 **Help and mistakes.** `--help` or `-h` after any command prints how to use it
 and never runs it. In `launch`, `seat add` and `restart`, what follows the

@@ -400,18 +400,57 @@ fn apphost_answers() -> bool {
     std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok()
 }
 
-/// Whether installing or uninstalling the service ends the app server that runs
-/// now, and its apps. systemd leaves a running one alone at an install; launchd
-/// has to unload the agent first, and cannot say whose app server answers.
-pub fn ends_app_server(installs: bool) -> bool {
+/// The app server that installing or uninstalling the service would end.
+pub struct Supervised {
+    /// Its instance directory, which need not be the one of this shell.
+    pub dir: PathBuf,
+    /// Its process, where the supervisor names it.
+    pub pid: Option<u32>,
+}
+
+/// The app server that installing or uninstalling the service ends, with its
+/// apps. systemd leaves a running one alone at an install; launchd has to
+/// unload the agent first, and cannot say whose app server answers.
+pub fn ends_app_server(installs: bool) -> Option<Supervised> {
+    let here = crate::protocol::socket_dir;
     match backend() {
-        Backend::Launchd => launchd_plist_path(LAUNCHD_LABEL).is_some_and(|p| p.exists()) && apphost_answers(),
-        Backend::Systemd => {
-            !installs
-                && std::os::unix::net::UnixStream::connect(crate::protocol::apphost_socket_path()).is_ok_and(|s| runs_app_server(&s))
+        Backend::Launchd => {
+            let agent = std::fs::read_to_string(launchd_plist_path(LAUNCHD_LABEL).filter(|p| p.exists())?).unwrap_or_default();
+            let env = parse_agent(&agent).env;
+            let dir = if env.is_empty() { here() } else { dir_of(|k| env.iter().find(|(set, _)| set == k).map(|(_, v)| v.clone())) };
+            let answers = |d: &Path| std::os::unix::net::UnixStream::connect(d.join("apphost.sock")).is_ok();
+            answers(&dir).then_some(Supervised { dir, pid: None })
         }
-        Backend::Profile | Backend::Unsupported => false,
+        Backend::Systemd => {
+            if installs || !systemd_unit_path(SYSTEMD_UNIT)?.exists() {
+                return None;
+            }
+            // Also when systemd does not say it: then nobody knows that nothing
+            // runs, and the question has to say so.
+            let pid = main_pid(SYSTEMD_UNIT).unwrap_or(u32::MAX);
+            if pid == 0 {
+                return None;
+            }
+            // Zero bytes stand between the variables.
+            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            let env = String::from_utf8_lossy(&env);
+            let get = |k: &str| env.split('\0').find_map(|pair| pair.strip_prefix(k)?.strip_prefix('=').map(String::from));
+            Some(Supervised { dir: if env.is_empty() { here() } else { dir_of(get) }, pid: Some(pid) })
+        }
+        Backend::Profile | Backend::Unsupported => None,
     }
+}
+
+/// The instance directory of a program with the variables `get` knows.
+fn dir_of(get: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let tmp = get("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    crate::protocol::socket_dir_of(get("XDG_RUNTIME_DIR").map(PathBuf::from), &tmp, get("USER"))
+}
+
+/// The main process of `unit`, 0 when it does not run. `None`: systemd did not say.
+fn main_pid(unit: &str) -> Option<u32> {
+    let out = Command::new("systemctl").stdin(Stdio::null()).args(["--user", "show", "-p", "MainPID", unit]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("MainPID="))?.trim().parse().ok()
 }
 
 /// Install + start the per-user service for this platform. `end_daemon` stops a

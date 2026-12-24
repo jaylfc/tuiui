@@ -453,6 +453,9 @@ fn control_without_poke(tag: &str, msg: &str, done: impl Fn(&Env) -> bool) {
     let env = Env::new(tag);
     assert!(env.run(&["start"]).0.status.success());
     let mut s = std::os::unix::net::UnixStream::connect(env.root.join("inst/daemon-ctl.sock")).unwrap();
+    // A stop only counts for a process that a confirmation named.
+    let daemon = tuiui::stopnote::Run::behind(&s).unwrap();
+    tuiui::stopnote::write(&env.root.join("inst"), &[daemon]).unwrap();
     writeln!(s, "{msg}").unwrap();
     s.shutdown(std::net::Shutdown::Write).unwrap();
     let _ = s.read(&mut [0u8; 8]); // until the daemon has it

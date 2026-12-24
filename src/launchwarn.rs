@@ -56,7 +56,7 @@ fn dialog_buttons(w: i32, h: i32) -> (Rect, Rect) {
 /// Word-wrap `msg` to lines of at most `width` chars, never splitting a word
 /// (an over-long single word still gets its own line rather than panicking on
 /// a zero-progress loop).
-fn wrap_lines(msg: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_lines(msg: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut cur = String::new();

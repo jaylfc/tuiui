@@ -56,9 +56,10 @@ pub struct Plan {
     pub names_instance: bool,
     /// The whole app server ends, not only the sessions listed.
     pub server: bool,
-    /// The process whose sessions these are: the app server, or the daemon when
-    /// no app server answers.
+    /// The process whose sessions these are: the app server.
     pub run: Run,
+    /// The desktop process, when the whole app server ends: it ends too.
+    pub daemon: Run,
     /// The running apps that would end, or why they cannot be listed.
     pub sessions: Result<Vec<Session>, String>,
     pub caller: Caller,
@@ -78,7 +79,7 @@ impl Plan {
         add(self.cmd);
         self.args.iter().for_each(|a| add(a));
         add(&self.instance);
-        add(&format!("{:?}", self.run));
+        add(&format!("{:?} {:?}", self.run, self.daemon));
         match &self.sessions {
             Ok(all) => {
                 let mut all: Vec<&Session> = all.iter().collect();
@@ -88,6 +89,12 @@ impl Plan {
             Err(_) => add("not listed"),
         }
         format!("{:08x}", (h >> 32) as u32 ^ h as u32)
+    }
+
+    /// The servers that end, for the note that lets them ([`crate::stopnote`]).
+    pub fn servers(&self) -> Vec<crate::stopnote::Run> {
+        let run = |(pid, started): Run| Some(crate::stopnote::Run { pid: pid?, started: started? });
+        [self.daemon, self.run].into_iter().filter(|_| self.server).filter_map(run).collect()
     }
 
     /// The exact command that confirms this plan.
@@ -252,6 +259,7 @@ mod tests {
             names_instance: true,
             server: true,
             run: (Some(9), Some(1)),
+            daemon: (Some(8), Some(1)),
             sessions: Ok(sessions),
             caller: Caller::Outside,
         }
