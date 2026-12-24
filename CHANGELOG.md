@@ -26,6 +26,10 @@ carry user-visible feature work and the occasional breaking config change.
   - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings, such as a new file in the desktop folder.
   - **Upgrade:** `tuiui reload` is enough, your apps keep running. **Rollback:** reinstall the previous version and `tuiui reload`. Nothing is stored.
   - **Limitations:** the program in your terminal still looks for keys and pictures in steps of up to 16 ms. While no terminal is attached nothing changes.
+- **The menu bar starts far fewer programs, and none while no terminal is attached.**
+  - **Why:** the clock started the program `date` three times a second, and the numbers for the network, the volume and Bluetooth were asked for all day, also when nobody was looking.
+  - **What:** the clock asks only when a new minute begins. While no terminal is attached the menu bar asks for nothing; when you attach, the time is right at once and the rest follows within a moment.
+  - **Limitations:** another time zone shows with the next minute, not the next second. For about a second after you attach, the processor number is the average of the time you were away. While a terminal is attached, the network, volume and Bluetooth tools still run every three seconds, and on macOS the battery is asked for every second.
 
 ### Removed
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.

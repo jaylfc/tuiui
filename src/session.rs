@@ -1238,7 +1238,8 @@ impl SessionCore {
                     self.restart_lost_seats(&lost.apps, epoch_now());
                     let closed = lost.apps.len().saturating_sub(restored);
                     if closed > 0 {
-                        let time = self.tray_state.read().map(|st| st.clock.time.clone()).unwrap_or_default();
+                        // Not from the tray: its clock rests while no desktop is attached.
+                        let time = crate::poller::local_time();
                         let apps = if closed == 1 { "1 app".to_string() } else { format!("{closed} apps") };
                         self.tray.notify(0, format!("App server ended, {apps} closed"), time);
                     }
