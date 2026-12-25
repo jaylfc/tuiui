@@ -19,6 +19,10 @@ pub struct SystemState {
     pub remotes_online: Vec<(String, bool)>,
     /// Upcoming calendar events (from `khal` when installed), soonest first.
     pub events: Vec<CalEvent>,
+    /// Systems named by other programs through `/etc/tuiui/systems.d`.
+    /// Empty until one of them has answered. The Systems menu does not show
+    /// them yet.
+    pub provided: Vec<crate::systemsprov::ProvidedList>,
 }
 
 /// One upcoming calendar event for the menubar calendar popover.

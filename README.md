@@ -540,6 +540,33 @@ kilo = "yellow"
 
 Most of these are editable live from the in-app **Settings** panel, which writes this file back.
 
+### Systems from another program
+
+Another program can name machines and containers for tuiui. Put up to eight
+`*.toml` files in `/etc/tuiui/systems.d/`. With no such file, nothing changes
+and no program runs. The Systems menu does not show these systems yet, and
+nothing here is written to `systems.toml`.
+
+```toml
+# /etc/tuiui/systems.d/example.toml
+name = "Example"
+list = ["/usr/local/bin/example-systems", "list"]
+```
+
+The file, `/etc/tuiui/systems.d` and `/etc/tuiui` must all be owned by root.
+None of them may be writable by the group or by others, and none of them may
+be a symbolic link. `list` is a program and its arguments. The program must
+be a full path. tuiui runs it directly, with no shell and no expansion of
+`~` or variables. It prints a JSON array:
+
+```json
+[{"id": "vm-1", "name": "Build", "kind": "vm", "reachable": true, "self": false}]
+```
+
+`reachable` and `self` may be left out; they then count as false. tuiui asks
+about every 20 seconds and waits at most 3 seconds for each program. When the program fails, the
+last good list is kept and marked stale after 90 seconds.
+
 ## Architecture
 
 A pure-logic core (geometry, cell compositor, window manager, input routing) wrapped by I/O adapters (a `crossterm` terminal backend, a `portable-pty` + `alacritty_terminal` process host). A `SessionCore` owns the windows and apps and talks to the front-end through a `ClientMsg`/`Frame` boundary that **crosses a Unix socket**: the daemon serves a thin client over it (the thing you attach), and the apps themselves live in a separate **apphost** process behind a second socket, so they survive a frontend reload/restart.

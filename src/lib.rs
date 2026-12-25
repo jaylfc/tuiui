@@ -57,6 +57,7 @@ pub mod reexec;
 pub mod service;
 pub mod toolchain;
 pub mod systems;
+pub mod systemsprov;
 pub mod terminfo;
 pub mod calendar;
 pub mod logsview;

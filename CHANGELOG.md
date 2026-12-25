@@ -12,6 +12,10 @@ carry user-visible feature work and the occasional breaking config change.
   - **What to do:** update every copy (`type -a tuiui` in bash or zsh lists them) and use `tuiui kill` of this version, which asks and then confirms the stop to the running processes. Your own programs run `tuiui kill --json`, then `tuiui kill --confirm CODE`.
 
 ### Added
+- **Another program can hand over a list of machines and containers.**
+  - **Why:** something else, such as taOS, may know machines and containers you never typed into the Systems menu.
+  - **How:** as root, add a file under `/etc/tuiui/systems.d/` (up to eight, each named `*.toml`): `name = "Example"` and `list = ["/usr/local/bin/example-systems", "list"]`. The file, that folder and the folder above it must be owned by root, must not be writable by the group or by others, and must not be a link. tuiui runs that program itself, with no shell, every 20 seconds, and gives it 3 seconds. It should print a JSON array of objects with `id`, `name`, `kind`, and optionally `reachable` and `self` (both count as false when left out). If the program fails, the previous list stays and is marked stale after 90 seconds.
+  - **Limitations:** the Systems menu does not show these yet. With no such file, nothing changes and no program runs. Nothing is written to `systems.toml`.
 - **Switching to another machine uses mosh when both machines have it.**
   - **Why:** an ssh session hangs or ends when you close the lid or change the network, and on a slow line every key waits for the other machine. mosh keeps the session and shows your typing at once.
   - **How:** nothing to set. Choose a machine under **host name ▾ → Systems** as before. tuiui uses mosh if version 1.4 or newer is on both machines, your locale is UTF-8, and a trial of 4 seconds at most shows that its packets (UDP ports 60000 to 61000) arrive. Otherwise it uses ssh, as until now, and says in one line why. tuiui does not bring mosh along.
