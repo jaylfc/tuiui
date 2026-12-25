@@ -12,6 +12,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **What to do:** update every copy (`type -a tuiui` in bash or zsh lists them) and use `tuiui kill` of this version, which asks and then confirms the stop to the running processes. Your own programs run `tuiui kill --json`, then `tuiui kill --confirm CODE`.
 
 ### Added
+- **`tuiui tmux` is being built.** So far it reads a command line the way tmux 3.5a does (`-V` prints `tmux 3.5a`, and the names and flags are recognised) and then says the command is not built yet.
 - **A page that compares tuiui with tmux, feature by feature:** [`docs/tmux.md`](docs/tmux.md).
   - **Why:** the README says "like tmux", but not where that ends.
   - **What:** what 0.4.1 has, what works differently and what is missing, each with how it was checked. Among the gaps: some keys do not reach the app, there are no splits and no copy mode, and there is no `tmux` command for scripts.
