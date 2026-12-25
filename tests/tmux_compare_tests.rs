@@ -2,8 +2,12 @@
 //!
 //! Each file in `tests/tmux_cases` is a list of cases. Cases in one file that
 //! name the same `sessions` share one server, so later cards can add a file
-//! without joining this one. `later` must differ, `same` must match, and `own`
-//! must be the answer written in the case. A `later` case that already matches
+//! without joining this one. A case that changes its server (options, new or
+//! ended sessions) names sessions of its own, so no other case sees that. `later` must differ, `same` must match, and `own`
+//! must be the answer written in the case. A call is a list of words, or an
+//! object: `args` (the words), `stdin` (text for its input) and `wait_ms` (a
+//! pause after the call, for a program that needs time to print or to end).
+//! A `later` case that already matches
 //! fails with `case X passes now: set it to same`, so the list stays true.
 //!
 //! `TUIUI_TEST_TMUX` unset: one line, and the comparison passes. Set, it must
@@ -23,7 +27,9 @@ const CALL_LIMIT: Duration = Duration::from_secs(10);
 const SETUP_LIMIT: Duration = Duration::from_secs(20);
 /// The session program has to be in its pty, and a line it prints has to be there.
 const SETTLE: Duration = Duration::from_millis(400);
-const MASKS: [&str; 5] = ["ids", "time", "pid", "size", "path"];
+const MASKS: [&str; 6] = ["ids", "time", "pid", "size", "path", "tty"];
+/// The longest `wait_ms` a case may ask for.
+const WAIT_LIMIT_MS: u64 = 2000;
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -36,8 +42,8 @@ struct Answer {
     code: i32,
     out: String,
     err: String,
-    /// `finish()` could not run the child or it hit the time limit, so it gave
-    /// no real answer. Such a call fails its case on either side, in every
+    /// `finish()` could not run the child, it hit the time limit or a signal
+    /// ended it, so it gave no real answer. Such a call fails its case on either side, in every
     /// state, instead of counting as a difference or a match. A real exit code
     /// (even 127) leaves this false.
     incomplete: bool,
@@ -59,11 +65,19 @@ struct Session {
     cmd: String,
 }
 
+/// One call of a case, the same for tmux and for tuiui.
+#[derive(Clone, Debug)]
+struct Call {
+    args: Vec<String>,
+    stdin: Option<String>,
+    wait: Duration,
+}
+
 #[derive(Clone, Debug)]
 struct Case {
     id: String,
     sessions: Vec<Session>,
-    run: Vec<Vec<String>>,
+    run: Vec<Call>,
     mask: Vec<String>,
     state: String,
     own: Vec<Answer>,
@@ -142,21 +156,7 @@ fn one_case(file: &str, index: usize, item: &Value) -> Result<Case, String> {
     }
     let mut run = Vec::new();
     for (i, call) in runs.iter().enumerate() {
-        let words = call
-            .as_array()
-            .ok_or_else(|| format!("{id} call {i}: not a list"))?;
-        if words.is_empty() {
-            return Err(format!("{id} call {i}: empty"));
-        }
-        let mut args = Vec::new();
-        for w in words {
-            args.push(
-                w.as_str()
-                    .ok_or_else(|| format!("{id} call {i}: word is not a string"))?
-                    .to_string(),
-            );
-        }
-        run.push(args);
+        run.push(one_call(call, &format!("{id} call {i}"))?);
     }
     let masks = item
         .get("mask")
@@ -221,6 +221,54 @@ fn one_case(file: &str, index: usize, item: &Value) -> Result<Case, String> {
     })
 }
 
+fn one_call(call: &Value, at: &str) -> Result<Call, String> {
+    let (words, stdin, wait_ms) = match call.as_object() {
+        None => (call, None, 0),
+        Some(fields) => {
+            if let Some(key) = fields
+                .keys()
+                .find(|k| !matches!(k.as_str(), "args" | "stdin" | "wait_ms"))
+            {
+                return Err(format!("{at}: unknown field {key}"));
+            }
+            let args = fields
+                .get("args")
+                .ok_or_else(|| format!("{at}: missing args"))?;
+            let stdin = match fields.get("stdin") {
+                None => None,
+                Some(_) => Some(need_str(call, "stdin", at)?),
+            };
+            let wait_ms = match fields.get("wait_ms") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|ms| *ms <= WAIT_LIMIT_MS)
+                    .ok_or_else(|| format!("{at}: wait_ms must be 0 to {WAIT_LIMIT_MS}"))?,
+            };
+            (args, stdin, wait_ms)
+        }
+    };
+    let words = words
+        .as_array()
+        .ok_or_else(|| format!("{at}: not a list"))?;
+    if words.is_empty() {
+        return Err(format!("{at}: empty"));
+    }
+    let mut args = Vec::new();
+    for w in words {
+        args.push(
+            w.as_str()
+                .ok_or_else(|| format!("{at}: word is not a string"))?
+                .to_string(),
+        );
+    }
+    Ok(Call {
+        args,
+        stdin,
+        wait: Duration::from_millis(wait_ms),
+    })
+}
+
 fn need_str(item: &Value, key: &str, at: &str) -> Result<String, String> {
     item.get(key)
         .and_then(Value::as_str)
@@ -236,6 +284,10 @@ fn apply_masks(text: &str, masks: &[String], paths: &[String]) -> String {
     let mut text = text.to_string();
     if wants(masks, "path") {
         text = mask_path(&text, paths);
+    }
+    // Before `pid`, which would take the number out of the name.
+    if wants(masks, "tty") {
+        text = mask_tty(&text);
     }
     if wants(masks, "time") {
         text = mask_time(&text);
@@ -274,6 +326,34 @@ fn mask_path(text: &str, paths: &[String]) -> String {
         text = text.replace(path, "SOCKET");
     }
     text
+}
+
+/// `/dev/pts/N` (Linux) and `/dev/ttysN` (macOS).
+fn mask_tty(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("/dev/") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let digits = ["/dev/pts/", "/dev/ttys"].iter().find_map(|name| {
+            let tail = rest.strip_prefix(name)?;
+            let n = tail.bytes().take_while(u8::is_ascii_digit).count();
+            (n > 0).then_some(name.len() + n)
+        });
+        let taken = match digits {
+            Some(n) => {
+                out.push_str("TTY");
+                n
+            }
+            None => {
+                out.push_str("/dev/");
+                "/dev/".len()
+            }
+        };
+        rest = &rest[taken..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn mask_time(text: &str) -> String {
@@ -513,7 +593,7 @@ fn case_result(
     for (i, a) in tmux.iter().enumerate() {
         if a.incomplete {
             return Err(format!(
-                "case {}: the tmux call {} timed out or could not run, so it is no answer to compare",
+                "case {}: the tmux call {} timed out, was ended or could not run, so it is no answer to compare",
                 case.id, i
             ));
         }
@@ -521,7 +601,7 @@ fn case_result(
     for (i, a) in ours.iter().enumerate() {
         if a.incomplete {
             return Err(format!(
-                "case {}: the tuiui call {} timed out or could not run, so it is no answer to compare",
+                "case {}: the tuiui call {} timed out, was ended or could not run, so it is no answer to compare",
                 case.id, i
             ));
         }
@@ -541,7 +621,7 @@ fn case_result(
                 if !same(i) {
                     let left = mask_answer(&tmux[i], &case.mask, paths);
                     let right = mask_answer(&ours[i], &case.mask, paths);
-                    msg.push_str(&show_call(&case.run[i], "tmux", &left, "tuiui", &right));
+                    msg.push_str(&show_call(&case.run[i].args, "tmux", &left, "tuiui", &right));
                 }
             }
             Err(msg)
@@ -557,7 +637,7 @@ fn case_result(
                 if ours[i] != case.own[i] {
                     bad = true;
                     msg.push_str(&show_call(
-                        &case.run[i],
+                        &case.run[i].args,
                         "tuiui",
                         &ours[i],
                         "own",
@@ -623,7 +703,8 @@ fn answer_of(out: &Output) -> Answer {
         code: out.status.code().unwrap_or(126),
         out: String::from_utf8_lossy(&out.stdout).into_owned(),
         err: String::from_utf8_lossy(&out.stderr).into_owned(),
-        incomplete: false,
+        // Ended by a signal: it never got to say how it went.
+        incomplete: out.status.code().is_none(),
     }
 }
 
@@ -638,19 +719,32 @@ fn failed_answer(code: i32, err: String) -> Answer {
 
 /// Run one call. The child is its own process group, so the limit stops that
 /// call and not a server it has already started.
-fn finish(cmd: &mut Command, limit: Duration) -> Answer {
+fn finish(cmd: &mut Command, stdin: Option<&str>, limit: Duration) -> Answer {
     use std::os::unix::process::CommandExt;
-    let child = match cmd
+    let mut child = match cmd
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
     {
         Ok(child) => child,
         Err(e) => return failed_answer(127, format!("could not run: {e}\n")),
     };
     let pid = child.id();
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let text = text.to_string();
+        // On its own thread, so a child that never reads still meets the limit.
+        // One that ends without reading closes the pipe: its answer says why.
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(text.as_bytes());
+        });
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -757,7 +851,7 @@ impl Servers {
         })
     }
 
-    fn tmux(&self, args: &[String], limit: Duration) -> Answer {
+    fn tmux(&self, args: &[String], stdin: Option<&str>, limit: Duration) -> Answer {
         let mut cmd = Command::new(&self.bin);
         cmd.arg("-f")
             .arg("/dev/null")
@@ -766,10 +860,10 @@ impl Servers {
             .env("HOME", &self.home)
             .current_dir(&self.home);
         prepare(&mut cmd);
-        finish(&mut cmd, limit)
+        finish(&mut cmd, stdin, limit)
     }
 
-    fn tuiui(&self, args: &[String], limit: Duration) -> Answer {
+    fn tuiui(&self, args: &[String], stdin: Option<&str>, limit: Duration) -> Answer {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuiui"));
         cmd.arg("--instance")
             .arg(&self.instance)
@@ -780,7 +874,7 @@ impl Servers {
             .env("TMPDIR", &self.root)
             .current_dir(&self.home);
         prepare(&mut cmd);
-        finish(&mut cmd, limit)
+        finish(&mut cmd, stdin, limit)
     }
 
     fn boot(&mut self, sessions: &[Session]) -> Result<(), String> {
@@ -794,7 +888,7 @@ impl Servers {
                 session.name.clone(),
                 session.cmd.clone(),
             ];
-            let ans = self.tmux(&args, SETUP_LIMIT);
+            let ans = self.tmux(&args, None, SETUP_LIMIT);
             if ans.code != 0 {
                 return Err(format!("tmux session {}: {ans}", session.name));
             }
@@ -802,14 +896,14 @@ impl Servers {
         if sessions.is_empty() {
             return Ok(());
         }
-        let started = self.tuiui(&["start".to_string()], SETUP_LIMIT);
+        let started = self.tuiui(&["start".to_string()], None, SETUP_LIMIT);
         if started.code != 0 {
             return Err(format!("tuiui start: {started}"));
         }
         for session in sessions {
             let args =
                 ["launch", "--name", &session.name, "sh", "-c", &session.cmd].map(str::to_string);
-            let ans = self.tuiui(&args, SETUP_LIMIT);
+            let ans = self.tuiui(&args, None, SETUP_LIMIT);
             if ans.code != 0 {
                 return Err(format!("tuiui launch {}: {ans}", session.name));
             }
@@ -819,7 +913,7 @@ impl Servers {
     }
 
     fn stop(&mut self) {
-        let _ = self.tmux(&["kill-server".to_string()], CALL_LIMIT);
+        let _ = self.tmux(&["kill-server".to_string()], None, CALL_LIMIT);
         // Always run the kill, even when boot() never started a server: a case
         // like new-print starts one through `tuiui tmux`, and on an instance
         // with nothing running `kill` only prints "no daemon running".
@@ -910,11 +1004,13 @@ fn run_group(bin: &str, sessions: &[Session], cases: &[Case]) -> Vec<Row> {
     for case in cases {
         let mut tmux = Vec::new();
         let mut ours = Vec::new();
-        for args in &case.run {
-            tmux.push(servers.tmux(args, CALL_LIMIT));
+        for call in &case.run {
+            let stdin = call.stdin.as_deref();
+            tmux.push(servers.tmux(&call.args, stdin, CALL_LIMIT));
             let mut our_args = vec!["tmux".to_string()];
-            our_args.extend(args.iter().cloned());
-            ours.push(servers.tuiui(&our_args, CALL_LIMIT));
+            our_args.extend(call.args.iter().cloned());
+            ours.push(servers.tuiui(&our_args, stdin, CALL_LIMIT));
+            std::thread::sleep(call.wait);
         }
         rows.push(row_for(case, &tmux, &ours, &servers.sockets));
     }
@@ -942,7 +1038,7 @@ fn tmux_version(bin: &str) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.arg("-V");
     prepare(&mut cmd);
-    let ans = finish(&mut cmd, CALL_LIMIT);
+    let ans = finish(&mut cmd, None, CALL_LIMIT);
     if ans.code != 0 {
         return Err(format!("{bin} -V: {ans}"));
     }
@@ -951,6 +1047,14 @@ fn tmux_version(bin: &str) -> Result<String, String> {
         return Err(format!("{bin} -V printed more than one line: {ans}"));
     }
     Ok(text.to_string())
+}
+
+fn words(args: &[&str]) -> Call {
+    Call {
+        args: args.iter().map(|a| a.to_string()).collect(),
+        stdin: None,
+        wait: Duration::ZERO,
+    }
 }
 
 #[test]
@@ -1001,17 +1105,63 @@ fn path_hides_the_socket() {
 }
 
 #[test]
+fn tty_hides_the_terminal_name() {
+    assert_eq!(mask_tty("/dev/pts/12\tone /dev/ttys003"), "TTY\tone TTY");
+    assert_eq!(mask_tty("/dev/null /dev/pts/ x"), "/dev/null /dev/pts/ x");
+    let masks = ["pid".to_string(), "tty".to_string()];
+    assert_eq!(apply_masks("/dev/pts/12 4242", &masks, &[]), "TTY PID");
+}
+
+#[test]
+fn a_call_is_a_list_or_an_object() {
+    let list = one_call(&serde_json::json!(["ls", "-a"]), "x").unwrap();
+    assert_eq!(list.args, ["ls", "-a"]);
+    assert_eq!((list.stdin, list.wait), (None, Duration::ZERO));
+    let object = serde_json::json!({"args": ["ls"], "stdin": "a\nb", "wait_ms": 400});
+    let object = one_call(&object, "x").unwrap();
+    assert_eq!(object.args, ["ls"]);
+    assert_eq!(object.stdin.as_deref(), Some("a\nb"));
+    assert_eq!(object.wait, Duration::from_millis(400));
+    for (bad, want) in [
+        (serde_json::json!({"stdin": "a"}), "x: missing args"),
+        (serde_json::json!({"args": ["ls"], "wait": 1}), "x: unknown field wait"),
+        (serde_json::json!({"args": ["ls"], "stdin": 1}), "x: missing stdin"),
+        (serde_json::json!({"args": ["ls"], "wait_ms": 2001}), "x: wait_ms must be 0 to 2000"),
+        (serde_json::json!({"args": []}), "x: empty"),
+        (serde_json::json!("ls"), "x: not a list"),
+    ] {
+        assert_eq!(one_call(&bad, "x").unwrap_err(), want);
+    }
+}
+
+#[test]
+fn the_text_for_stdin_reaches_the_call() {
+    let mut cat = Command::new("cat");
+    let ans = finish(&mut cat, Some("a\nb"), CALL_LIMIT);
+    assert_eq!((ans.code, ans.out.as_str()), (0, "a\nb"));
+    // A call that ends without reading a long text still gives its own answer.
+    let long = "x".repeat(1 << 20);
+    let ans = finish(&mut Command::new("true"), Some(&long), CALL_LIMIT);
+    assert_eq!((ans.code, ans.incomplete), (0, false));
+}
+
+#[test]
+fn a_call_ended_by_a_signal_gave_no_answer() {
+    let mut killed = Command::new("sh");
+    killed.args(["-c", "kill -KILL $$"]);
+    assert!(finish(&mut killed, None, CALL_LIMIT).incomplete);
+    let mut refused = Command::new("sh");
+    refused.args(["-c", "exit 126"]);
+    let ans = finish(&mut refused, None, CALL_LIMIT);
+    assert_eq!((ans.code, ans.incomplete), (126, false));
+}
+
+#[test]
 fn different_answers_are_found() {
     let case = Case {
         id: "new-print".into(),
         sessions: Vec::new(),
-        run: vec![vec![
-            "new-session".into(),
-            "-d".into(),
-            "-s".into(),
-            "a".into(),
-            "-P".into(),
-        ]],
+        run: vec![words(&["new-session", "-d", "-s", "a", "-P"])],
         mask: Vec::new(),
         state: "same".into(),
         own: Vec::new(),
@@ -1039,7 +1189,7 @@ fn an_own_answer_that_differs_is_shown() {
     let case = Case {
         id: "foo".into(),
         sessions: Vec::new(),
-        run: vec![vec!["foo".into()]],
+        run: vec![words(&["foo"])],
         mask: Vec::new(),
         state: "own".into(),
         own: vec![Answer {
@@ -1076,7 +1226,7 @@ fn an_own_answer_that_matches_tmux_is_reported() {
     let case = Case {
         id: "foo".into(),
         sessions: Vec::new(),
-        run: vec![vec!["foo".into()]],
+        run: vec![words(&["foo"])],
         mask: Vec::new(),
         state: "own".into(),
         own: vec![Answer {
@@ -1108,7 +1258,7 @@ fn a_later_case_that_matches_is_reported() {
     let case = Case {
         id: "has-one".into(),
         sessions: Vec::new(),
-        run: vec![vec!["has-session".into(), "-t".into(), "one".into()]],
+        run: vec![words(&["has-session", "-t", "one"])],
         mask: Vec::new(),
         state: "later".into(),
         own: Vec::new(),
@@ -1135,7 +1285,7 @@ fn a_masked_path_that_matches_is_the_same_answer() {
     let case = Case {
         id: "sock".into(),
         sessions: Vec::new(),
-        run: vec![vec!["has-session".into(), "-t".into(), "one".into()]],
+        run: vec![words(&["has-session", "-t", "one"])],
         mask: vec!["path".into()],
         state: "later".into(),
         own: Vec::new(),
@@ -1177,7 +1327,7 @@ fn a_call_that_gave_no_answer_fails_its_case() {
     let case = Case {
         id: "slow".into(),
         sessions: Vec::new(),
-        run: vec![vec!["list-sessions".into()]],
+        run: vec![words(&["list-sessions"])],
         mask: Vec::new(),
         state: "later".into(),
         own: Vec::new(),
@@ -1198,16 +1348,16 @@ fn a_call_that_gave_no_answer_fails_its_case() {
         incomplete: true,
     };
     let err = case_result(&case, std::slice::from_ref(&timed_out), std::slice::from_ref(&real), &[]).unwrap_err();
-    assert!(err.contains("the tmux call 0 timed out or could not run"), "{err}");
+    assert!(err.contains("the tmux call 0 timed out"), "{err}");
     let err = case_result(&case, std::slice::from_ref(&real), std::slice::from_ref(&timed_out), &[]).unwrap_err();
-    assert!(err.contains("the tuiui call 0 timed out or could not run"), "{err}");
+    assert!(err.contains("the tuiui call 0 timed out"), "{err}");
     // A `same` case must not pass when both sides time out.
     let same = Case {
         state: "same".into(),
         ..case.clone()
     };
     let err = case_result(&same, std::slice::from_ref(&timed_out), std::slice::from_ref(&timed_out), &[]).unwrap_err();
-    assert!(err.contains("the tmux call 0 timed out or could not run"), "{err}");
+    assert!(err.contains("the tmux call 0 timed out"), "{err}");
     // A real exit code, even 127, is an answer like any other: in a `same` case
     // it stays a plain difference, not a missing answer.
     let refused = Answer {
@@ -1218,7 +1368,7 @@ fn a_call_that_gave_no_answer_fails_its_case() {
     };
     let err = case_result(&same, std::slice::from_ref(&real), std::slice::from_ref(&refused), &[]).unwrap_err();
     assert!(err.contains("call: list-sessions"), "{err}");
-    assert!(!err.contains("timed out or could not run"), "{err}");
+    assert!(!err.contains("no answer to compare"), "{err}");
 }
 
 #[test]
