@@ -57,6 +57,7 @@ pub const ALL: &[Cmd] = &[
     cmd("tile", "usage: tuiui tile", "tile all windows"),
     cmd("theme", "usage: tuiui theme <name>", "switch the theme"),
     cmd("msg", "usage: tuiui msg '<ClientMsg JSON>'", "send a raw message to the desktop"),
+    cmd("tmux", "usage: tuiui tmux [options] [command [flags]]", "answer a tmux command line"),
     cmd("version", "usage: tuiui version [--json]", "print the version (also --version, -V)"),
     cmd("--daemon", "usage: tuiui --daemon [--instance DIR]", "run the desktop process (started by tuiui itself)"),
     cmd("--apphost", "usage: tuiui --apphost [--instance DIR]", "run the app server (started by tuiui itself)"),
