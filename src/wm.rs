@@ -41,11 +41,16 @@ impl WindowManager {
 
     /// Replace the work area (e.g. after a terminal resize).
     pub fn set_work_area(&mut self, r: Rect) {
+        let changed = self.work != r;
         self.work = r;
         // Maximized windows always fill the work area, so follow its changes.
+        // A different size drops the pre-maximize cell: it belonged to the old screen.
         for w in &mut self.windows {
             if w.state == WindowState::Maximized {
                 w.rect = r;
+                if changed {
+                    w.before_max = None;
+                }
             }
         }
     }
@@ -66,6 +71,7 @@ impl WindowManager {
             z,
             state: WindowState::Floating,
             restore_rect: rect,
+            before_max: None,
             minimized: false,
         });
         self.focus = Some(id);
@@ -191,12 +197,15 @@ impl WindowManager {
         }
     }
 
-    /// Swap the rects and tiled-states of two windows (auto-tile drag swap).
-    pub fn swap_cells(&mut self, a: WindowId, b: WindowId) {
-        let (ra, sa) = match self.get(a) {
-            Some(w) => (w.rect, w.state),
-            None => return,
-        };
+    /// Give `a` the rect and state of `b`, and give `b` `from`.
+    ///
+    /// `from` is the rect and state `a` had before the drag. The drag calls
+    /// `move_to`, which floats `a` and parks it on the drop point, so `a`'s
+    /// rect at drop time is not the cell it left.
+    pub fn swap_cells(&mut self, a: WindowId, b: WindowId, from: (Rect, WindowState)) {
+        if self.get(a).is_none() {
+            return;
+        }
         let (rb, sb) = match self.get(b) {
             Some(w) => (w.rect, w.state),
             None => return,
@@ -206,26 +215,35 @@ impl WindowManager {
             w.state = sb;
         }
         if let Some(w) = self.get_mut(b) {
-            w.rect = ra;
-            w.state = sa;
+            w.rect = from.0;
+            w.state = from.1;
         }
     }
 
-    /// Toggle maximize for window `id`: fill the work area, or restore the
-    /// previous rect if already maximized.
+    /// Toggle maximize for window `id`: fill the work area, or go back to the
+    /// rect and state from just before this maximize.
     ///
-    /// The pre-maximize rect is saved in `restore_rect` (only when coming from a
-    /// floating state, so repeated toggles don't lose the original geometry).
+    /// That pair is stored in `before_max`. When it is `None` (the work area
+    /// changed while the window was maximized, or nothing was stored), restore
+    /// `restore_rect` and `Floating`, as before. `restore_rect` stays the
+    /// floating rect saved on snap or tile, and is updated here only when the
+    /// window is floating.
     pub fn maximize_toggle(&mut self, id: WindowId) {
         let work = self.work;
         if let Some(w) = self.get_mut(id) {
             if w.state == WindowState::Maximized {
-                w.rect = w.restore_rect;
-                w.state = WindowState::Floating;
+                if let Some((rect, state)) = w.before_max.take() {
+                    w.rect = rect;
+                    w.state = state;
+                } else {
+                    w.rect = w.restore_rect;
+                    w.state = WindowState::Floating;
+                }
             } else {
                 if w.state == WindowState::Floating {
                     w.restore_rect = w.rect;
                 }
+                w.before_max = Some((w.rect, w.state));
                 w.rect = work;
                 w.state = WindowState::Maximized;
             }

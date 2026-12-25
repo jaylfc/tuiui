@@ -70,6 +70,10 @@ carry user-visible feature work and the occasional breaking config change.
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ### Fixed
+- **Dropping one tiled window on another swaps their tiles, and maximise puts a tiled window back in its tile.**
+  - **What was wrong:** with auto-tile on, dragging a window by its title bar onto the other and dropping it near the edge of the screen left the dragged one exactly on top of the other. The first tile was empty, and the window underneath could not be seen. Maximising a tiled window, or one snapped to the left or right half, and maximising again brought it back floating at the size it had before it was tiled.
+  - **Now:** the two windows exchange tiles, and both stay visible. A second maximise (`Ctrl+Space` then `m`, or the title-bar button) returns a tiled window to its tile and a snapped window to its half. If the screen size changes while a window is maximised, it comes back floating at its earlier size, so a tile from another screen size is never used.
+  - **Upgrade:** `tuiui reload`. Your apps keep running. **Rollback:** reinstall the previous version. Nothing is stored.
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
   - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.

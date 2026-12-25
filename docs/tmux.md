@@ -40,8 +40,8 @@ How each row was checked:
 | Move and resize | Yes, with the mouse: windows float and may overlap | live |
 | Split a window into panes | No. Windows can be tiled beside each other instead | code |
 | Layouts | One grid with rows and columns you choose. `Ctrl+Space` then `t` tiles all windows, `T` keeps them tiled, `[` and `]` give half the screen, `1` to `9` a cell. Two windows can share a cell; the upper one hides the other | live |
-| Swap panes | No. Dropping a tiled window on another at the edge of the screen is meant to swap them, but the other one ends up hidden behind it | live |
-| Zoom | `Ctrl+Space` then `m`. A tiled window comes back at the size it had before it was tiled, not in its tile | live |
+| Swap panes | Yes, from the next release. Dropping a tiled window on another at the edge of the screen swaps their tiles, and both stay visible. In 0.4.1 the dragged one covers the other and the first tile is empty | code |
+| Zoom | `Ctrl+Space` then `m`. From the next release a tiled window comes back in its tile, and one snapped to the left or right half comes back in that half. In 0.4.1 it comes back at the size it had before it was tiled | code |
 | Break, join, rotate panes | No | code |
 | Type into several panes at once | No | code |
 | Popups and menus from scripts | No | code |

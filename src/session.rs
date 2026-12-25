@@ -26,7 +26,7 @@ use crate::launcher::Launcher;
 use crate::settings::Settings;
 use crate::activity::Activity;
 use crate::store::{self, Store};
-use crate::window::WindowId;
+use crate::window::{WindowId, WindowState};
 use crate::wm::{WindowManager, render_window};
 use crate::seatwatch::{self, SeatWatchState};
 use std::collections::HashMap;
@@ -696,6 +696,9 @@ pub struct SessionCore {
     /// passed the drag threshold. A plain click (or sub-threshold jitter) on a
     /// titlebar must NOT move/untile the window — only a real drag does.
     drag_start: Option<Point>,
+    /// Rect and state of the window when a titlebar move began. A swap gives
+    /// the other window this cell, not the position the drag has moved to.
+    drag_from: Option<(Rect, WindowState)>,
     drag_armed: bool,
     cursor: Point,
     /// Set when the user clicks the menubar quit button; polled by the loop.
@@ -906,6 +909,7 @@ impl SessionCore {
             h,
             drag: None,
             drag_start: None,
+            drag_from: None,
             drag_armed: false,
             cursor: Point::new(w / 2, h / 2),
             quit: false,
@@ -4657,7 +4661,9 @@ or a remote-side error — its authorized_keys was left untouched)",
         match action {
             Action::BeginMove(id) => {
                 self.wm.raise(id);
-                let r = self.wm.get(id).unwrap().rect;
+                let w = self.wm.get(id).unwrap();
+                let r = w.rect;
+                self.drag_from = Some((r, w.state));
                 self.drag = Some(Hit::Moving {
                     id,
                     grab_dx: p.x - r.x,
@@ -4784,9 +4790,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                         // the two windows; otherwise place into the target cell.
                         match self.window_in_cell(grid, row, col, id) {
                             Some(other) if self.cfg.auto_tile => {
-                                self.wm.swap_cells(id, other);
-                                self.sync_app_size(id);
-                                self.sync_app_size(other);
+                                if let Some(from) = self.drag_from {
+                                    self.wm.swap_cells(id, other, from);
+                                    self.sync_app_size(id);
+                                    self.sync_app_size(other);
+                                }
                             }
                             _ => {
                                 self.wm.send_to_cell(id, grid, row, col, self.cfg.tile_gap);
@@ -4797,6 +4805,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                 }
                 self.drag = None;
                 self.drag_start = None;
+                self.drag_from = None;
                 self.drag_armed = false;
                 self.drag_preview = None;
             }
@@ -8034,6 +8043,59 @@ mod tests {
         core.apply(ClientMsg::MouseDown(Point::new(10, 2)));
         core.pump_auto_answers();
         assert!(core.auto_answers_for_test(win) > 0, "a titlebar click must not end the rule");
+    }
+
+    /// Auto-tile on, two windows. Drag the first by its titlebar onto the top
+    /// edge of the second one's cell: they exchange cells, and both stay visible.
+    #[test]
+    fn drag_titlebar_onto_other_cell_swaps_them() {
+        let (_state, fake) = FakeAppHost::new();
+        let cfg = Config {
+            auto_tile: true,
+            desktop_enabled: false,
+            ..Config::default()
+        };
+        let mut core = SessionCore::with_apphost(80, 24, cfg, Box::new(fake));
+        let launch = |name: &str| ClientMsg::Launch {
+            name: name.into(),
+            command: "true".into(),
+            args: vec![],
+            cwd: None,
+            maximized: false,
+            answers: vec![],
+            answer_timeout: 60,
+        };
+        core.apply(launch("a"));
+        core.apply(launch("b"));
+        assert_eq!(core.window_count(), 2);
+
+        let focus_pill = |core: &mut SessionCore, i: usize| {
+            let regions = core.dock_regions();
+            let (_, r) = regions[i];
+            core.apply(ClientMsg::MouseDown(Point::new(r.x + r.w / 2, r.y)));
+            core.focused_window_rect_for_test().unwrap()
+        };
+        let a_rect = focus_pill(&mut core, 0);
+        assert_eq!(core.focused_label_for_test(), "a");
+        let b_rect = focus_pill(&mut core, 1);
+        assert_eq!(core.focused_label_for_test(), "b");
+        assert_ne!(a_rect, b_rect);
+
+        // Grab the titlebar clear of the control buttons, and drop on the top
+        // edge of b's cell (within the snap threshold) so the windows swap.
+        let press = Point::new(a_rect.x + 2, a_rect.y);
+        let drop = Point::new(b_rect.x + 2, b_rect.y);
+        core.apply(ClientMsg::MouseDown(press));
+        core.apply(ClientMsg::MouseDrag(drop));
+        core.apply(ClientMsg::MouseUp(drop));
+
+        let a_after = focus_pill(&mut core, 0);
+        assert_eq!(core.focused_label_for_test(), "a");
+        let b_after = focus_pill(&mut core, 1);
+        assert_eq!(core.focused_label_for_test(), "b");
+        assert_eq!(a_after, b_rect);
+        assert_eq!(b_after, a_rect);
+        assert_ne!(a_after, b_after);
     }
 
     /// A fake app host whose respawn the test drives, like the real apphost: the
