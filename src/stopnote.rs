@@ -73,10 +73,21 @@ pub(crate) fn put(dir: &Path, name: &str, text: &[u8]) -> std::io::Result<()> {
     done
 }
 
+/// Whether this system tells when a process started (see `procs::proc`).
+const START_TIMES: bool = cfg!(any(target_os = "linux", target_os = "android", target_os = "macos"));
+
+fn may_stop(dir: &Path, me: Option<Run>, now: u64) -> bool {
+    match me {
+        Some(me) => allows(dir, me, now),
+        None => !START_TIMES,
+    }
+}
+
 /// Whether the note in `dir` says that this process may stop. Where the system
-/// cannot say when a process started, no note can name one: then it may.
+/// tells no start times, no note can name a process, then it may stop; where
+/// it does and the read fails, it stays.
 pub fn allows_me(dir: &Path) -> bool {
-    Run::of(std::process::id()).is_none_or(|me| allows(dir, me, now()))
+    may_stop(dir, Run::of(std::process::id()), now())
 }
 
 fn allows(dir: &Path, me: Run, now: u64) -> bool {
@@ -126,6 +137,17 @@ mod tests {
         write(&dir, &[b]).unwrap();
         assert!(!allows(&dir, a, t), "the newest note counts");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else is left there");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn without_a_start_time_it_stays() {
+        let dir = std::env::temp_dir().join(format!("tuiui-note-stay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!may_stop(&dir, None, now()));
+        write(&dir, &[Run { pid: 7, started: 70 }]).unwrap();
+        assert!(!may_stop(&dir, None, now()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

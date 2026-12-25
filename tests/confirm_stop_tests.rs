@@ -631,7 +631,7 @@ fn removing_the_service_asks_first() {
 /// come up again as another process. Nobody was asked about that one.
 #[test]
 fn seat_stop_ends_only_what_was_confirmed() {
-    let e = Env::new("r");
+    let e = Env::new("sc");
     e.ok(&["start"]);
     e.ok(&["seat", "add", "seat", "--cwd", "/", "--", "sleep", "300"]);
     e.ok(&["seat", "start", "seat"]);
@@ -930,4 +930,19 @@ fn removing_the_service_ends_the_desktop_that_used_it() {
     assert!(o.status.success() && !show(&o).contains("did not exit") && !show(&o).contains("can not be stopped"), "{}", show(&o));
     e.until("the desktop process is left over", || !ours(daemon, &e.inst()));
     assert!(!e.log().contains("without a confirmation"), "{}", e.log());
+}
+
+/// Each `Env::new` with a tag names its own folder. Two tests on one tag
+/// remove it from under each other.
+#[test]
+fn every_test_has_a_folder_of_its_own() {
+    let src = include_str!("confirm_stop_tests.rs");
+    // Built in parts so this search does not find the text of this test.
+    let open = concat!("Env::new", "(\"");
+    let mut seen = Vec::new();
+    for part in src.split(open).skip(1) {
+        let name = part.split('"').next().unwrap();
+        assert!(!seen.contains(&name), "{name}");
+        seen.push(name);
+    }
 }
