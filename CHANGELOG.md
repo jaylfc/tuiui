@@ -89,6 +89,11 @@ carry user-visible feature work and the occasional breaking config change.
 - **In a very narrow window, under 30 columns, Cancel and the button beside it no longer overlap** in the Shut Down, Remove and Add Remote dialogs, where a click on Cancel could confirm.
 - **`tuiui send APP -h` shows the help since 0.4.1,** as every other command does. To type `-h` into an app: `tuiui send APP -- -h`. (This was missing from the notes of 0.4.1.)
 - **A crashed seat no longer opens by itself after `tuiui kill` or a restart of the machine.** If it was waiting to be started again when the desktop ended, the next desktop opened it, even if you had not asked for your seats. Now `tuiui start` or `tuiui seat start NAME` opens it; `tuiui reload` keeps the wait as before.
+- **Apps in tuiui no longer see the tmux that tuiui itself was started from.**
+  - **Why:** with tuiui started inside tmux, every app had that session's `TMUX` and `TMUX_PANE`. A tool in the app then talked to the outer tmux, and some refused to run.
+  - **What:** nothing to set. Opening an app, or restarting the program in its window, no longer passes those two variables on. The desktop and the program in your own terminal are unchanged.
+  - **Upgrade:** takes effect when the app server starts with the new version. After an update tuiui starts that one by itself as soon as no app is running.
+  - **Rollback:** reinstall the previous version.
 
 ## [0.4.1] - 2026-12-23
 
