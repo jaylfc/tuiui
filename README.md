@@ -538,6 +538,8 @@ claude = "orange"
 kilo = "yellow"
 ```
 
+Most of these are editable live from the in-app **Settings** panel, which writes this file back.
+
 ### Systems from another program
 
 Another program can name machines and containers for tuiui. Put up to eight
@@ -562,10 +564,8 @@ be a full path. tuiui runs it directly, with no shell and no expansion of
 ```
 
 `reachable` and `self` may be left out; they then count as false. tuiui asks
-every 20 seconds and waits at most 3 seconds. When the program fails, the
+about every 20 seconds and waits at most 3 seconds for each program. When the program fails, the
 last good list is kept and marked stale after 90 seconds.
-
-Most of these are editable live from the in-app **Settings** panel, which writes this file back.
 
 ## Architecture
 
