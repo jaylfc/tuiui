@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use tuiui::apphost::proto::{recv, send, HostEvt, HostReq};
 
-/// What the app prints. Empty variables come out as `[][]`.
-const SCRIPT: &str = r#"echo "[$TMUX][$TMUX_PANE]"; sleep 30"#;
+/// What the app prints: `[][]` when both variables are unset. One that is set,
+/// even to nothing, prints `set`.
+const SCRIPT: &str = r#"echo "[${TMUX+set}][${TMUX_PANE+set}]"; sleep 30"#;
 
 struct Root {
     dir: PathBuf,
