@@ -86,5 +86,10 @@ jobs:
           echo "TUIUI_TEST_TMUX=$bin" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
+      # The comparison prints its report only on a failure, so run it on its own
+      # with --nocapture and the report is in the log either way.
+      - name: tmux comparison
+        if: runner.os == 'Linux'
+        run: cargo test --locked --test tmux_compare_tests -- --nocapture
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings

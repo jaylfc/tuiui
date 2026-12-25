@@ -36,6 +36,11 @@ struct Answer {
     code: i32,
     out: String,
     err: String,
+    /// `finish()` could not run the child or it hit the time limit, so it gave
+    /// no real answer. Such a call fails its case on either side, in every
+    /// state, instead of counting as a difference or a match. A real exit code
+    /// (even 127) leaves this false.
+    incomplete: bool,
 }
 
 impl std::fmt::Display for Answer {
@@ -195,6 +200,7 @@ fn one_case(file: &str, index: usize, item: &Value) -> Result<Case, String> {
                 code,
                 out: need_str(a, "out", &format!("{id} own {i}"))?,
                 err: need_str(a, "err", &format!("{id} own {i}"))?,
+                incomplete: false,
             });
         }
         (own, why)
@@ -220,36 +226,6 @@ fn need_str(item: &Value, key: &str, at: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| format!("{at}: missing {key}"))
-}
-
-/// Words of a session command, with quotes stripped the way a shell would.
-fn split_cmd(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = cmd.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.push(c),
-            None if c == '\\' => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            }
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            None => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 fn wants(masks: &[String], name: &str) -> bool {
@@ -281,6 +257,7 @@ fn mask_answer(a: &Answer, masks: &[String], paths: &[String]) -> Answer {
         code: a.code,
         out: apply_masks(&a.out, masks, paths),
         err: apply_masks(&a.err, masks, paths),
+        incomplete: a.incomplete,
     }
 }
 
@@ -530,6 +507,25 @@ fn case_result(
             ours.len()
         ));
     }
+    // A call that ran into the time limit or could not be started gave no real
+    // answer. It fails the case on either side and in every state, kept apart
+    // from a real exit code (even 127), which is an answer like any other.
+    for (i, a) in tmux.iter().enumerate() {
+        if a.incomplete {
+            return Err(format!(
+                "case {}: the tmux call {} timed out or could not run, so it is no answer to compare",
+                case.id, i
+            ));
+        }
+    }
+    for (i, a) in ours.iter().enumerate() {
+        if a.incomplete {
+            return Err(format!(
+                "case {}: the tuiui call {} timed out or could not run, so it is no answer to compare",
+                case.id, i
+            ));
+        }
+    }
     let same = |i: usize| {
         mask_answer(&tmux[i], &case.mask, paths) == mask_answer(&ours[i], &case.mask, paths)
     };
@@ -627,6 +623,7 @@ fn answer_of(out: &Output) -> Answer {
         code: out.status.code().unwrap_or(126),
         out: String::from_utf8_lossy(&out.stdout).into_owned(),
         err: String::from_utf8_lossy(&out.stderr).into_owned(),
+        incomplete: false,
     }
 }
 
@@ -635,6 +632,7 @@ fn failed_answer(code: i32, err: String) -> Answer {
         code,
         out: String::new(),
         err,
+        incomplete: true,
     }
 }
 
@@ -668,6 +666,7 @@ fn finish(cmd: &mut Command, limit: Duration) -> Answer {
                 Ok(Ok(out)) => {
                     let mut ans = answer_of(&out);
                     ans.code = 124;
+                    ans.incomplete = true;
                     if !ans.err.is_empty() && !ans.err.ends_with('\n') {
                         ans.err.push('\n');
                     }
@@ -695,7 +694,7 @@ struct Servers {
     home: PathBuf,
     config: PathBuf,
     run: PathBuf,
-    tuiui_started: bool,
+    instance: PathBuf,
     sockets: Vec<String>,
 }
 
@@ -707,6 +706,7 @@ impl Servers {
         let home = root.join("h");
         let config = root.join("c");
         let run = root.join("r");
+        let instance = root.join("i");
         if root.exists() {
             let _ = fs::remove_dir_all(&root);
         }
@@ -714,8 +714,9 @@ impl Servers {
         fs::create_dir_all(&home).map_err(|e| format!("mkdir: {e}"))?;
         fs::create_dir_all(&config).map_err(|e| format!("mkdir: {e}"))?;
         fs::create_dir_all(&run).map_err(|e| format!("mkdir: {e}"))?;
+        fs::create_dir_all(&instance).map_err(|e| format!("mkdir: {e}"))?;
         use std::os::unix::fs::PermissionsExt;
-        for dir in [&root, &tmux_tmp, &home, &config, &run] {
+        for dir in [&root, &tmux_tmp, &home, &config, &run, &instance] {
             if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
                 let _ = fs::remove_dir_all(&root);
                 return Err(format!("chmod: {e}"));
@@ -729,9 +730,8 @@ impl Servers {
             }
         };
         let tmux_sock = tmux_tmp.join(format!("tmux-{uid}")).join("default");
-        let user = std::env::var("USER").ok();
-        let tuiui_sock =
-            tuiui::protocol::socket_dir_of(Some(run.clone()), &root, user).join("daemon-ctl.sock");
+        // With --instance the control socket is exactly <instance>/daemon-ctl.sock.
+        let tuiui_sock = instance.join("daemon-ctl.sock");
         for path in [&tmux_sock, &tuiui_sock] {
             let len = path.as_os_str().len();
             if len > 104 {
@@ -749,7 +749,7 @@ impl Servers {
             home,
             config,
             run,
-            tuiui_started: false,
+            instance,
             sockets: vec![
                 tmux_sock.display().to_string(),
                 tuiui_sock.display().to_string(),
@@ -771,7 +771,9 @@ impl Servers {
 
     fn tuiui(&self, args: &[String], limit: Duration) -> Answer {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuiui"));
-        cmd.args(args)
+        cmd.arg("--instance")
+            .arg(&self.instance)
+            .args(args)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.config)
             .env("XDG_RUNTIME_DIR", &self.run)
@@ -783,17 +785,15 @@ impl Servers {
 
     fn boot(&mut self, sessions: &[Session]) -> Result<(), String> {
         for session in sessions {
-            let words = split_cmd(&session.cmd);
-            if words.is_empty() {
-                return Err(format!("session {} has an empty command", session.name));
-            }
-            let mut args = vec![
+            // CMD goes as ONE word: tmux hands it to a shell, the same as our
+            // `sh -c CMD`. Splitting it would run something else than we do.
+            let args = vec![
                 "new-session".to_string(),
                 "-d".into(),
                 "-s".into(),
                 session.name.clone(),
+                session.cmd.clone(),
             ];
-            args.extend(words);
             let ans = self.tmux(&args, SETUP_LIMIT);
             if ans.code != 0 {
                 return Err(format!("tmux session {}: {ans}", session.name));
@@ -802,8 +802,6 @@ impl Servers {
         if sessions.is_empty() {
             return Ok(());
         }
-        // Even a start that fails may have left a server, so the drop always stops it.
-        self.tuiui_started = true;
         let started = self.tuiui(&["start".to_string()], SETUP_LIMIT);
         if started.code != 0 {
             return Err(format!("tuiui start: {started}"));
@@ -822,30 +820,31 @@ impl Servers {
 
     fn stop(&mut self) {
         let _ = self.tmux(&["kill-server".to_string()], CALL_LIMIT);
-        if self.tuiui_started {
-            let out = common::stop(&["kill"], |args| {
-                let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-                let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuiui"));
-                cmd.args(&owned)
-                    .env("HOME", &self.home)
-                    .env("XDG_CONFIG_HOME", &self.config)
-                    .env("XDG_RUNTIME_DIR", &self.run)
-                    .env("TMPDIR", &self.root)
-                    .current_dir(&self.home);
-                prepare(&mut cmd);
-                match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output() {
-                    Ok(out) => out,
-                    Err(e) => Output {
-                        status: exit_code(1),
-                        stdout: Vec::new(),
-                        stderr: format!("tuiui kill: {e}").into_bytes(),
-                    },
-                }
-            });
-            if !out.status.success() {
-                eprintln!("tuiui kill: {}", String::from_utf8_lossy(&out.stderr));
+        // Always run the kill, even when boot() never started a server: a case
+        // like new-print starts one through `tuiui tmux`, and on an instance
+        // with nothing running `kill` only prints "no daemon running".
+        let dir = self.instance.to_string_lossy().into_owned();
+        let out = common::stop(&["--instance", dir.as_str(), "kill"], |args| {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuiui"));
+            cmd.args(&owned)
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", &self.config)
+                .env("XDG_RUNTIME_DIR", &self.run)
+                .env("TMPDIR", &self.root)
+                .current_dir(&self.home);
+            prepare(&mut cmd);
+            match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output() {
+                Ok(out) => out,
+                Err(e) => Output {
+                    status: exit_code(1),
+                    stdout: Vec::new(),
+                    stderr: format!("tuiui kill: {e}").into_bytes(),
+                },
             }
-            self.tuiui_started = false;
+        });
+        if !out.status.success() {
+            eprintln!("tuiui kill: {}", String::from_utf8_lossy(&out.stderr));
         }
     }
 }
@@ -1022,11 +1021,13 @@ fn different_answers_are_found() {
         code: 0,
         out: "a:\n".into(),
         err: String::new(),
+        incomplete: false,
     };
     let ours = Answer {
         code: 0,
         out: "b:\n".into(),
         err: String::new(),
+        incomplete: false,
     };
     let err = case_result(&case, &[tmux], &[ours], &[]).unwrap_err();
     assert!(err.contains("call: new-session -d -s a -P"), "{err}");
@@ -1045,6 +1046,7 @@ fn an_own_answer_that_differs_is_shown() {
             code: 1,
             out: String::new(),
             err: "nope\n".into(),
+            incomplete: false,
         }],
         why: "the name is refused before a server exists".into(),
     };
@@ -1052,11 +1054,13 @@ fn an_own_answer_that_differs_is_shown() {
         code: 1,
         out: String::new(),
         err: "unknown command: foo\n".into(),
+        incomplete: false,
     };
     let ours = Answer {
         code: 1,
         out: String::new(),
         err: "no such\n".into(),
+        incomplete: false,
     };
     let err = case_result(&case, &[tmux], &[ours], &[]).unwrap_err();
     assert!(err.contains("call: foo"), "{err}");
@@ -1079,6 +1083,7 @@ fn an_own_answer_that_matches_tmux_is_reported() {
             code: 1,
             out: String::new(),
             err: "unknown command: foo\n".into(),
+            incomplete: false,
         }],
         why: "same words".into(),
     };
@@ -1086,6 +1091,7 @@ fn an_own_answer_that_matches_tmux_is_reported() {
         code: 1,
         out: String::new(),
         err: "unknown command: foo\n".into(),
+        incomplete: false,
     };
     let err = case_result(
         &case,
@@ -1112,6 +1118,7 @@ fn a_later_case_that_matches_is_reported() {
         code: 0,
         out: String::new(),
         err: String::new(),
+        incomplete: false,
     };
     let err = case_result(
         &case,
@@ -1138,11 +1145,13 @@ fn a_masked_path_that_matches_is_the_same_answer() {
         code: 1,
         out: String::new(),
         err: "no server running on /tmp/one/default\n".into(),
+        incomplete: false,
     };
     let ours = Answer {
         code: 1,
         out: String::new(),
         err: "no server running on /tmp/two/default\n".into(),
+        incomplete: false,
     };
     let paths = vec!["/tmp/one/default".into(), "/tmp/two/default".into()];
     let err = case_result(&case, &[tmux], &[ours], &paths).unwrap_err();
@@ -1156,10 +1165,60 @@ fn the_capture_session_prints_two_lines() {
         .iter()
         .find(|(_, c)| c.id == "capture-two-lines")
         .unwrap();
-    let words = split_cmd(&case.1.sessions[0].cmd);
-    assert_eq!(&words[..2], ["sh", "-c"]);
-    assert!(words[2].contains("printf alpha"), "{words:?}");
-    assert!(words[2].contains("\\n"), "{words:?}");
+    // The command goes to tmux as ONE word, and tmux hands it to a shell, the
+    // same as our `sh -c CMD`. The case holds the whole command in one string.
+    let cmd = &case.1.sessions[0].cmd;
+    assert!(cmd.contains("printf alpha"), "{cmd}");
+    assert!(cmd.contains("\\n"), "{cmd}");
+}
+
+#[test]
+fn a_call_that_gave_no_answer_fails_its_case() {
+    let case = Case {
+        id: "slow".into(),
+        sessions: Vec::new(),
+        run: vec![vec!["list-sessions".into()]],
+        mask: Vec::new(),
+        state: "later".into(),
+        own: Vec::new(),
+        why: String::new(),
+    };
+    let real = Answer {
+        code: 0,
+        out: String::new(),
+        err: String::new(),
+        incomplete: false,
+    };
+    // A call that ran into the time limit gave no answer: it fails the case on
+    // either side and in every state, instead of counting as a difference.
+    let timed_out = Answer {
+        code: 124,
+        out: String::new(),
+        err: "timed out\n".into(),
+        incomplete: true,
+    };
+    let err = case_result(&case, std::slice::from_ref(&timed_out), std::slice::from_ref(&real), &[]).unwrap_err();
+    assert!(err.contains("the tmux call 0 timed out or could not run"), "{err}");
+    let err = case_result(&case, std::slice::from_ref(&real), std::slice::from_ref(&timed_out), &[]).unwrap_err();
+    assert!(err.contains("the tuiui call 0 timed out or could not run"), "{err}");
+    // A `same` case must not pass when both sides time out.
+    let same = Case {
+        state: "same".into(),
+        ..case.clone()
+    };
+    let err = case_result(&same, std::slice::from_ref(&timed_out), std::slice::from_ref(&timed_out), &[]).unwrap_err();
+    assert!(err.contains("the tmux call 0 timed out or could not run"), "{err}");
+    // A real exit code, even 127, is an answer like any other: in a `same` case
+    // it stays a plain difference, not a missing answer.
+    let refused = Answer {
+        code: 127,
+        out: String::new(),
+        err: "not found\n".into(),
+        incomplete: false,
+    };
+    let err = case_result(&same, std::slice::from_ref(&real), std::slice::from_ref(&refused), &[]).unwrap_err();
+    assert!(err.contains("call: list-sessions"), "{err}");
+    assert!(!err.contains("timed out or could not run"), "{err}");
 }
 
 #[test]
