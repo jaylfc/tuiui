@@ -12,6 +12,10 @@ carry user-visible feature work and the occasional breaking config change.
   - **What to do:** update every copy (`type -a tuiui` in bash or zsh lists them) and use `tuiui kill` of this version, which asks and then confirms the stop to the running processes. Your own programs run `tuiui kill --json`, then `tuiui kill --confirm CODE`.
 
 ### Added
+- **A page that compares tuiui with tmux, feature by feature:** [`docs/tmux.md`](docs/tmux.md).
+  - **Why:** the README says "like tmux", but not where that ends.
+  - **What:** what 0.4.1 has, what works differently and what is missing, each with how it was checked. Among the gaps: some keys do not reach the app, there are no splits and no copy mode, and there is no `tmux` command for scripts.
+  - **Limitations:** checked on Linux only. Nothing in tuiui itself changes.
 - **Another program can hand over a list of machines and containers.**
   - **Why:** something else, such as taOS, may know machines and containers you never typed into the Systems menu.
   - **How:** as root, add a file under `/etc/tuiui/systems.d/` (up to eight, each named `*.toml`): `name = "Example"` and `list = ["/usr/local/bin/example-systems", "list"]`. The file, that folder and the folder above it must be owned by root, must not be writable by the group or by others, and must not be a link. tuiui runs that program itself, with no shell, every 20 seconds, and gives it 3 seconds. It should print a JSON array of objects with `id`, `name`, `kind`, and optionally `reachable` and `self` (both count as false when left out). If the program fails, the previous list stays and is marked stale after 90 seconds.

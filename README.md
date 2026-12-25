@@ -104,6 +104,8 @@ tuiui            # start the daemon (if needed) and attach
 
 ### Run tuiui like tmux
 
+Coming from tmux? [tuiui and tmux, feature by feature](docs/tmux.md) shows what is there, what is different and what is missing.
+
 ```bash
 tuiui start              # start the daemon headless (idempotent, no terminal needed)
 tuiui start --size 180x50  # same, with a chosen headless desktop size (fresh start only)
