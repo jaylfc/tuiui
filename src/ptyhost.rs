@@ -348,6 +348,11 @@ impl AppInstance {
         // The client's missing-terminfo fallback marker must not leak into
         // apps: a nested `tuiui` would otherwise detect the outer terminal.
         builder.env_remove("TUIUI_ORIG_TERM");
+        // The tmux that tuiui itself was started from must not leak into an
+        // app: a tool in the app would talk to that session, and some refuse
+        // to run. Respawn builds the new child here too.
+        builder.env_remove("TMUX");
+        builder.env_remove("TMUX_PANE");
         builder.env("COLORTERM", "truecolor");
         // Start in the requested working directory, else the user's home.
         match cwd {
