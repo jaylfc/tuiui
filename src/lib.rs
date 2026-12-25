@@ -80,6 +80,7 @@ pub mod seats;
 pub mod seatwatch;
 pub mod places;
 pub mod usershell;
+pub mod tmux;
 
 /// The crate version (from Cargo.toml).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -56,6 +56,34 @@ jobs:
           curl -fsSL --retry 3 https://github.com/jaylfc/tuiui/releases/download/v0.4.1/tuiui-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP/tuiui-0.4.1"
           test -x "$RUNNER_TEMP/tuiui-0.4.1/tuiui"
           echo "TUIUI_TEST_SYSTEMD=$RUNNER_TEMP/tuiui-0.4.1/tuiui" >> "$GITHUB_ENV"
+      # Cases in tests/tmux_cases run against this tmux, and only on Linux.
+      - name: Cache tmux 3.5a
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tmux-3.5a-src
+          key: tmux-549c35b06165f6ae023115eb76f83f2cbf945395
+      - name: Build tmux 3.5a
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libevent-dev ncurses-dev bison pkg-config autoconf automake
+          src="$RUNNER_TEMP/tmux-3.5a-src"
+          bin="$src/tmux"
+          if [ -x "$bin" ] && [ "$("$bin" -V)" = "tmux 3.5a" ]; then
+            echo "using cached tmux 3.5a"
+          else
+            rm -rf "$src"
+            mkdir -p "$src"
+            git -C "$src" init -q
+            git -C "$src" remote add origin https://github.com/tmux/tmux.git
+            git -C "$src" fetch --depth 1 origin 549c35b06165f6ae023115eb76f83f2cbf945395
+            git -C "$src" checkout -q --detach FETCH_HEAD
+            (cd "$src" && sh autogen.sh && ./configure && make)
+          fi
+          test -x "$bin"
+          echo "TUIUI_TEST_TMUX=$bin" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
       - name: Clippy
