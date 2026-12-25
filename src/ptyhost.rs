@@ -578,18 +578,26 @@ impl AppInstance {
 
     /// Forward raw input bytes to the child. Any keystroke snaps the view back
     /// to the live bottom of the buffer (like a real terminal), so typing while
-    /// scrolled back doesn't leave you reading stale output. False when the
-    /// input was dropped because the app is not reading and its queue is full.
+    /// scrolled back doesn't leave you reading stale output. One plain arrow,
+    /// Home or End follows application cursor keys when the app asked for them
+    /// (DECCKM). False when the input was dropped because the app is not
+    /// reading and its queue is full.
     pub fn write_input(&mut self, bytes: &[u8]) -> bool {
-        if !bytes.is_empty() {
-            if let Ok(mut t) = self.term.lock() {
-                if t.grid().display_offset() != 0 {
-                    t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
-                    self.changes.mark();
-                }
+        let converted = if bytes.is_empty() {
+            None
+        } else if let Ok(mut t) = self.term.lock() {
+            if t.grid().display_offset() != 0 {
+                t.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+                self.changes.mark();
             }
+            cursor_key(*t.mode(), bytes)
+        } else {
+            None
+        };
+        match converted {
+            Some(key) => self.writer.push(key.to_vec()),
+            None => self.writer.push(bytes.to_vec()),
         }
-        self.writer.push(bytes.to_vec())
     }
 
     /// Scroll the scrollback view by `lines` (positive = back into history).
@@ -812,6 +820,27 @@ fn idx_to_rgb(i: u8) -> Rgba {
     let (r, g, b) = (i / 36, (i % 36) / 6, i % 6);
     let s = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
     Rgba::rgb(s(r), s(g), s(b))
+}
+
+/// One plain arrow, Home or End while the app has asked for application
+/// cursor keys (DECCKM, `ESC [ ? 1 h`). `bytes` must be exactly `ESC [` and
+/// one of `A B C D H F`; the result is `ESC O` and that same letter. Every
+/// other input is `None`, including another length, a key with modifiers
+/// (`ESC [ 1 ; 5 C`), `ESC [ Z`, two keys in one piece, or a paste. The
+/// caller then sends the original bytes. The mode is read by the caller
+/// while it already holds the terminal lock.
+fn cursor_key(mode: alacritty_terminal::term::TermMode, bytes: &[u8]) -> Option<[u8; 3]> {
+    use alacritty_terminal::term::TermMode;
+    if bytes.len() != 3 || !mode.contains(TermMode::APP_CURSOR) {
+        return None;
+    }
+    if bytes[0] != 0x1b || bytes[1] != b'[' {
+        return None;
+    }
+    match bytes[2] {
+        b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => Some([0x1b, b'O', bytes[2]]),
+        _ => None,
+    }
 }
 
 /// The bytes a wheel scroll of `lines` (positive = up) should type into an
@@ -1046,5 +1075,62 @@ mod tests {
         assert_eq!(app.take_exit_code(), Some(3), "drained once");
         assert!(!app.is_alive(), "still dead");
         assert_eq!(app.exit_code(), None, "a drained code is not recaptured");
+    }
+
+    #[test]
+    fn only_a_single_plain_key_is_changed() {
+        let on = TermMode::APP_CURSOR;
+        let off = TermMode::default();
+        for letter in *b"ABCDHF" {
+            let bytes = [0x1b, b'[', letter];
+            assert_eq!(cursor_key(on, &bytes), Some([0x1b, b'O', letter]));
+            assert_eq!(cursor_key(off, &bytes), None);
+            assert_eq!(cursor_key(on | TermMode::ALT_SCREEN, &bytes), Some([0x1b, b'O', letter]));
+        }
+        assert_eq!(cursor_key(on, b""), None, "empty");
+        assert_eq!(cursor_key(on, b"\x1b"), None, "too short");
+        assert_eq!(cursor_key(on, b"\x1b["), None, "too short");
+        assert_eq!(cursor_key(on, b"A"), None, "a bare letter");
+        assert_eq!(cursor_key(on, b"\x1b[1;5C"), None, "a key with modifiers");
+        assert_eq!(cursor_key(on, b"\x1b[Z"), None, "backtab is not a cursor key");
+        assert_eq!(cursor_key(on, b"\x1b[A\x1b[A"), None, "two arrows in one piece");
+        assert_eq!(cursor_key(on, b"pasted text\n"), None, "a paste");
+        assert_eq!(cursor_key(off, b"\x1b[1;5C"), None);
+    }
+
+    /// A full screen program that sends `ESC [ ? 1 h` (DECCKM) must receive
+    /// a plain arrow as `ESC O A`. Without that mode the same key stays `ESC [ A`.
+    #[test]
+    fn arrows_follow_the_mode_the_app_asked_for() {
+        fn screen(app: &AppInstance) -> String {
+            let (lines, _) = app.read_text(0, 1000);
+            lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        fn wait_for(app: &AppInstance, want: &str, secs: u64) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            loop {
+                let t = screen(app);
+                if t.contains(want) {
+                    return t;
+                }
+                assert!(std::time::Instant::now() < deadline, "no {want:?} on screen: {t:?}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        fn run(decckm: bool) -> String {
+            let set = if decckm { "\\033[?1h" } else { "" };
+            let script = format!("stty raw -echo; printf '{set}READY'; od -An -tx1 -N3; sleep 3");
+            let mut app = AppInstance::spawn("sh", &["-c".into(), script], 40, 8, None).unwrap();
+            wait_for(&app, "READY", 5);
+            assert!(app.write_input(b"\x1b[A"), "the arrow was dropped");
+            let want = if decckm { "1b 4f 41" } else { "1b 5b 41" };
+            let t = wait_for(&app, want, 3);
+            app.kill();
+            t
+        }
+        let plain = run(false);
+        assert!(plain.contains("1b 5b 41"), "without DECCKM the app read: {plain:?}");
+        let asked = run(true);
+        assert!(asked.contains("1b 4f 41"), "with DECCKM the app read: {asked:?}");
     }
 }

@@ -89,6 +89,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **In a very narrow window, under 30 columns, Cancel and the button beside it no longer overlap** in the Shut Down, Remove and Add Remote dialogs, where a click on Cancel could confirm.
 - **`tuiui send APP -h` shows the help since 0.4.1,** as every other command does. To type `-h` into an app: `tuiui send APP -- -h`. (This was missing from the notes of 0.4.1.)
 - **A crashed seat no longer opens by itself after `tuiui kill` or a restart of the machine.** If it was waiting to be started again when the desktop ended, the next desktop opened it, even if you had not asked for your seats. Now `tuiui start` or `tuiui seat start NAME` opens it; `tuiui reload` keeps the wait as before.
+- **Arrow keys, Home and End now work in full screen programs that ask for application cursor keys,** for example many curses menus. Those keys were arriving in the ordinary form, so the program read an arrow as Escape and the menu did not move. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps the running app server. **Rollback:** reinstall the previous version.
 
 ## [0.4.1] - 2026-12-23
 
