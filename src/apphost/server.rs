@@ -107,13 +107,16 @@ extern "C" fn on_sigusr1(_: libc::c_int) {
     // process. One byte, then errno is put back.
     unsafe {
         let slot = errno_slot();
-        let saved = *slot;
+        let saved = if slot.is_null() { 0 } else { *slot };
         let byte = [1u8];
         libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1);
-        *slot = saved;
+        if !slot.is_null() {
+            *slot = saved;
+        }
     }
 }
 
+/// Null on a system whose errno cell we do not know: it is not restored there.
 fn errno_slot() -> *mut libc::c_int {
     // SAFETY: the C errno cell for this thread.
     #[cfg(target_os = "linux")]
@@ -124,6 +127,8 @@ fn errno_slot() -> *mut libc::c_int {
     unsafe {
         libc::__error()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    std::ptr::null_mut()
 }
 
 /// One log line per read, so a flood of signals is a few lines. Blocks in

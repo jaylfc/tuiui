@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use tuiui::apphost::proto::{recv, send, AppListEntry, HostEvt, HostReq};
 
 const LINE: &str = "apphost: SIGUSR1 received, ignored";
-/// SIGUSR1 is signal 10. In `SigIgn` / `SigBlk` that is bit 9, value 0x200.
+/// On Linux SIGUSR1 is signal 10. In `SigIgn` / `SigBlk` that is bit 9, value 0x200.
+#[cfg(target_os = "linux")]
 const SIGUSR1_BIT: u64 = 0x200;
 
 /// A private root for one instance: private HOME / TMPDIR / XDG_CONFIG_HOME and
@@ -157,6 +158,7 @@ fn launch_sleep(r: &Root) -> u32 {
     v["pid"].as_u64().expect("pid") as u32
 }
 
+#[cfg(target_os = "linux")]
 fn sig_mask(status: &str, field: &str) -> u64 {
     let line = status
         .lines()
