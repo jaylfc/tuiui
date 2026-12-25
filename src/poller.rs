@@ -1,8 +1,9 @@
 //! Background poller that refreshes a shared [`SystemState`] on throttled
 //! cadences. Clock + CPU/memory update ~every second; the shell-backed metrics
-//! (WiFi/volume/Bluetooth) refresh ~every three seconds. All shell-outs are
-//! timeout-guarded, so the poller can never hang the desktop. While no desktop is
-//! attached nobody sees any of it, and nothing is polled.
+//! (WiFi/volume/Bluetooth) refresh ~every three seconds. Saved systems and
+//! provider lists refresh about every 20 seconds, each on its own thread. All
+//! shell-outs are timeout-guarded, so the poller can never hang the desktop.
+//! While no desktop is attached nobody sees any of it, and nothing is polled.
 
 use crate::apphost::wake::Wakers;
 use crate::system::{backend, BatteryInfo, ClockInfo, SystemState};
@@ -128,6 +129,26 @@ fn run(state: Arc<RwLock<SystemState>>, wakers: Wakers, clock: Arc<Mutex<Clock>>
                 s.events = events;
             });
             std::thread::sleep(Duration::from_secs(20));
+        });
+    }
+
+    // Its own thread: a slow provider must not hold up the dots of the saved
+    // systems. The desktop wakes only when the list changed; `update` does that.
+    {
+        let state = state.clone();
+        let wakers = wakers.clone();
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let mut providers =
+                crate::systemsprov::Providers::new("/etc/tuiui/systems.d".into(), 0);
+            loop {
+                gate.pass();
+                let provided = providers.round(Instant::now(), &|program, args| {
+                    crate::system::run_capped(program, args, 3)
+                });
+                update(&state, &wakers, |s| s.provided = provided);
+                std::thread::sleep(Duration::from_secs(20));
+            }
         });
     }
 
