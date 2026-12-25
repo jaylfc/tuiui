@@ -209,9 +209,10 @@ pub fn exec_search_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// Run a command with a hard timeout, returning trimmed stdout on success.
-/// Never blocks longer than `secs`; kills the child on timeout. This is the
-/// **only** sanctioned way to shell out — it keeps a hung tool from freezing
+/// Run a command with a hard timeout, returning stdout on success.
+/// Never blocks longer than `secs`, plus a tenth of a second to finish
+/// reading; kills the child on timeout. This is the
+/// **only** sanctioned way to shell out. It keeps a hung tool from freezing
 /// any caller (the poller or a control dispatch).
 pub fn run_capped(program: &str, args: &[&str], secs: u64) -> Option<String> {
     String::from_utf8(run_capped_bytes(program, args, secs)?).ok()
@@ -223,9 +224,22 @@ pub fn run_capped_lossy(program: &str, args: &[&str], secs: u64) -> Option<Strin
     run_capped_bytes(program, args, secs).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// One byte more than this and the run is refused, so a program that never
+/// stops writing cannot fill memory.
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+
 fn run_capped_bytes(program: &str, args: &[&str], secs: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
+
+    /// After the program has ended, how long to wait for the rest of its
+    /// output. A background process may hold the pipe open, so this stays
+    /// short, and the wait never runs past the deadline by more than this.
+    const OUTPUT_TAIL: Duration = Duration::from_millis(100);
+    const POLL: Duration = Duration::from_millis(20);
+
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -233,25 +247,111 @@ fn run_capped_bytes(program: &str, args: &[&str], secs: u64) -> Option<Vec<u8>> 
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = child.wait_with_output().ok()?;
-                if !status.success() {
-                    return None;
-                }
-                return Some(out.stdout);
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    // Pieces, not one read at the end: the caller has whatever arrived even
+    // when the pipe never closes. The thread is not joined. It ends when the
+    // last writer closes the pipe, or when a send fails because nobody takes
+    // the pieces any more.
+    let (tx, rx) = mpsc::sync_channel(8);
+    std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => return None,
         }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut out = Vec::new();
+    // `None` while the program is still running.
+    let mut ended: Option<(std::process::ExitStatus, Instant)> = None;
+
+    // The child is ours. A process it left in the background is not: kill
+    // only when `try_wait` says this child is still running, then wait so it
+    // is not left as a zombie.
+    let reap = |child: &mut std::process::Child| {
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    };
+    let push = |out: &mut Vec<u8>, piece: &[u8]| -> bool {
+        if out.len().saturating_add(piece.len()) > MAX_OUTPUT {
+            return false;
+        }
+        out.extend_from_slice(piece);
+        true
+    };
+
+    loop {
+        if ended.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => ended = Some((status, Instant::now())),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+
+        let now = Instant::now();
+        let wait = if let Some((_, at)) = ended {
+            let until = (at + OUTPUT_TAIL).min(deadline + OUTPUT_TAIL);
+            if now >= until {
+                while let Ok(piece) = rx.try_recv() {
+                    if !push(&mut out, &piece) {
+                        return None;
+                    }
+                }
+                break;
+            }
+            until.saturating_duration_since(now)
+        } else {
+            deadline.saturating_duration_since(now).min(POLL)
+        };
+
+        match rx.recv_timeout(wait) {
+            Ok(piece) => {
+                if !push(&mut out, &piece) {
+                    if ended.is_none() {
+                        reap(&mut child);
+                    }
+                    return None;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if ended.is_some() => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) if ended.is_some() => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(left.min(POLL));
+            }
+        }
+    }
+
+    match ended {
+        Some((status, _)) if status.success() => Some(out),
+        _ => None,
     }
 }
 
@@ -259,3 +359,47 @@ fn run_capped_bytes(program: &str, args: &[&str], secs: u64) -> Option<Vec<u8>> 
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
+
+#[cfg(test)]
+mod tests {
+    use super::{run_capped, run_capped_bytes};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_background_process_does_not_hold_up_the_answer() {
+        let started = Instant::now();
+        let got = run_capped("sh", &["-c", "sleep 5 & printf ok"], 1);
+        let took = started.elapsed();
+        assert_eq!(got.as_deref(), Some("ok"));
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[test]
+    fn a_long_answer_comes_whole() {
+        let got = run_capped_bytes("sh", &["-c", "yes x | head -c 300000"], 10);
+        assert_eq!(got.as_ref().map(Vec::len), Some(300000));
+    }
+
+    #[test]
+    fn a_program_that_hangs_ends_at_the_limit() {
+        let started = Instant::now();
+        let got = run_capped("sleep", &["5"], 1);
+        let took = started.elapsed();
+        assert_eq!(got, None);
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[test]
+    fn an_endless_answer_is_refused() {
+        let started = Instant::now();
+        let got = run_capped("sh", &["-c", "yes x"], 10);
+        let took = started.elapsed();
+        assert_eq!(got, None);
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+
+        let started = Instant::now();
+        let _got = run_capped("sh", &["-c", "yes x & exit 0"], 10);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+}
