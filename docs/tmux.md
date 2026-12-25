@@ -29,7 +29,7 @@ How each row was checked:
 | A program that ends at once | `tuiui launch` waits 5 seconds and reports a failure | live |
 | Keep a finished pane and its exit status (`remain-on-exit`) | No. The app disappears from the list. Saved seats keep an exit count | live |
 | Start again after a reboot (plugins) | Saved seats open again at `tuiui start` | live |
-| | `tuiui service install` starts that with the machine | not tried |
+| | `tuiui service install` starts that with the machine on Linux with a user systemd, once lingering is on for you (it tries to turn that on). Without them, and on macOS, it starts when you log in | not tried |
 | Survive an update of the program | The desktop: yes, `tuiui reload`. The app server keeps its old version while apps run | code |
 
 ## Windows and panes
@@ -73,8 +73,8 @@ How each row was checked:
 |---|---|---|
 | `.tmux.conf`, options, plugins | No. tuiui has its own `~/.config/tuiui/config.toml` | code |
 | Formats, `#{...}` | No. `tuiui ps --json` has the facts as JSON | live |
-| Hooks | No. `tuiui ps --watch --json` prints a line for every change | code |
-| `wait-for`, `pipe-pane` | No. `tuiui wait` waits for the state of a coding agent | code |
+| Hooks | No. `tuiui ps --watch --json` prints changes, but looks once a second: an app that starts and ends in between can be missed ([details](protocol.md#live-list-tuiui-ps---watch---json)) | code |
+| `wait-for`, `pipe-pane` | No. `tuiui wait` waits for the state of a Claude Code app, or for the end of any app; other coding agents show as `unknown` | code |
 | `respawn-pane` | Yes: `tuiui restart`. It asks first, and takes no environment of its own | live |
 | Control mode (`-C`, `-CC`) | No | code |
 | `kill-session`, `kill-server` | `tuiui kill-app`, `tuiui kill`. Both ask first; a script gets a code to confirm with | live |
@@ -96,8 +96,8 @@ How each row was checked:
 ## What tuiui has and tmux does not
 
 Floating windows, a launcher and an app store, a file manager, the state of
-coding agents (working, waiting for you, idle) with a command that waits for
-it, and a question before anything ends that is still running.
+Claude Code sessions (working, waiting for you, idle) with a command that waits
+for it, and a question before anything ends that is still running.
 
 ## Keeping this page right
 
