@@ -70,6 +70,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ### Fixed
+- **A tool that takes tuiui for tmux and sends its server SIGUSR1 can no longer end the app server and your apps.** The signal is noted in the debug log and otherwise ignored. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps the running app server, so the old behaviour stays until then. **Rollback:** reinstall the previous version.
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
   - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
