@@ -147,6 +147,7 @@ fn an_attached_client_answers_the_prompt_too() {
             keys: tuiui::sendkeys::encode_keys("Down Enter").unwrap(),
         }],
         answer_timeout: 60,
+        token: None,
     });
     // Step the frame-loop pump until the answer file appears (or 20 s pass).
     let deadline = Instant::now() + Duration::from_secs(20);

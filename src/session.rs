@@ -117,6 +117,11 @@ struct WinMeta {
     /// `Ctrl+Space r`), so its label no longer follows the app's own title.
     #[serde(default)]
     user_renamed: bool,
+    /// The launch token `tuiui launch` sent with this window (see
+    /// [`LaunchResult`](crate::session::ClientMsg::LaunchResult)); `None` for
+    /// launches that did not ask for one. Stored so `ps`/restores keep it.
+    #[serde(default)]
+    token: Option<String>,
     /// The window was maximized (e.g. `tuiui launch --max`), so a restored
     /// window is maximized again and keeps following the work area.
     #[serde(default)]
@@ -279,7 +284,18 @@ pub enum ClientMsg {
         /// `--answer-timeout` seconds; 0 (the default) means the 60 s default.
         #[serde(default)]
         answer_timeout: u64,
+        /// A random token `tuiui launch` generated so the desktop can answer
+        /// which app it opened even when the program exits at once. `None` (the
+        /// default) for launches that do not ask; older senders omit the field.
+        #[serde(default)]
+        token: Option<String>,
     },
+    /// Control-socket answer to a `Launch` that carried a token: the desktop
+    /// replies with one JSON line `{"token":T,"app":N,"pid":P}`,
+    /// `{"token":T,"error":"..."}` or `{"token":T,"waiting":true}`. Never
+    /// reaches the session; the daemon's control thread answers it from the
+    /// shared launch records.
+    LaunchResult { token: String },
     /// Left-button press at screen coordinates `p`.
     MouseDown(Point),
     /// Left-button drag (button still held) at screen coordinates `p`.
@@ -661,6 +677,9 @@ pub struct SessionCore {
     titles: Vec<(WindowId, String)>,
     /// Immutable grouping key per window (set at spawn/open; never mutated).
     app_keys: HashMap<WindowId, String>,
+    /// The launch token of each window that was started with one, stored in
+    /// the window's `WinMeta` (and so in `ps --json` / restores).
+    window_tokens: HashMap<WindowId, String>,
     /// Windows the user explicitly renamed: their label no longer follows the
     /// app's OSC title (see [`sync_app_titles`](Self::sync_app_titles)).
     user_renamed: std::collections::HashSet<WindowId>,
@@ -846,6 +865,10 @@ pub struct SessionCore {
     lost: Option<LostServer>,
     /// Launches that wait for the next app server.
     launch_queue: LaunchQueue,
+            /// The last launches, keyed by token, for `tuiui launch`'s token
+            /// handshake. The daemon's control thread reads it; the session
+            /// writes it. Empty for in-process/test sessions (a private list).
+            launch_records: std::sync::Arc<LaunchRecords>,
     /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
     /// this daemon life. When the server that came up after it STILL reports
     /// another build (the service runs a different binary), the pump must not
@@ -857,7 +880,73 @@ pub struct SessionCore {
     replace_attempted: bool,
 }
 
+/// One launch the desktop has finished (or is still working on), keyed by the
+/// random token `tuiui launch` generated. The daemon's control thread answers
+/// `ClientMsg::LaunchResult` from here; the session writes it. Only the last
+/// [`LAUNCH_RECORDS`] are kept, so a long-running desktop does not grow it.
+pub const LAUNCH_RECORDS: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct LaunchRecord {
+    pub token: String,
+    /// Some once the app exists (even if it has since exited): the app number
+    /// and pid `tuiui launch --json` reports. `None` while it still waits.
+    pub app: Option<u64>,
+    pub pid: Option<u32>,
+    /// Some when the spawn itself failed (no such program, bad cwd, ...).
+    pub error: Option<String>,
+}
+
+/// The shared, locked list behind [`LaunchRecord`]s. The session writes under
+/// the lock; the control thread reads under the same lock. A mutex (not a
+/// lock-free structure) keeps the "last 64" trimming and the read atomic
+/// together, and both sides touch it only a few times per launch.
+#[derive(Default)]
+pub struct LaunchRecords {
+    items: std::sync::Mutex<Vec<LaunchRecord>>,
+}
+
+impl LaunchRecords {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<LaunchRecord>> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set (or replace, if the token is known) one launch's outcome, keeping
+    /// the most recent [`LAUNCH_RECORDS`]. Called by the session on spawn and
+    /// by the control thread when a launch first arrives (pending).
+    pub fn record(&self, token: &str, app: Option<u64>, pid: Option<u32>, error: Option<String>) {
+        let mut v = self.lock();
+        v.retain(|r| r.token != token);
+        v.push(LaunchRecord { token: token.to_string(), app, pid, error });
+        let keep = v.len().saturating_sub(LAUNCH_RECORDS);
+        v.drain(..keep);
+    }
+
+    /// The stored launch for `token`, or `None` when this desktop never saw it
+    /// (an old desktop, or a token it has not applied yet).
+    pub fn lookup(&self, token: &str) -> Option<LaunchRecord> {
+        self.lock().iter().find(|r| r.token == token).cloned()
+    }
+}
+
 impl SessionCore {
+    /// Use a shared launch-result list (the daemon installs one the control
+    /// thread also reads). Without it the session keeps a private list, which
+    /// is all an in-process session needs.
+    pub fn set_launch_records(&mut self, records: std::sync::Arc<LaunchRecords>) {
+        self.launch_records = records;
+    }
+
+    /// The shared launch-result list (the daemon's, shared with its control
+    /// thread). Read by tests and by the daemon to answer `LaunchResult`.
+    pub fn launch_records(&self) -> &std::sync::Arc<LaunchRecords> {
+        &self.launch_records
+    }
+    ///
     /// Create a new session for a terminal of size `w` × `h` cells.
     ///
     /// The work area is set to exclude the single-row menubar at the top and
@@ -891,6 +980,7 @@ impl SessionCore {
             pending_clipboard: None,
             titles: Vec::new(),
             app_keys: HashMap::new(),
+            window_tokens: HashMap::new(),
             user_renamed: std::collections::HashSet::new(),
             claude_renames: HashMap::new(),
             auto_answers: HashMap::new(),
@@ -953,6 +1043,7 @@ impl SessionCore {
             replace_owed: false,
             lost: None,
             launch_queue: LaunchQueue::default(),
+            launch_records: std::sync::Arc::new(LaunchRecords::new()),
             replace_attempted: false,
         };
         core.generate_role_icons();
@@ -1868,10 +1959,11 @@ impl SessionCore {
                     .map(|(_, t)| t.clone())
                     .unwrap_or_default();
                 let app_key = self.app_keys.get(&w.id).cloned().unwrap_or_default();
+                let token = self.window_tokens.get(&w.id).cloned();
                 let user_renamed = self.user_renamed.contains(&w.id);
                 let maximized = w.state == crate::window::WindowState::Maximized;
                 let answers_unmatched = self.auto_unmatched.get(&w.id).cloned().unwrap_or_default();
-                let meta = WinMeta { rect: w.rect, title, z: w.z, minimized: w.minimized, app_key, user_renamed, maximized, answers_unmatched };
+                let meta = WinMeta { rect: w.rect, title, z: w.z, minimized: w.minimized, app_key, user_renamed, maximized, answers_unmatched, token };
                 let bytes = serde_json::to_vec(&meta).unwrap_or_default();
                 if self.last_meta.get(&w.id) != Some(&bytes) {
                     updates.push((*aid, w.id, bytes));
@@ -2202,6 +2294,9 @@ impl SessionCore {
             if meta.user_renamed {
                 self.user_renamed.insert(id);
             }
+            if let Some(t) = meta.token.clone() {
+                self.window_tokens.insert(id, t);
+            }
             self.contents.insert(id, WinContent::App(aid));
             self.titles.push((id, meta.title));
             self.last_meta.insert(id, bytes);
@@ -2230,6 +2325,7 @@ impl SessionCore {
         self.contents.clear();
         self.titles.clear();
         self.app_keys.clear();
+        self.window_tokens.clear();
         self.last_meta.clear();
     }
 
@@ -2782,12 +2878,12 @@ or a remote-side error — its authorized_keys was left untouched)",
             crate::dbg_log(&format!("apply {}", msg.log_form()));
         }
         match msg {
-            ClientMsg::Launch { name, command, args, cwd, maximized, answers, answer_timeout } => {
+            ClientMsg::Launch { name, command, args, cwd, maximized, answers, answer_timeout, token } => {
                 // The `tuiui launch` escape hatch (CLI / assistant / dock pins).
                 // A bare launch of a catalog-flagged CLI tool would open a window
                 // that prints usage and instantly dies, so give it the same
                 // help-then-shell wrapper as the launcher menu. Explicit args mean
-                // an intentional invocation (`tuiui launch gum choose a b`) —
+                // an intentional invocation (`tuiui launch gum choose a b`) --
                 // run those as given.
                 let (command, args) = if args.is_empty()
                     && (crate::catalog::is_cli(&command) || crate::catalog::is_cli(&name))
@@ -2797,8 +2893,18 @@ or a remote-side error — its authorized_keys was left untouched)",
                     (command, args)
                 };
                 let cwd = cwd.map(std::path::PathBuf::from);
-                self.open_app(Launch { name, command, args, cwd, maximized, answers, answer_timeout });
+                // Remember the token as pending now (before the app server may
+                // be busy), so the control thread can answer `waiting` and the
+                // `tuiui launch` caller does not mistake "not answered yet" for
+                // an old desktop.
+                if let Some(t) = &token {
+                    self.launch_records.record(t, None, None, None);
+                }
+                self.open_app(Launch { name, command, args, cwd, maximized, answers, answer_timeout, token });
             }
+            // A token question from `tuiui launch`. The control thread answers
+            // it from the shared records; it never reaches a window here.
+            ClientMsg::LaunchResult { .. } => {}
             ClientMsg::MouseDown(p) => {
                 self.cursor = p;
                 self.handle_mouse(MouseKind::Down, p);
@@ -4252,7 +4358,7 @@ or a remote-side error — its authorized_keys was left untouched)",
     /// Spawn a new PTY-backed window, starting the child in `cwd` (or the user's
     /// home when `None`).
     fn launch_in(&mut self, name: String, command: String, args: Vec<String>, cwd: Option<std::path::PathBuf>, maximized: bool) {
-        self.open_app(Launch { name, command, args, cwd, maximized, answers: Vec::new(), answer_timeout: 0 });
+        self.open_app(Launch { name, command, args, cwd, maximized, answers: Vec::new(), answer_timeout: 0, token: None });
     }
 
     /// Open an app window, or keep the launch while no app server can take it.
@@ -4263,7 +4369,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.launch_queue.push(Waiting::App(launch));
             return;
         }
-        let Launch { name, command, args, cwd, maximized, answers, answer_timeout } = launch;
+        let Launch { name, command, args, cwd, maximized, answers, answer_timeout, token } = launch;
         crate::dbg_log(&format!("launch {} cmd={}", name, command));
         // Cascade new windows with a generous offset so each one is clearly
         // visible (not buried under the previous window), clamped so the whole
@@ -4286,6 +4392,14 @@ or a remote-side error — its authorized_keys was left untouched)",
         let content = self.wm.get(id).unwrap().content_rect();
         match self.apphost.spawn(&command, &args, cwd.as_deref(), content.w.max(1), content.h.max(1)) {
             Ok(app_id) => {
+                if let Some(t) = &token {
+                    // Keep the token with the window (its WinMeta) and answer
+                    // LaunchResult with the app that now exists. It may exit at
+                    // any moment after this; the number/pid are still correct.
+                    self.window_tokens.insert(id, t.clone());
+                    let pid = self.apphost.pid(app_id);
+                    self.launch_records.record(t, Some(app_id.0), pid, None);
+                }
                 self.app_keys.insert(id, name.clone());
                 self.contents.insert(id, WinContent::App(app_id));
                 self.titles.push((id, name));
@@ -4308,6 +4422,9 @@ or a remote-side error — its authorized_keys was left untouched)",
             }
             Err(e) => {
                 crate::dbg_log(&format!("launch {name}: failed: {e}"));
+                if let Some(t) = &token {
+                    self.launch_records.record(t, None, None, Some(e.to_string()));
+                }
                 self.launch_queue.note_failed(&name);
                 self.wm.close(id);
             }
@@ -4944,6 +5061,7 @@ or a remote-side error — its authorized_keys was left untouched)",
         self.remote_fms.remove(&id);
         self.titles.retain(|(i, _)| *i != id);
         self.app_keys.remove(&id);
+        self.window_tokens.remove(&id);
         self.user_renamed.remove(&id);
         self.claude_renames.remove(&id);
         // Drop this window's `--answer` state. The pump only revisits windows
@@ -5722,6 +5840,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                         maximized: la.maximized,
                         answers: la.answers.clone(),
                         answer_timeout: la.answer_timeout,
+                        token: None,
                     };
                     // Quiet: the seat is logged by name below; the `apply`
                     // dump would additionally print args and `--answer` rules
@@ -6631,6 +6750,7 @@ mod tests {
             maximized: false,
             answers: Vec::new(),
             answer_timeout: 0,
+            token: None,
         });
         assert_eq!(core.host_app_count(), 1);
         // The row in Settings, Updates: one Enter closed every app before.
@@ -8177,6 +8297,7 @@ mod tests {
             user_renamed: false,
             maximized: false,
             answers_unmatched: vec!["Proceed? Yes".into()],
+            token: None,
         };
         fake.meta.insert(id, serde_json::to_vec(&meta).unwrap());
 
@@ -8289,6 +8410,7 @@ mod tests {
             maximized: false,
             answers: vec![],
             answer_timeout: 0,
+            token: None,
         });
         assert_eq!(core.window_count(), 2, "precondition: Settings + one app window");
 
@@ -8391,6 +8513,7 @@ mod tests {
             maximized: false,
             answers: vec![],
             answer_timeout: 0,
+            token: None,
         }
     }
 

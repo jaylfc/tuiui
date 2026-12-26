@@ -311,6 +311,7 @@ fn an_idle_attached_desktop_sends_few_frames_and_no_stale_picture() {
         maximized: false,
         answers: vec![],
         answer_timeout: 0,
+        token: None,
     });
     c.wait_for("echo");
     c.frames(Duration::from_secs(2));
@@ -370,6 +371,7 @@ fn key_to_picture(tag: &str, keys: usize, by_command: bool) -> Vec<f64> {
         maximized: false,
         answers: vec![],
         answer_timeout: 0,
+        token: None,
     });
     c.wait_for("echo");
     c.frames(Duration::from_secs(1));

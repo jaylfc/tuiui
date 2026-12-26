@@ -378,6 +378,120 @@ struct Launched {
 /// Open an app window in the running desktop and wait until it can be addressed
 /// by its launch name. Shared by `launch` and the saved seats, so it never exits
 /// the process; the error is the whole line to print.
+/// A token `tuiui launch` puts on its `Launch` so the desktop can say which app
+/// it opened even when the program exits at once. Random enough per launch: the
+/// nanosecond clock, the process id and a counter, hex-encoded. No dependency,
+/// and the desktop only ever matches this exact string back to the launch it
+/// stored.
+fn launch_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos ^ ((std::process::id() as u64) << 32) ^ (seq.wrapping_mul(0x9E3779B97F4A7C15));
+    format!("{mixed:016x}")
+}
+
+/// One answer to a `LaunchResult` token question.
+#[derive(Clone)]
+enum LaunchAnswer {
+    /// The desktop opened this app (it may already have exited: a fast program).
+    App { app: u64, pid: Option<u32> },
+    /// The desktop could not spawn it (no such program, bad cwd, ...).
+    Error(String),
+    /// The desktop has the launch but has not opened it in an app server yet.
+    Waiting,
+}
+
+/// What one `LaunchResult` probe found.
+enum Probe {
+    /// A real answer: the app, the spawn error, or still waiting.
+    Answered(LaunchAnswer),
+    /// The desktop closed the connection without an answer: it predates this
+    /// feature (it rejects the unknown line) and today's diff must be used.
+    Closed,
+    /// The connection is still open but nothing came back yet: a new desktop
+    /// that is slow (loaded machine), so keep waiting.
+    Pending,
+}
+
+/// Ask the running desktop about one launch token, on its own control connection.
+/// `Answered(_)` is a real answer; `Closed` means the desktop does not know the
+/// request (it is older than this and closed the connection); `Pending` means it
+/// has not answered yet and is still there. Only `Closed` triggers the old
+/// before/after diff, so a slow-but-new desktop is never mistaken for an old one
+/// (which used to report another launch's app under load).
+fn probe_launch_result(token: &str) -> std::io::Result<Probe> {
+    let mut s = UnixStream::connect(tuiui::protocol::daemon_ctl_path())?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(1200)));
+    let mut buf = serde_json::to_vec(&tuiui::session::ClientMsg::LaunchResult { token: token.to_string() })
+        .map_err(std::io::Error::other)?;
+    buf.push(b'\n');
+    s.write_all(&buf)?;
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut line = String::new();
+    use std::io::Read;
+    match s.read_to_string(&mut line) {
+        // Nothing at all and the peer is gone: it does not know the request.
+        Ok(0) => return Ok(Probe::Closed),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+            return Ok(Probe::Pending);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Probe::Closed),
+        Err(e) => return Err(e),
+    }
+    let v: serde_json::Value = serde_json::from_str(line.trim()).map_err(std::io::Error::other)?;
+    let answer = if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+        LaunchAnswer::Error(e.to_string())
+    } else if v.get("waiting").and_then(|w| w.as_bool()).unwrap_or(false) {
+        LaunchAnswer::Waiting
+    } else if let Some(app) = v.get("app").and_then(|a| a.as_u64()) {
+        let pid = v.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32);
+        LaunchAnswer::App { app, pid }
+    } else {
+        // An answer with neither error, waiting nor app: treat as still working.
+        LaunchAnswer::Waiting
+    };
+    Ok(Probe::Answered(answer))
+}
+
+/// Wait until the window the launch opened carries its launch name in the app
+/// host, so a script can `launch --name x` and then `send x` straight away.
+/// A program that exited before it could be named needs no name: return at once.
+/// Bounded so a stuck window still answers.
+fn await_named(app: u64, name: &str) -> bool {
+    let named = |apps: &[tuiui::apphost::AppListEntry]| {
+        apps.iter()
+            .any(|a| a.app == app && tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut have = query_app_list().map(|l| named(&l.apps)).unwrap_or(false);
+    while !have && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        // Gone (exited, or the app server is being replaced): there is no name
+        // left to wait for, and the launch itself still succeeded.
+        match query_app_list() {
+            Ok(l) => {
+                match l.apps.iter().find(|a| a.app == app) {
+                    None => return false,
+                    Some(a) if !a.alive => return false,
+                    Some(_) => {}
+                }
+                have = named(&l.apps);
+            }
+            // App server gone: the desktop will open it in the next one; the
+            // number is still the answer.
+            Err(_) => return false,
+        }
+    }
+    have
+}
+
 fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     use tuiui::session::ClientMsg;
     let base = la.command.rsplit('/').next().unwrap_or(&la.command).to_string();
@@ -411,7 +525,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     };
-    let mut away = before.is_none();
+    let away = before.is_none();
     let before = before.unwrap_or_default();
     // A given name is the app's address, so two running apps never share one.
     if la.name.is_some() {
@@ -422,13 +536,71 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     let known: std::collections::HashMap<u64, Option<u32>> = before.iter().map(|a| (a.app, a.pid)).collect();
     let cwd = la.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
     tuiui::dbg_log(&format!("launch: name={name} cmd={command} cwd={cwd:?} max={}", la.maximized));
-    let msg = ClientMsg::Launch { name: name.clone(), command: command.clone(), args, cwd, maximized: la.maximized, answers: la.answers.clone(), answer_timeout: la.answer_timeout };
+    // A token tells the desktop which app this launch opened, so it does not
+    // have to diff the app list: a program that exits at once is still named,
+    // and two launches at once never report each other.
+    let token = launch_token();
+    let msg = ClientMsg::Launch {
+        name: name.clone(),
+        command: command.clone(),
+        args,
+        cwd,
+        maximized: la.maximized,
+        answers: la.answers.clone(),
+        answer_timeout: la.answer_timeout,
+        token: Some(token.clone()),
+    };
     if !send_control(&msg).map_err(|e| format!("tuiui: {e}"))? {
         return Err(NO_DAEMON.into());
     }
-    // The daemon spawns asynchronously: poll the apphost for the new app.
-    let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
+    // Ask the desktop for the result. Wait for it for as long as this launch may
+    // take: a new desktop that is slow to answer (loaded machine) is not an old
+    // desktop, and only a desktop that CLOSES the connection without answering
+    // (it predates this feature) falls back to today's before/after diff. Falling
+    // back on a short silence used to let a slow desktop answer with another
+    // launch's app, so two launches at once could report each other.
     let limit = if away { 10 } else { 5 };
+    let deadline = std::time::Instant::now() + Duration::from_secs(limit);
+    loop {
+        match probe_launch_result(&token).map_err(|e| format!("tuiui launch: {e}"))? {
+            Probe::Answered(LaunchAnswer::App { app, pid }) => {
+                // The app number is the desktop's, not a diff. Wait for the name
+                // (so `launch --name x` then `send x` works) unless the app
+                // already exited, in which case there is no name to wait for.
+                await_named(app, &name);
+                return Ok(Launched { app, pid, name });
+            }
+            Probe::Answered(LaunchAnswer::Error(e)) => return Err(e),
+            // Still working (waiting for an app server, or slow): keep waiting.
+            Probe::Answered(LaunchAnswer::Waiting) | Probe::Pending => {}
+            Probe::Closed => {
+                // The desktop does not know the request: today's behaviour.
+                return launch_old_diff(&name, &command, &known, away, limit);
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            // Never answered in the launch's own limit. If the desktop stayed
+            // open and silent the whole time it may be older than this (it does
+            // not answer the token question); today's diff is the fallback. A
+            // new desktop that answered late is already handled above, so this
+            // only runs when it gave nothing at all.
+            return launch_old_diff(&name, &command, &known, away, limit);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Today's before/after diff, used when the desktop does not answer a launch
+/// token (it predates this feature). Kept as it was: the same limits and the
+/// same race under simultaneous launches.
+fn launch_old_diff(
+    name: &str,
+    command: &str,
+    known: &std::collections::HashMap<u64, Option<u32>>,
+    away: bool,
+    limit: u64,
+) -> Result<Launched, String> {
+    let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
     let deadline = std::time::Instant::now() + Duration::from_secs(limit);
     let named = |a: &tuiui::apphost::AppListEntry| {
         tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name)
@@ -436,10 +608,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     loop {
         let now = match query_app_list() {
             Ok(l) => l.apps,
-            // The app server ended or is being replaced: the desktop opens the
-            // app in the next one.
             Err(e) => {
-                away = true;
                 if std::time::Instant::now() >= deadline {
                     return Err(format!("{e}\ntuiui launch: the app opens as soon as the app server is back; do not launch it again"));
                 }
@@ -447,22 +616,14 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
                 continue;
             }
         };
-        // Prefer a new app running our command; the daemon may wrap a catalog
-        // CLI tool in a shell, so a single new app of any command is ours too.
-        // The next app server counts its apps from 1 again.
         let is_new = |a: &tuiui::apphost::AppListEntry| known.get(&a.app).is_none_or(|pid| away && *pid != a.pid);
         let fresh: Vec<_> = now.iter().filter(|a| is_new(a)).collect();
-        // It also opens the saved seats again, so there only the name tells.
         let found = if away {
             fresh.iter().find(|a| named(a))
         } else {
             fresh.iter().find(|a| same_cmd(&a.cmd)).or(if fresh.len() == 1 { fresh.first() } else { None })
         };
         if let Some(app) = found {
-            // The window meta (and so the launch name app targets use) reaches
-            // the apphost just after the spawn. Return only once it has, so a
-            // script can `launch --name x` and then `send x` straight away.
-            // Not the label: the app may have changed its title already.
             let id = app.app;
             let is_named = |apps: &[tuiui::apphost::AppListEntry]| apps.iter().any(|a| a.app == id && named(a));
             let meta_deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -474,7 +635,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             if !have {
                 tuiui::dbg_log(&format!("launch: app {id} not yet named {name:?} after 3s"));
             }
-            return Ok(Launched { app: id, pid: app.pid, name });
+            return Ok(Launched { app: id, pid: app.pid, name: name.to_string() });
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!("tuiui launch: no new app appeared within {limit}s (is the command valid? If the app server is just being replaced, the app still opens)"));
@@ -1641,6 +1802,10 @@ fn ps_watch() -> std::io::Result<()> {
 
     let put = |e: &Event| put_line(&serde_json::to_string(e).map_err(std::io::Error::other)?);
     let mut list = query_app_list().map_err(list_error)?;
+    // `ps --watch` watches live apps: an app that exited and is only kept in
+    // the apphost's recent list (for the static `ps`) is not a row here, or a
+    // stopped app would reappear as an "app" instead of a "gone".
+    list.apps.retain(|a| a.alive);
     let server = list.server;
     let dir = socket_dir();
     put(&Event::Hello { proto: list.proto, mode: "poll", instance: &dir, server })?;
@@ -1689,7 +1854,11 @@ fn ps_watch() -> std::io::Result<()> {
             std::thread::sleep(EVERY);
             let runs = || server.pid.and_then(tuiui::procs::proc).is_some_and(|p| Some(p.started) == server.started && !p.zombie);
             match query_app_list() {
-                Ok(l) if l.server == server => break l,
+                Ok(l) if l.server == server => {
+                    let mut l = l;
+                    l.apps.retain(|a| a.alive);
+                    break l;
+                }
                 // Another app server answers: the apps of ours are gone.
                 Ok(_) => {}
                 // It is only slow, or its socket is being put back.

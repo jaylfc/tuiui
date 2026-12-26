@@ -22,6 +22,19 @@ const REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// it without limit; `AppId`s never repeat within one apphost's lifetime, so a
 /// dropped entry only affects an app that exited long before a late connection.
 const EXIT_MEMORY_CAP: usize = 256;
+/// How many exited apps `ps` keeps and how long, in seconds. Enough for a
+/// script to look right after a launch, small enough that a busy desktop
+/// cannot grow it without bound.
+const RECENT_CAP: usize = 128;
+const RECENT_AGE_SECS: u64 = 300;
+
+/// An app that exited and was reaped, kept so `ps` can still show it (dead).
+/// Only the fields `ps` displays; the live maps are untouched.
+#[derive(Debug, Clone)]
+struct RecentApp {
+    entry: crate::apphost::proto::AppListEntry,
+    exited: std::time::Instant,
+}
 
 /// Owns the live [`AppInstance`] map plus an opaque per-app metadata blob.
 ///
@@ -61,11 +74,18 @@ pub struct LocalAppHost {
     /// How often a connection thread looked at the apps.
     #[cfg(test)]
     pub(crate) looks: u64,
+    /// Apps that exited and were reaped, kept for a while so `ps` still shows
+    /// them (with `alive: false` and their stored window metadata) instead of
+    /// vanishing the moment the child dies. Bounded by count and by age: a
+    /// long-running desktop cannot grow it. This is a separate list from
+    /// `apps`, so the live set and every "is it still hosted" check is
+    /// unchanged; only the `ListApps` reply appends these.
+    recent: VecDeque<RecentApp>,
 }
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), settle: super::server::SETTLE, #[cfg(test)] looks: 0 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), settle: super::server::SETTLE, recent: VecDeque::new(), #[cfg(test)] looks: 0 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
@@ -162,6 +182,60 @@ impl LocalAppHost {
     /// The app's emulator cursor, if visible.
     pub fn cursor(&self, id: AppId) -> Option<(u16, u16)> {
         self.apps.get(&id).and_then(|a| a.cursor())
+    }
+
+    /// The `AppListEntry` ps shows for an app, built from the live maps (or the
+    /// retained snapshot with `alive: false`). Shared by the `ListApps` reply
+    /// and by the snapshot taken when an app is reaped, so the two cannot
+    /// drift apart.
+    fn entry_for(&self, id: AppId, alive: bool) -> Option<crate::apphost::proto::AppListEntry> {
+        let (cmd, args) = self.launch_cmd(id)?;
+        let (cols, rows) = self.dims(id).unwrap_or((0, 0));
+        let age_secs = self.spawn_time(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        Some(crate::apphost::proto::AppListEntry {
+            app: id.0,
+            cmd: cmd.to_string(),
+            args: args.to_vec(),
+            pid: self.pid(id),
+            cols,
+            rows,
+            age_secs,
+            alive,
+            meta: self.meta(id).unwrap_or_default(),
+            title: self.title(id),
+            cwd: self.cwd(id).map(str::to_string),
+        })
+    }
+
+    /// Remember an app that exited, so `ps` can still show it (dead) for a
+    /// while. Drops the oldest past the cap/age first. Called before the live
+    /// maps are cleared, with the app's last metadata still intact.
+    fn remember_recent(&mut self, id: AppId) {
+        let Some(entry) = self.entry_for(id, false) else { return };
+        // Replace a stale snapshot of the same app (reaped twice) instead of
+        // growing the list.
+        self.recent.retain(|r| r.entry.app != id.0);
+        self.recent.push_back(RecentApp { entry, exited: std::time::Instant::now() });
+        self.prune_recent();
+    }
+
+    fn prune_recent(&mut self) {
+        while let Some(front) = self.recent.front() {
+            let expired = front.exited.elapsed().as_secs() > RECENT_AGE_SECS;
+            let too_many = self.recent.len() > RECENT_CAP;
+            if expired || too_many {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The retained (exited) apps for the `ListApps` reply, oldest first, each
+    /// marked `alive: false`. The live set is separate; the reply merges the
+    /// two and skips any app that is live again.
+    pub fn recent_entries(&self) -> Vec<crate::apphost::proto::AppListEntry> {
+        self.recent.iter().map(|r| r.entry.clone()).collect()
     }
 }
 
@@ -325,6 +399,10 @@ impl AppHost for LocalAppHost {
     }
 
     fn remove(&mut self, id: AppId) {
+        // Remember it for `ps` BEFORE dropping the live maps and metadata: the
+        // snapshot keeps the window metadata (group / launch name) so `ps`
+        // still names an app that exited at once. Bounded by count and age.
+        self.remember_recent(id);
         // Capture the exit code BEFORE dropping the instance: the app may have
         // exited by itself (the code is remembered so a connection that reaps
         // it second still reports it). A deliberate stop captured nothing, so

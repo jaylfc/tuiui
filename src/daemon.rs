@@ -62,6 +62,9 @@ pub fn run() -> std::io::Result<()> {
     let attached = Arc::new(AtomicBool::new(false));
     // Wakes the loop of an attached desktop when something happens.
     let wakers = Wakers::default();
+    // The launch-result records the session writes and the control thread
+    // answers `LaunchResult` from. One shared, locked list of the last 64.
+    let launch_records = Arc::new(crate::session::LaunchRecords::new());
     let ctl_listener = RebindListener::bind(&ctl_path, "daemon control").ok();
     if let Some(ctl_listener) = ctl_listener.clone() {
         ctl_listener.watch();
@@ -69,7 +72,8 @@ pub fn run() -> std::io::Result<()> {
         let queue = Arc::clone(&ctl_queue);
         let attached = Arc::clone(&attached);
         let wakers = wakers.clone();
-        std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached, wakers));
+        let ctl_records = Arc::clone(&launch_records);
+        std::thread::spawn(move || serve_control(&ctl_listener, ctl_flag, queue, attached, wakers, ctl_records));
     }
 
     // An update may have changed what `service install` writes. The service only
@@ -106,6 +110,7 @@ pub fn run() -> std::io::Result<()> {
     let Some((apphost, replaced_at_startup)) = started? else { return Ok(()) };
     crate::comeback::runs_again(&dir);
     let mut core = SessionCore::with_apphost(w, h, cfg.clone(), Box::new(apphost));
+    core.set_launch_records(std::sync::Arc::clone(&launch_records));
     core.wake_on_change(wakers.clone());
     // tsk-b7wpsh review 13436 item B: the first replacement can also happen in
     // `ensure_apphost()` above. Record it so a replacement that STILL reports
@@ -138,6 +143,7 @@ pub fn run() -> std::io::Result<()> {
                 maximized: false,
                 answers: vec![],
                 answer_timeout: 0,
+                token: None,
             });
         }
     } else {
@@ -881,10 +887,22 @@ fn apply_ctl(ctl: &Arc<AtomicU8>, queue: &CtlQueue, core: &mut SessionCore) -> b
     }
 }
 
+/// JSON-encode a string for a one-line answer (escaped, quoted).
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
 /// Accept control connections for the daemon's lifetime, flipping the shared flag
 /// on `Shutdown` / `Reload`. Each connection is one short-lived message from the
 /// `tuiui kill` / `tuiui reload` CLI.
-fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue, attached: Arc<AtomicBool>, wakers: Wakers) {
+fn serve_control(
+    listener: &RebindListener,
+    ctl: Arc<AtomicU8>,
+    queue: CtlQueue,
+    attached: Arc<AtomicBool>,
+    wakers: Wakers,
+    launch_records: Arc<crate::session::LaunchRecords>,
+) {
     while let Some(stream) = listener.accept(|| true) {
         if !crate::peercred::check_or_log(&stream, "daemon control") {
             continue;
@@ -916,6 +934,28 @@ fn serve_control(listener: &RebindListener, ctl: Arc<AtomicU8>, queue: CtlQueue,
                     queue.lock().unwrap_or_else(|e| e.into_inner()).push(ClientMsg::StopRefused(said));
                 }
                 Ok(ClientMsg::Reload) => ctl.store(CTL_RELOAD, Ordering::SeqCst),
+                // Answer a `tuiui launch` token question from the shared records
+                // the session wrote: the app/pid, the spawn error, or `waiting`
+                // while it still works for an app server. One JSON line, and the
+                // connection is closed after it so the caller sees the answer.
+                Ok(ClientMsg::LaunchResult { token }) => {
+                    let reply = match launch_records.lookup(&token) {
+                        None => format!("{{\"token\":{},\"waiting\":true}}\n", json_string(&token)),
+                        Some(r) => match &r.error {
+                            Some(e) => format!("{{\"token\":{},\"error\":{}}}\n", json_string(&r.token), json_string(e)),
+                            None => match r.app {
+                                Some(app) => format!(
+                                    "{{\"token\":{},\"app\":{},\"pid\":{}}}\n",
+                                    json_string(&r.token),
+                                    app,
+                                    r.pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into())
+                                ),
+                                None => format!("{{\"token\":{},\"waiting\":true}}\n", json_string(&r.token)),
+                            },
+                        },
+                    };
+                    let _ = r.get_mut().write_all(reply.as_bytes());
+                }
                 // Any other message (e.g. `tuiui launch/tile/theme/msg` from the
                 // CLI or the desktop assistant) queues for the render loop.
                 Ok(msg) => {
@@ -1015,7 +1055,8 @@ mod tests {
         let waiter = wakers.register();
         {
             let (listener, ctl, queue) = (listener.clone(), ctl.clone(), queue.clone());
-            std::thread::spawn(move || serve_control(&listener, ctl, queue, Default::default(), wakers));
+            let records = std::sync::Arc::new(crate::session::LaunchRecords::new());
+            std::thread::spawn(move || serve_control(&listener, ctl, queue, Default::default(), wakers, records));
         }
         let send = |msg: &ClientMsg| {
             let mut line = serde_json::to_vec(msg).unwrap();

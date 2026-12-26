@@ -6,6 +6,9 @@ carry user-visible feature work and the occasional breaking config change.
 
 ## [Unreleased]
 
+### Fixed
+- `tuiui launch` answers at once and correctly for a program that ends right away; it needs `tuiui reload`, apps keep running; rollback: reinstall the previous version.
+
 ### Breaking
 - **A remote desktop shows no pictures any more if mosh is on both machines.** The machine switcher now uses mosh there (see Added), and mosh does not pass pictures on. Agent and port forwarding from your ssh configuration do not work over mosh either. To get them back, open **host name ▾ → Systems**, click the **⚙** next to the machine and choose **Always use ssh** (or add `ssh_only = true` to it in `~/.config/tuiui/systems.toml`, then run `tuiui reload`).
 - **A `tuiui` from before this version can no longer stop a running desktop.** Its `kill` sends the stop, but the desktop and the app server stay, and that older copy still reports success. So does any program that writes `"Shutdown"` to a tuiui socket itself.
@@ -70,6 +73,7 @@ carry user-visible feature work and the occasional breaking config change.
 - **Eight apps left the store because they cannot be installed any more** without root or on a current system, or are no longer kept up: Plandex, cointop, csol, ID-Spoofer, grv, Productivity Timer, WireGuard Monitor and CatenaVetus. A copy you have installed stays and still runs; start it from a terminal.
 
 ### Fixed
+- **`tuiui launch` answers at once and correctly for a program that ends right away.** Why: it found the new app by diffing the app list before and after, so a program like `true` was gone before it looked and it reported `no new app appeared within 5s` (and two launches at once could report each other). Now `launch` gives the desktop a token and asks it which app it opened; the desktop answers with the app number and pid even when the program already exited, and the wait for the name ends when the app has exited. `tuiui launch --json` prints `{"app":N,...}` and exits 0. A desktop older than this still uses the old before/after diff. **Upgrade:** `tuiui reload` (apps keep running). **Rollback:** reinstall the previous version.
 - **A tool that takes tuiui for tmux and sends its server SIGUSR1 can no longer end the app server and your apps.** The signal is noted in the debug log and otherwise ignored. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps the running app server, so the old behaviour stays until then. **Rollback:** reinstall the previous version.
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
