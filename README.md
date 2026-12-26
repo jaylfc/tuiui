@@ -611,6 +611,11 @@ The client<->daemon wire protocol is documented in [`docs/protocol.md`](docs/pro
 - **Slice 6 — GUI/Wayland mode** (host real GUI apps; audio/video streaming to the client) — plus a parked idea: a fullscreen **browser PWA** of tuiui (multiple simultaneous frontends on one apphost).
 - **Slice 7 — Standalone "TUI-OS" app** (bundle a GPU terminal + tuiui into a fullscreen app).
 
+## Documentation gate
+
+tuiui runs a documentation gate (`scripts/check_doc_gate.py`, `.github/workflows/doc-gate.yml`): changing `src/`, the command line or settings (`src/clihelp.rs`, `src/config.rs`), the wire protocol (`src/protocol.rs`) or `install.sh` requires a matching doc update (`CHANGELOG.md`, `README.md` or `docs/protocol.md`) in the same PR. The rules live in `docs/doc-gate.toml`.
+The escape hatch is a `Docs-Reviewed: <why>` trailer on the commit that makes the change; it waives the rules tripped by the files that commit touches. Generated catalogue output from the update-catalog workflow never triggers the gate.
+
 ## Credits
 
 The app catalog is generated from [rothgar/awesome-tuis](https://github.com/rothgar/awesome-tuis) via `scripts/gen_catalog.py`. tuiui stands on the shoulders of `alacritty_terminal`, `crossterm`, and `portable-pty`.
