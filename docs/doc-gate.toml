@@ -1,0 +1,90 @@
+# Documentation-drift gate configuration.
+#
+# Read by scripts/check_doc_gate.py. Rules are data: add more [[rules]]
+# entries here to cover new feature areas without touching the script.
+#
+# Two trigger modes:
+#   when_changed  -- fires on structural add/delete by default; set
+#                    `on_modify = true` to also count plain modifications.
+#   require_doc   -- any changed file matching these globs satisfies the rule.
+#
+# Test paths (test_*.py, *.test.*, *.spec.*, __tests__/) are never structural
+# and are always excluded from triggering.
+#
+# The Docs-Reviewed: trailer is an explicit escape hatch scoped to the commit
+# that carries it: the gate prints which commit used it, who authored it and
+# which files that commit touched, then waives the rules tripped by THOSE
+# files for THAT commit only. Files changed by other commits in the PR stay
+# gated. `Docs-Reviewed: [rule, rule] <why>` narrows the waiver to the named
+# rules (the `name` fields below); an unknown name waives nothing.
+
+[gate]
+trailer = "Docs-Reviewed:"
+
+[invariants]
+# Globs are expanded against the working tree, so new doc pages are scanned
+# without a config edit. Every entry here must EXIST: Layer A0 of
+# scripts/check_doc_gate.py resolves each one before any check runs and exits
+# non-zero naming it, because a scan target that has been renamed away measures
+# nothing while still reading "doc-gate: clean".
+referenced_paths_scan = [
+    "README.md",
+    "CHANGELOG.md",
+    "docs/tmux.md",
+    "agent/README.md",
+]
+# Deliberate tombstones: docs that explain a file was REMOVED must be able to
+# name it without failing the gate forever.
+ignore_tokens = []
+# Generated files the update-catalog workflow produces must never trigger or
+# satisfy a doc-gate rule: they are bot-committed catalogue output, not a
+# person's feature change. Read .github/workflows/update-catalog.yml and list
+# exactly the paths it writes.
+ignore_paths = ["assets/catalog.json"]
+
+[[invariants.required_sections]]
+doc = "docs/protocol.md"
+headings = [
+    "1. Processes and sockets",
+    "2. Framing",
+    "3. Handshake",
+    "13. Scripting tuiui",
+]
+
+# User-visible behaviour needs a changelog line.
+#
+# Every non-test change under src/ requires a CHANGELOG.md line in the same PR.
+# Prefer a changelog.d fragment if the repo adopts one; here tuiui keeps a
+# single CHANGELOG.md under [Unreleased], so edit that.
+[[rules]]
+name = "user-visible-changelog"
+on_modify = true
+when_changed = ["src/**"]
+require_doc = ["CHANGELOG.md"]
+hint = "user-visible behaviour changed under src/; add a CHANGELOG.md line (or a Docs-Reviewed trailer explaining why not)"
+
+# The command line (src/clihelp.rs) and the settings (src/config.rs) are
+# documented in README.md (Scripting and Configuration). Changing either must
+# be reflected there.
+[[rules]]
+name = "command-line-and-settings"
+on_modify = true
+when_changed = ["src/clihelp.rs", "src/config.rs"]
+require_doc = ["README.md"]
+hint = "the command line or the settings changed; update README.md (or a Docs-Reviewed trailer explaining why not)"
+
+# The wire protocol (src/protocol.rs) is documented in docs/protocol.md.
+[[rules]]
+name = "wire-protocol"
+on_modify = true
+when_changed = ["src/protocol.rs"]
+require_doc = ["docs/protocol.md"]
+hint = "the wire protocol changed; update docs/protocol.md (or a Docs-Reviewed trailer explaining why not)"
+
+# The installer (install.sh) is documented in README.md (Install).
+[[rules]]
+name = "installer"
+on_modify = true
+when_changed = ["install.sh"]
+require_doc = ["README.md"]
+hint = "the installer changed; update README.md (or a Docs-Reviewed trailer explaining why not)"

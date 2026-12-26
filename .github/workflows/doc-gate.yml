@@ -1,0 +1,33 @@
+# Documentation-drift gate: blocks a pull request that changes feature code
+# without a matching doc update (changelog, README, docs/protocol.md), unless
+# the commit carries a `Docs-Reviewed: <why>` trailer.
+#
+# Runs scripts/check_doc_gate.py: first its deterministic invariants layer,
+# then the path-to-doc rule engine against origin/main. Not a required check
+# yet; the lead flips that on after the merge.
+
+name: Doc gate
+
+on:
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  doc-gate:
+    name: doc-gate
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: diff-gate compares <base>...HEAD and needs origin/main.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Run invariants layer
+        run: python3 scripts/check_doc_gate.py invariants
+      - name: Run diff gate against origin/main
+        run: python3 scripts/check_doc_gate.py diff-gate --base origin/main
