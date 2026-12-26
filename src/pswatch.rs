@@ -140,6 +140,7 @@ mod tests {
             meta: vec![],
             title: Some("t".into()),
             cwd: None,
+            viewers: 0,
         };
         rows(&[e], |_| Seen { started: Some(7), ..Default::default() }).remove(0)
     }

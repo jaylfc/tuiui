@@ -507,6 +507,8 @@ mod tests {
                 cwd: None,
                 cols: 80,
                 rows: 24,
+                env: vec![],
+                tmux: None,
             },
             HostReq::Input { app: 1, bytes: vec![b'x'], req_id: 0 },
             HostReq::Resize { app: 1, cols: 80, rows: 24 },
@@ -523,6 +525,8 @@ mod tests {
                 cmd: None,
                 args: None,
                 cwd: None,
+                env: vec![],
+                tmux: None,
             },
         ];
         let mut allowed = Vec::new();
@@ -539,6 +543,7 @@ mod tests {
                 HostReq::Shutdown => "Shutdown",
                 HostReq::Watch { .. } => "Watch",
                 HostReq::ReadText { .. } => "ReadText",
+                HostReq::ReadCells { .. } => "ReadCells",
                 HostReq::Pictures { .. } => "Pictures",
                 HostReq::Respawn { .. } => "Respawn",
                 HostReq::ReplaceIfIdle { .. } => "ReplaceIfIdle",

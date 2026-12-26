@@ -405,6 +405,12 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
+            if let Some(watch) = &st.watch {
+                let mut host = lock(local);
+                for app in watch {
+                    host.remove_viewer(AppId(*app));
+                }
+            }
             return false;
         }
         // Drain commands. Each one holds the host lock only while it runs;
@@ -415,7 +421,15 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                 Ok(req) => req,
                 Err(mpsc::TryRecvError::Empty) => break,
                 // Frontend gone.
-                Err(mpsc::TryRecvError::Disconnected) => return st.watch.is_some_and(|w| w.is_empty()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(watch) = &st.watch {
+                        let mut host = lock(local);
+                        for app in watch {
+                            host.remove_viewer(AppId(*app));
+                        }
+                    }
+                    return st.watch.is_some_and(|w| w.is_empty());
+                }
             };
             let reply = match req {
                 HostReq::Shutdown if !crate::stopnote::allows_me(dir) => {
@@ -423,6 +437,12 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     None
                 }
                 HostReq::Shutdown => {
+                    if let Some(watch) = &st.watch {
+                        let mut host = lock(local);
+                        for app in watch {
+                            host.remove_viewer(AppId(*app));
+                        }
+                    }
                     shutdown.store(true, Ordering::SeqCst);
                     lock(local).wakers().wake_all();
                     return false;
@@ -438,12 +458,32 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
                     let _ = send(&mut writer, &evt);
                     if replaced {
                         // Exiting: no more frames to stream on this connection.
+                        if let Some(watch) = &st.watch {
+                            let mut host = lock(local);
+                            for app in watch {
+                                host.remove_viewer(AppId(*app));
+                            }
+                        }
                         return false;
                     }
                     None
                 }
                 HostReq::Watch { apps } => {
-                    st.watch = Some(apps.into_iter().collect());
+                    let new_set: HashSet<u64> = apps.into_iter().collect();
+                    // This connection stops watching its previous set (if any).
+                    if let Some(old) = st.watch.take() {
+                        let mut host = lock(local);
+                        for app in old {
+                            host.remove_viewer(AppId(app));
+                        }
+                    }
+                    st.watch = Some(new_set.clone());
+                    // This connection now watches the new set.
+                    let mut host = lock(local);
+                    for app in &new_set {
+                        host.add_viewer(AppId(*app));
+                    }
+                    drop(host);
                     // Stop tracking apps that are now filtered out.
                     let drop: Vec<AppId> = st.known.iter().copied().filter(|id| !st.watches(*id)).collect();
                     for id in drop {
@@ -567,9 +607,9 @@ fn input(host: &mut LocalAppHost, st: &mut ConnState, id: AppId, bytes: &[u8], r
 /// Apply one (non-Shutdown/Watch) request to the host; returns the reply, if any.
 fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
     match req {
-        HostReq::Spawn { req_id, cmd, args, cwd, cols, rows } => {
+        HostReq::Spawn { req_id, cmd, args, cwd, cols, rows, env, tmux } => {
             let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            Some(match host.spawn(&cmd, &args, cwd_path, cols, rows) {
+            Some(match host.spawn(&cmd, &args, cwd_path, cols, rows, Some(env), tmux) {
                 Ok(id) => HostEvt::Spawned { req_id, app: id.0, pid: host.pid(id) },
                 Err(e) => HostEvt::SpawnFailed { req_id, error: e.to_string() },
             })
@@ -590,9 +630,9 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
             host.kill(AppId(app));
             None
         }
-        HostReq::Respawn { req_id, app, cmd, args, cwd } => {
+        HostReq::Respawn { req_id, app, cmd, args, cwd, env, tmux } => {
             let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            Some(match host.respawn(AppId(app), cmd.as_deref(), args.as_deref(), cwd_path) {
+            Some(match host.respawn(AppId(app), cmd.as_deref(), args.as_deref(), cwd_path, Some(env), tmux) {
                 Ok(pid) => HostEvt::Respawned { req_id, app, pid },
                 Err(e) => HostEvt::SpawnFailed { req_id, error: e.to_string() },
             })
@@ -601,6 +641,11 @@ fn handle_req(host: &mut LocalAppHost, req: HostReq) -> Option<HostEvt> {
             let count = count.min(MAX_READ_LINES);
             let (lines, total) = host.read_text(AppId(app), from, count).unwrap_or_default();
             Some(HostEvt::Text { req_id, app, lines, total })
+        }
+        HostReq::ReadCells { req_id, app, from, count } => {
+            let count = count.min(MAX_READ_LINES);
+            let (lines, total, screen_top) = host.read_cells(AppId(app), from, count).unwrap_or((vec![], 0, 0));
+            Some(HostEvt::Cells { req_id, app, total, screen_top, rows: lines })
         }
         HostReq::ListApps => Some(HostEvt::AppList { apps: list_apps(host) }),
         // Handled by the caller (they touch connection / process state).
@@ -634,6 +679,7 @@ fn list_apps(host: &mut LocalAppHost) -> Vec<AppListEntry> {
             meta: host.meta(id).unwrap_or_default(),
             title: AppHost::title(host, id),
             cwd: host.cwd(id).map(str::to_string),
+            viewers: host.viewer_count(id),
         });
     }
     apps.sort_by_key(|a| a.app);
@@ -785,7 +831,7 @@ mod tests {
         /// Runs `script`, which prints `ready` when it is done with its start.
         fn new(script: &str) -> One {
             let mut host = LocalAppHost::new();
-            let id = host.spawn("sh", &["-c".into(), script.into()], None, 20, 5).unwrap();
+            let id = host.spawn("sh", &["-c".into(), script.into()], None, 20, 5, None, None).unwrap();
             let mut one = One { host, st: ConnState::default(), id };
             one.frame_with("the start", |f| text(f).contains("ready"));
             one.settle();
@@ -924,7 +970,7 @@ mod tests {
     fn the_first_picture_after_a_respawn_reaches_the_frame() {
         let mut one = One::new("echo ready; exec sleep 60");
         for n in 0..3 {
-            one.host.respawn(one.id, None, Some(&["-c".into(), format!("echo run{n}; exec sleep 60")]), None).unwrap();
+            one.host.respawn(one.id, None, Some(&["-c".into(), format!("echo run{n}; exec sleep 60")]), None, None, None).unwrap();
             one.frame_with("the new program", |f| text(f).contains(&format!("run{n}")));
             one.settle();
         }
@@ -951,7 +997,7 @@ mod tests {
     #[test]
     fn a_picture_sent_again_repeats_nothing_else() {
         let mut one = One::new("echo ready; exec sleep 60");
-        one.host.respawn(one.id, None, Some(&["-c".into(), "echo ready; printf '\\a\\033]52;c;aGk=\\007'; exec sleep 60".into()]), None).unwrap();
+        one.host.respawn(one.id, None, Some(&["-c".into(), "echo ready; printf '\\a\\033]52;c;aGk=\\007'; exec sleep 60".into()]), None, None, None).unwrap();
         one.frame_with("the clipboard store", |f| matches!(f, HostEvt::Frame { clip: Some(_), .. }));
         one.settle();
         one.st.rows_sent = Some(HashMap::new());
@@ -1014,7 +1060,7 @@ mod tests {
         }
 
         fn sh(&self, script: &str) -> AppId {
-            lock(&self.host).spawn("sh", &["-c".into(), script.into()], None, 20, 5).unwrap()
+            lock(&self.host).spawn("sh", &["-c".into(), script.into()], None, 20, 5, None, None).unwrap()
         }
 
         /// One connection and one app that it has seen to be `ready`.
@@ -1099,7 +1145,7 @@ mod tests {
         let id = served.sh("exec sleep 60");
         peer.sees("an app that prints nothing", |e| matches!(e, HostEvt::Frame { app, .. } if *app == id.0));
         peer.quiet();
-        lock(&served.host).respawn(id, None, None, None).unwrap();
+        lock(&served.host).respawn(id, None, None, None, None, None).unwrap();
         peer.sees("the respawn", |e| matches!(e, HostEvt::Respawned { app, .. } if *app == id.0));
     }
 

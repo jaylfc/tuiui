@@ -721,6 +721,7 @@ fn restart_ends_only_the_process_that_was_confirmed() {
                                 meta: vec![],
                                 title: None,
                                 cwd: None,
+                                viewers: 0,
                             }],
                         },
                         HostReq::Respawn { req_id, app, .. } => {

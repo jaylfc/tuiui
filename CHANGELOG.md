@@ -12,7 +12,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **What to do:** update every copy (`type -a tuiui` in bash or zsh lists them) and use `tuiui kill` of this version, which asks and then confirms the stop to the running processes. Your own programs run `tuiui kill --json`, then `tuiui kill --confirm CODE`.
 
 ### Added
-- **A page that compares tuiui with tmux, feature by feature:** [`docs/tmux.md`](docs/tmux.md).
+- **Tools that know tmux can use tuiui unchanged, through `tuiui tmux <any tmux command line>`.** The app server now speaks protocol 14 alongside its apps: `HostReq::Spawn` carries `env` (environment variables for the app) and `tmux` (the socket path to show to tools), `HostReq::ReadCells` reads the screen as runs of identical cell attributes with wrapping info, and `AppListEntry` carries `viewers`, the number of connections watching exactly that app. Every new field is `#[serde(default)]`, so older peers degrade gracefully. `MIN_COMPAT` stays 0 and `TMUX_PROTO` is 14. This builds the app server's side only; the tmux translation layer comes on a later card.
   - **Why:** the README says "like tmux", but not where that ends.
   - **What:** what 0.4.1 has, what works differently and what is missing, each with how it was checked. Among the gaps: some keys do not reach the app, there are no splits and no copy mode, and there is no `tmux` command for scripts.
   - **Limitations:** checked on Linux only. Nothing in tuiui itself changes.

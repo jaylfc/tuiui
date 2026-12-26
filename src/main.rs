@@ -1850,6 +1850,8 @@ impl HostConn {
             cmd: a.cmd.clone(),
             args: a.args.clone(),
             cwd: a.cwd.clone(),
+            env: vec![],
+            tmux: None,
         };
         self.ask(req, |e| match e {
             HostEvt::Respawned { req_id: r, app, pid } if r == req_id && app == target => Some(Ok(pid)),

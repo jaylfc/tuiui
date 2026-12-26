@@ -48,7 +48,7 @@ fn focused_pty_window_paints_its_text_cursor() {
     let at_cursor = buf.get(x + 2, y).unwrap();
     let text = buf.get(x, y).unwrap();
     assert!(
-        at_cursor.attrs.inverse != text.attrs.inverse,
+        at_cursor.attrs.reverse != text.attrs.reverse,
         "cursor cell after 'zq' should be painted inverse (cursor invisible)"
     );
     core.shutdown();

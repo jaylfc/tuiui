@@ -4,7 +4,7 @@ use std::time::Duration;
 #[test]
 fn spawns_and_captures_output() {
     // child prints "READY" then sleeps; we read the parsed grid
-    let mut app = AppInstance::spawn("sh", &["-c".into(), "printf READY; sleep 1".into()], 20, 5, None).unwrap();
+    let mut app = AppInstance::spawn("sh", &["-c".into(), "printf READY; sleep 1".into()], 20, 5, None, None, None).unwrap();
     // give the reader thread a moment
     std::thread::sleep(Duration::from_millis(300));
     let grid = app.snapshot();
@@ -15,7 +15,7 @@ fn spawns_and_captures_output() {
 
 #[test]
 fn resize_changes_grid_dims() {
-    let mut app = AppInstance::spawn("sh", &["-c".into(), "sleep 1".into()], 20, 5, None).unwrap();
+    let mut app = AppInstance::spawn("sh", &["-c".into(), "sleep 1".into()], 20, 5, None, None, None).unwrap();
     app.resize(30, 8);
     let grid = app.snapshot();
     assert_eq!(grid.width(), 30);
@@ -29,7 +29,7 @@ fn alt_screen_reader(decckm: bool, n: usize) -> AppInstance {
     let modes = if decckm { "\\033[?1049h\\033[?1h" } else { "\\033[?1049h" };
     let script =
         format!("printf '{modes}'; stty raw -echo; printf READY; dd bs=1 count={n} 2>/dev/null | od -An -tx1; sleep 3");
-    let app = AppInstance::spawn("sh", &["-c".into(), script], 60, 5, None).unwrap();
+    let app = AppInstance::spawn("sh", &["-c".into(), script], 60, 5, None, None, None).unwrap();
     wait_for_text(&app, "READY", std::time::Instant::now() + Duration::from_secs(5));
     app
 }
@@ -79,7 +79,7 @@ fn wheel_on_alt_screen_honours_application_cursor_keys() {
 // the app, the view moves into history instead.
 #[test]
 fn wheel_on_primary_screen_scrolls_history() {
-    let mut app = AppInstance::spawn("sh", &["-c".into(), "seq 1 40; printf READY; sleep 3".into()], 20, 5, None).unwrap();
+    let mut app = AppInstance::spawn("sh", &["-c".into(), "seq 1 40; printf READY; sleep 3".into()], 20, 5, None, None, None).unwrap();
     wait_for_text(&app, "READY", std::time::Instant::now() + Duration::from_secs(5));
     let row0 = |app: &AppInstance| -> String {
         let g = app.snapshot();

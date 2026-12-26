@@ -135,7 +135,7 @@ impl Compositor {
         if let Some(p) = cursor {
             if let Some(c) = self.back.get(p.x, p.y) {
                 let mut c = *c;
-                c.attrs.inverse = !c.attrs.inverse;
+                c.attrs.reverse = !c.attrs.reverse;
                 self.back.set(p.x, p.y, c);
             }
         }

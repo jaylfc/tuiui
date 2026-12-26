@@ -23,7 +23,24 @@ impl Rgba {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub struct CellAttrs { pub bold: bool, pub italic: bool, pub underline: bool, pub inverse: bool }
+pub struct CellAttrs {
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub dim: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub blink: bool,
+    #[serde(default, alias = "inverse")]
+    pub reverse: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub strike: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cell { pub ch: char, pub fg: Rgba, pub bg: Rgba, pub attrs: CellAttrs }

@@ -342,6 +342,7 @@ mod tests {
             meta: Vec::new(),
             title: None,
             cwd: None,
+            viewers: 0,
         }
     }
 

@@ -200,7 +200,7 @@ impl WinContent {
                     if let Some((cx, cy)) = host.cursor(*id) {
                         if let Some(c) = buf.get(cx as i32, cy as i32).copied() {
                             let mut c = c;
-                            c.attrs.inverse = !c.attrs.inverse;
+                            c.attrs.reverse = !c.attrs.reverse;
                             buf.set(cx as i32, cy as i32, c);
                         }
                     }
@@ -3686,7 +3686,7 @@ or a remote-side error — its authorized_keys was left untouched)",
         };
         let id = self.wm.add_window(ASSISTANT.into(), rect);
         let content = self.wm.get(id).unwrap().content_rect();
-        match self.apphost.spawn(&command, &args, Some(&dir), content.w.max(1), content.h.max(1)) {
+        match self.apphost.spawn(&command, &args, Some(&dir), content.w.max(1), content.h.max(1), None, None) {
             Ok(app_id) => {
                 self.app_keys.insert(id, ASSISTANT.into());
                 self.contents.insert(id, WinContent::App(app_id));
@@ -4020,6 +4020,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                     meta: Vec::new(),
                     title: None,
                     cwd: None,
+                    viewers: 0,
                 }
             })
             .collect();
@@ -4284,7 +4285,7 @@ or a remote-side error — its authorized_keys was left untouched)",
             self.wm.maximize_toggle(id);
         }
         let content = self.wm.get(id).unwrap().content_rect();
-        match self.apphost.spawn(&command, &args, cwd.as_deref(), content.w.max(1), content.h.max(1)) {
+        match self.apphost.spawn(&command, &args, cwd.as_deref(), content.w.max(1), content.h.max(1), None, None) {
             Ok(app_id) => {
                 self.app_keys.insert(id, name.clone());
                 self.contents.insert(id, WinContent::App(app_id));
@@ -6699,8 +6700,8 @@ mod tests {
             self.inner.clone()
         }
     }
-    impl AppHost for SeatTestHost {
-        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+impl AppHost for SeatTestHost {
+    fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<AppId> {
             let fast_exit_zero = {
                 let st = self.inner.lock().unwrap();
                 if st.fail_spawn {
@@ -7100,13 +7101,13 @@ mod tests {
     fn respawned_app_window_survives_reap_dead() {
         let mut core = SessionCore::new(80, 24, Config::load());
         let sh = |script: &str| -> Vec<String> { vec!["-c".into(), script.into()] };
-        let live = core.apphost.spawn("sh", &sh("sleep 30"), None, 80, 24).unwrap();
-        let dead = core.apphost.spawn("sh", &sh("exit 0"), None, 80, 24).unwrap();
+        let live = core.apphost.spawn("sh", &sh("sleep 30"), None, 80, 24, None, None).unwrap();
+        let dead = core.apphost.spawn("sh", &sh("exit 0"), None, 80, 24, None, None).unwrap();
         let (live_win, dead_win) = (WindowId(1), WindowId(2));
         core.contents.insert(live_win, WinContent::App(live));
         core.contents.insert(dead_win, WinContent::App(dead));
         let old_pid = core.apphost.pid(live).unwrap();
-        let new_pid = core.apphost.respawn(live, None, Some(&sh("sleep 31")), None).unwrap().unwrap();
+        let new_pid = core.apphost.respawn(live, None, Some(&sh("sleep 31")), None, None, None).unwrap().unwrap();
         assert_ne!(old_pid, new_pid);
         // Wait for the dead app to actually be dead.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -7864,7 +7865,7 @@ mod tests {
     }
 
     impl AppHost for FakeAppHost {
-        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<AppId> {
             Ok(self.add())
         }
         fn input(&mut self, id: AppId, bytes: &[u8]) {
@@ -7881,7 +7882,7 @@ mod tests {
         fn meta(&self, id: AppId) -> Option<Vec<u8>> { self.meta.get(&id).cloned() }
         fn remove(&mut self, id: AppId) { self.apps.retain(|a| *a != id); }
         fn scroll_offset(&self, id: AppId) -> u32 { *self.state.lock().unwrap().scroll.get(&id).unwrap_or(&0) }
-        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>) -> std::io::Result<Option<u32>> {
+        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<Option<u32>> {
             // Same AppId, new child: remember the swap so the answer pump can
             // see it (tsk-cwqmjh review 13185).
             self.state.lock().unwrap().respawned.insert(id, true);
@@ -7974,7 +7975,7 @@ mod tests {
         // Between pumps the app respawns AND the new run shows the SAME prompt.
         // The reader applied Respawned before this Frame, so the flag is set and
         // the snapshot is the new run's screen.
-        assert!(core.apphost.respawn(id, None, None, None).is_ok());
+        assert!(core.apphost.respawn(id, None, None, None, None, None).is_ok());
         fake_screen(&state, id, "Proceed? Yes");
 
         // One pump step: snapshot first, then take_respawned. The old rule must
@@ -8061,10 +8062,10 @@ mod tests {
         }
     }
     impl AppHost for RespawnTestHost {
-        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<AppId> {
             Ok(self.spawn_app())
         }
-        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>) -> std::io::Result<Option<u32>> {
+        fn respawn(&mut self, id: AppId, _cmd: Option<&str>, _args: Option<&[String]>, _cwd: Option<&std::path::Path>, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<Option<u32>> {
             // Same AppId, new child: remember the swap so the daemon can drain it.
             self.state.lock().unwrap().respawned.insert(id.0, true);
             Ok(Some(4242))
@@ -8144,7 +8145,7 @@ mod tests {
         );
 
         // The apphost swaps the child under the same AppId.
-        assert!(core.apphost.respawn(id, None, None, None).is_ok(), "the fake host must accept the respawn");
+        assert!(core.apphost.respawn(id, None, None, None, None, None).is_ok(), "the fake host must accept the respawn");
         assert!(ctl.lock().unwrap().respawned[&id.0]);
 
         // The daemon pumps the swap. On the old head this does nothing: the rule
@@ -8234,7 +8235,7 @@ mod tests {
         }
     }
     impl AppHost for ReplaceTestHost {
-        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32) -> std::io::Result<AppId> {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<AppId> {
             Ok(self.spawn_app())
         }
         fn input(&mut self, _id: AppId, _bytes: &[u8]) {}

@@ -48,6 +48,14 @@ pub struct LocalAppHost {
     /// only when the app's entry is dropped. A `respawn` keeps the `AppId`, so
     /// this is how the daemon learns the run behind a window changed.
     respawns: HashMap<AppId, u64>,
+    /// Last spawn env for each app (names/values as given).
+    envs: HashMap<AppId, Vec<(String, String)>>,
+    /// Last tmux socket path for each app.
+    tmux: HashMap<AppId, String>,
+    /// Number of connections watching exactly each app (v14+). A connection
+    /// whose `Watch` list is empty (`tuiui ps`) or absent (the desktop) does
+    /// not count for any app.
+    viewers: HashMap<AppId, u32>,
     /// Apps whose dropped input is in the log already (once per app).
     full_logged: HashSet<AppId>,
     next: u64,
@@ -65,7 +73,7 @@ pub struct LocalAppHost {
 
 impl LocalAppHost {
     pub fn new() -> Self {
-        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), settle: super::server::SETTLE, #[cfg(test)] looks: 0 }
+        LocalAppHost { apps: HashMap::new(), meta: HashMap::new(), cmds: HashMap::new(), cwds: HashMap::new(), exits: VecDeque::new(), respawns: HashMap::new(), envs: HashMap::new(), tmux: HashMap::new(), viewers: HashMap::new(), full_logged: HashSet::new(), next: 1, wakers: Wakers::default(), look_anyway: std::time::Duration::from_secs(1), settle: super::server::SETTLE, #[cfg(test)] looks: 0 }
     }
 
     /// Remember an exited app's code so a connection that reaps it second still
@@ -145,6 +153,30 @@ impl LocalAppHost {
         self.respawns.get(&id).copied().unwrap_or(0)
     }
 
+    /// How many connections watch exactly this app (v14+). The desktop
+    /// (`watch: None`) and `tuiui ps` (`watch: Some([])`) do not count.
+    pub fn viewer_count(&self, id: AppId) -> u32 {
+        self.viewers.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Note that one more connection now watches `id` (called under the host
+    /// lock when `Watch` is applied, replacing any previous watch set for that
+    /// connection).
+    pub fn add_viewer(&mut self, id: AppId) {
+        *self.viewers.entry(id).or_default() += 1;
+    }
+
+    /// Note that one connection no longer watches `id` (called under the host
+    /// lock when `Watch` changes or a connection drops).
+    pub fn remove_viewer(&mut self, id: AppId) {
+        if let Some(n) = self.viewers.get_mut(&id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.viewers.remove(&id);
+            }
+        }
+    }
+
     /// Latest OSC-52 store + its sequence number (monotonic, never drained).
     pub fn clipboard_latest(&self, id: AppId) -> (u64, Option<String>) {
         self.apps.get(&id).map(|a| a.clipboard_latest()).unwrap_or((0, None))
@@ -179,13 +211,19 @@ impl AppHost for LocalAppHost {
         cwd: Option<&Path>,
         cols: i32,
         rows: i32,
+        env: Option<Vec<(String, String)>>,
+        tmux: Option<String>,
     ) -> std::io::Result<AppId> {
-        // AppInstance::spawn signature: (cmd, args, cols, rows, cwd)
-        let app = AppInstance::spawn_waking(cmd, args, cols, rows, cwd, self.wakers.clone())?;
+        // AppInstance::spawn signature: (cmd, args, cols, rows, cwd, env, tmux)
+        let env_vec = env.unwrap_or_default();
+        let tmux_path = tmux.clone();
+        let app = AppInstance::spawn_waking(cmd, args, cols, rows, cwd, Some(env_vec.clone()), tmux, self.wakers.clone())?;
         let id = AppId(self.next);
         self.next += 1;
         self.apps.insert(id, app);
         self.cmds.insert(id, (cmd.to_string(), args.to_vec()));
+        self.envs.insert(id, env_vec);
+        if let Some(t) = tmux_path { self.tmux.insert(id, t); }
         // Mirror AppInstance::spawn: no cwd means the user's home.
         let eff = cwd.map(Path::to_path_buf).or_else(dirs::home_dir);
         if let Some(d) = eff {
@@ -200,6 +238,8 @@ impl AppHost for LocalAppHost {
         cmd: Option<&str>,
         args: Option<&[String]>,
         cwd: Option<&Path>,
+        env: Option<Vec<(String, String)>>,
+        tmux: Option<String>,
     ) -> std::io::Result<Option<u32>> {
         // Every step below runs under the caller's host lock (the server locks
         // the whole `LocalAppHost` per request), so no other connection can
@@ -213,9 +253,11 @@ impl AppHost for LocalAppHost {
         let cmd = cmd.map(str::to_string).unwrap_or(prev_cmd);
         let args = args.map(<[String]>::to_vec).unwrap_or(prev_args);
         let cwd = cwd.map(Path::to_path_buf).or_else(|| self.cwds.get(&id).map(std::path::PathBuf::from));
+        let env_vec = env.unwrap_or_else(|| self.envs.get(&id).cloned().unwrap_or_default());
+        let tmux_path = tmux.or_else(|| self.tmux.get(&id).cloned());
         // Spawn the new child FIRST, at the app's current size. A failure
         // returns here with the old child and all bookkeeping untouched.
-        let new_app = AppInstance::spawn_waking(&cmd, &args, cols as i32, rows as i32, cwd.as_deref(), self.wakers.clone())?;
+        let new_app = AppInstance::spawn_waking(&cmd, &args, cols as i32, rows as i32, cwd.as_deref(), Some(env_vec.clone()), tmux_path.clone(), self.wakers.clone())?;
         let pid = new_app.process_id();
         // Swap the new PTY and a fresh emulator into the SAME slot in one
         // map operation, then retire the old child. The window meta is not
@@ -232,6 +274,8 @@ impl AppHost for LocalAppHost {
         if let Some(d) = eff {
             self.cwds.insert(id, d.to_string_lossy().into_owned());
         }
+        self.envs.insert(id, env_vec);
+        if let Some(t) = tmux_path { self.tmux.insert(id, t); } else { self.tmux.remove(&id); }
         if let Some(mut old) = old {
             old.kill();
             // Reap, but never spin forever under the lock on a child that
@@ -364,6 +408,10 @@ impl AppHost for LocalAppHost {
         self.apps.get(&id).map(|a| a.read_text(from, count))
     }
 
+fn read_cells(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<crate::apphost::proto::CellRow>, u32, u32)> {
+    self.apps.get(&id).map(|a| a.read_cells(from, count))
+}
+
     fn bracketed_paste(&self, id: AppId) -> bool {
         self.apps.get(&id).map(|a| a.bracketed_paste()).unwrap_or(false)
     }
@@ -395,7 +443,7 @@ mod tests {
     fn spawn_then_list_then_remove() {
         let mut host = LocalAppHost::new();
         let id = host
-            .spawn("true", &[], None, 80, 24)
+            .spawn("true", &[], None, 80, 24, None, None)
             .expect("spawn true");
         assert_eq!(host.list(), vec![id]);
         host.remove(id);
@@ -405,8 +453,8 @@ mod tests {
     #[test]
     fn ids_are_unique_and_increasing() {
         let mut host = LocalAppHost::new();
-        let a = host.spawn("true", &[], None, 80, 24).unwrap();
-        let b = host.spawn("true", &[], None, 80, 24).unwrap();
+        let a = host.spawn("true", &[], None, 80, 24, None, None).unwrap();
+        let b = host.spawn("true", &[], None, 80, 24, None, None).unwrap();
         assert_ne!(a, b);
     }
 
@@ -415,7 +463,7 @@ mod tests {
     #[test]
     fn placements_hidden_while_scrolled_back() {
         let mut host = LocalAppHost::new();
-        let id = host.spawn("sh", &["-c".into(), "seq 1 40; exec cat".into()], None, 20, 5).unwrap();
+        let id = host.spawn("sh", &["-c".into(), "seq 1 40; exec cat".into()], None, 20, 5, None, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while host.read_text(id, 0, 100).map(|(_, n)| n).unwrap_or(0) < 40 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -440,7 +488,7 @@ mod tests {
     #[test]
     fn is_alive_tracks_child_exit() {
         let mut host = LocalAppHost::new();
-        let id = host.spawn("true", &[], None, 80, 24).unwrap();
+        let id = host.spawn("true", &[], None, 80, 24, None, None).unwrap();
         let mut alive_after = true;
         for _ in 0..50 {
             if !host.is_alive(id) {
@@ -455,7 +503,7 @@ mod tests {
     #[test]
     fn snapshot_after_spawn_has_requested_dimensions() {
         let mut host = LocalAppHost::new();
-        let id = host.spawn("cat", &[], None, 80, 24).unwrap();
+        let id = host.spawn("cat", &[], None, 80, 24, None, None).unwrap();
         let snap = host.snapshot(id).expect("snapshot");
         assert_eq!(snap.width(), 80);
         assert_eq!(snap.height(), 24);
@@ -465,7 +513,7 @@ mod tests {
     #[test]
     fn meta_round_trips() {
         let mut host = LocalAppHost::new();
-        let id = host.spawn("true", &[], None, 80, 24).unwrap();
+        let id = host.spawn("true", &[], None, 80, 24, None, None).unwrap();
         assert!(host.meta(id).is_none());
         host.set_meta(id, vec![1, 2, 3]);
         assert_eq!(host.meta(id), Some(vec![1, 2, 3]));
@@ -476,7 +524,7 @@ mod tests {
     #[test]
     fn remove_clears_meta() {
         let mut host = LocalAppHost::new();
-        let id = host.spawn("true", &[], None, 80, 24).unwrap();
+        let id = host.spawn("true", &[], None, 80, 24, None, None).unwrap();
         host.set_meta(id, vec![1]);
         host.remove(id);
         assert!(host.meta(id).is_none());
@@ -514,7 +562,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::{Arc, Mutex};
         let mut host = LocalAppHost::new();
-        let id = host.spawn("sh", &sh("echo one; sleep 30"), None, 80, 24).unwrap();
+        let id = host.spawn("sh", &sh("echo one; sleep 30"), None, 80, 24, None, None).unwrap();
         let old_pid = host.pid(id).unwrap();
         wait_for_line(&host, id, "one");
         let host = Arc::new(Mutex::new(host));
@@ -540,7 +588,7 @@ mod tests {
         let new_pid = host
             .lock()
             .unwrap()
-            .respawn(id, Some("sh"), Some(&sh("echo two; sleep 30")), None)
+            .respawn(id, Some("sh"), Some(&sh("echo two; sleep 30")), None, None, None)
             .unwrap()
             .expect("pid");
         let at_swap = samples.load(Ordering::Relaxed);
@@ -566,10 +614,10 @@ mod tests {
     #[test]
     fn respawn_bad_command_keeps_old_child() {
         let mut host = LocalAppHost::new();
-        let id = host.spawn("sh", &sh("sleep 30"), None, 80, 24).unwrap();
+        let id = host.spawn("sh", &sh("sleep 30"), None, 80, 24, None, None).unwrap();
         let old_pid = host.pid(id).unwrap();
         let before = host.launch_cmd(id).map(|(c, a)| (c.to_string(), a.to_vec()));
-        let err = host.respawn(id, Some("/nonexistent/cmd-xyz"), Some(&[]), None).unwrap_err();
+        let err = host.respawn(id, Some("/nonexistent/cmd-xyz"), Some(&[]), None, None, None).unwrap_err();
         assert!(!err.to_string().contains("not supported"), "must be a real spawn error: {err}");
         assert!(host.is_alive(id));
         assert_eq!(host.pid(id), Some(old_pid));
@@ -582,7 +630,7 @@ mod tests {
     #[test]
     fn respawn_unknown_app_is_an_error() {
         let mut host = LocalAppHost::new();
-        let err = host.respawn(AppId(99), None, None, None).unwrap_err();
+        let err = host.respawn(AppId(99), None, None, None, None, None).unwrap_err();
         assert_eq!(err.to_string(), "no app 99");
     }
 
@@ -594,10 +642,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         let mut host = LocalAppHost::new();
-        let id = host.spawn("sh", &sh("pwd; echo again; sleep 30"), Some(&dir), 80, 24).unwrap();
+        let id = host.spawn("sh", &sh("pwd; echo again; sleep 30"), Some(&dir), 80, 24, None, None).unwrap();
         host.resize(id, 100, 30);
         let old_pid = host.pid(id).unwrap();
-        let new_pid = host.respawn(id, None, None, None).unwrap().unwrap();
+        let new_pid = host.respawn(id, None, None, None, None, None).unwrap().unwrap();
         assert_ne!(new_pid, old_pid);
         assert_eq!(host.dims(id), Some((100, 30)));
         assert_eq!(host.cwd(id), Some(dir.to_str().unwrap()));
@@ -605,7 +653,7 @@ mod tests {
         assert!(lines.iter().any(|l| l.trim_end() == dir.to_str().unwrap()), "cwd not reused: {lines:?}");
         // An explicit new cwd + command updates what ps reports.
         let other = std::env::temp_dir().canonicalize().unwrap();
-        host.respawn(id, Some("sh"), Some(&sh("pwd; sleep 30")), Some(&other)).unwrap();
+        host.respawn(id, Some("sh"), Some(&sh("pwd; sleep 30")), Some(&other), None, None).unwrap();
         assert_eq!(host.cwd(id), Some(other.to_str().unwrap()));
         let (c, a) = host.launch_cmd(id).unwrap();
         assert_eq!((c, a), ("sh", &sh("pwd; sleep 30")[..]));
@@ -622,7 +670,7 @@ mod tests {
         let mut host = LocalAppHost::new();
         let sh = |c: &str| vec!["-c".to_string(), c.to_string()];
         // Self-exit with code 3: captured at the reap point, then remembered.
-        let id = host.spawn("sh", &sh("exit 3"), None, 40, 10).unwrap();
+        let id = host.spawn("sh", &sh("exit 3"), None, 40, 10, None, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while host.is_alive(id) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -631,7 +679,7 @@ mod tests {
         assert_eq!(host.take_exit_code(id), Some(3), "code 3 captured on self-exit");
         assert_eq!(host.take_exit_code(id), None, "the code is drained once read");
         // Removed with the code remembered: a second connection still reads it.
-        let id2 = host.spawn("sh", &sh("exit 3"), None, 40, 10).unwrap();
+        let id2 = host.spawn("sh", &sh("exit 3"), None, 40, 10, None, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while host.is_alive(id2) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -640,7 +688,7 @@ mod tests {
         assert_eq!(host.remembered_exit(id2), Some(3), "code survives removal for the second connection");
         assert_eq!(host.take_exit_code(id2), Some(3), "take_exit_code reads the remembered code");
         // A deliberate stop reports nothing, even after removal.
-        let id3 = host.spawn("sh", &sh("sleep 30"), None, 40, 10).unwrap();
+        let id3 = host.spawn("sh", &sh("sleep 30"), None, 40, 10, None, None).unwrap();
         host.kill(id3);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while host.is_alive(id3) && std::time::Instant::now() < deadline {

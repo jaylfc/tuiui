@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub trait AppHost: Send {
     /// Spawn a child in a PTY and return its handle. Propagates spawn failure.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &mut self,
         cmd: &str,
@@ -18,6 +19,8 @@ pub trait AppHost: Send {
         cwd: Option<&Path>,
         cols: i32,
         rows: i32,
+        env: Option<Vec<(String, String)>>,
+        tmux: Option<String>,
     ) -> std::io::Result<AppId>;
 
     /// Replace the app's child process in place, keeping the same `AppId` so
@@ -32,6 +35,8 @@ pub trait AppHost: Send {
         _cmd: Option<&str>,
         _args: Option<&[String]>,
         _cwd: Option<&Path>,
+        _env: Option<Vec<(String, String)>>,
+        _tmux: Option<String>,
     ) -> std::io::Result<Option<u32>> {
         Err(std::io::Error::other("respawn not supported by this host"))
     }
@@ -50,6 +55,14 @@ pub trait AppHost: Send {
     /// through the end of the screen) plus the total line count. `None` for
     /// an unknown app or a host without text access (the default).
     fn read_text(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<String>, u32)> {
+        let _ = (id, from, count);
+        None
+    }
+
+    /// Cell rows with runs of identical attributes and wrapping info, reply to
+    /// `HostReq::ReadCells`. `None` for an unknown app or a host without text
+    /// access (the default).
+    fn read_cells(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<crate::apphost::proto::CellRow>, u32, u32)> {
         let _ = (id, from, count);
         None
     }

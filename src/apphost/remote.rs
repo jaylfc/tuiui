@@ -297,6 +297,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending
             // Reply to HostReq::ReadText; only the `tuiui text` CLI asks, on
             // its own connection, so the remote handle never expects one.
         }
+        HostEvt::Cells { .. } => {},
         HostEvt::Respawned { req_id, app, pid } => {
             // The apphost broadcasts a `Respawned` to EVERY connection on a
             // successful respawn (req_id 0 = unsolicited; a real request's reply
@@ -347,7 +348,7 @@ fn apply_evt(evt: HostEvt, cache: &Arc<Mutex<Cache>>, pending: &Pending, pending
 }
 
 impl AppHost for RemoteAppHost {
-    fn spawn(&mut self, cmd: &str, args: &[String], cwd: Option<&Path>, cols: i32, rows: i32) -> std::io::Result<AppId> {
+    fn spawn(&mut self, cmd: &str, args: &[String], cwd: Option<&Path>, cols: i32, rows: i32, env: Option<Vec<(String, String)>>, tmux: Option<String>) -> std::io::Result<AppId> {
         let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(req_id, tx);
@@ -361,6 +362,8 @@ impl AppHost for RemoteAppHost {
             cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
             cols,
             rows,
+            env: env.unwrap_or_default(),
+            tmux: tmux.clone(),
         };
         if let Err(e) = send(&mut self.writer, &req) {
             // The apphost will never see this req, so neither reply will
@@ -724,7 +727,7 @@ mod tests {
         });
         let mut remote = RemoteAppHost::connect(&path).unwrap();
         let script = "i=0; while [ $i -lt 60 ]; do printf '\\033[3%dm\\033[%d;%dH%d 界é' $((i%8)) $((i%9+1)) $((i%30+1)) $i; i=$((i+1)); sleep 0.01; done; printf '\\033[10;1Hend'; exec sleep 60";
-        let id = remote.spawn("sh", &["-c".into(), script.into()], None, 40, 10).unwrap();
+        let id = remote.spawn("sh", &["-c".into(), script.into()], None, 40, 10, None, None).unwrap();
         let ended = |g: &CellBuffer| (0..3).map(|x| g.get(x, 9).unwrap().ch).eq("end".chars());
         let end = Instant::now() + Duration::from_secs(20);
         while !remote.snapshot(id).is_some_and(|g| ended(&g)) {
@@ -761,7 +764,7 @@ mod tests {
         // Give the listener a moment, then connect a RemoteAppHost.
         std::thread::sleep(Duration::from_millis(50));
         let mut remote = RemoteAppHost::connect(&path).unwrap();
-        let id = remote.spawn("cat", &[], None, 40, 10).expect("spawn over socket");
+        let id = remote.spawn("cat", &[], None, 40, 10, None, None).expect("spawn over socket");
         // Must report alive IMMEDIATELY (before any frame), or the frontend's
         // per-tick reap_dead would close the brand-new window. (regression guard)
         assert!(remote.is_alive(id), "a freshly spawned app must be alive before its first frame");
@@ -806,7 +809,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let mut remote = RemoteAppHost::connect(&path).unwrap();
         // 30 lines in a 10-row screen: 21 lines of history (plus the prompt row).
-        let id = remote.spawn("sh", &["-c".into(), "seq 1 30; exec cat".into()], None, 40, 10).unwrap();
+        let id = remote.spawn("sh", &["-c".into(), "seq 1 30; exec cat".into()], None, 40, 10, None, None).unwrap();
         let wait_offset = |remote: &RemoteAppHost, want: u32| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while remote.scroll_offset(id) != want && Instant::now() < deadline {
@@ -847,7 +850,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let local = Arc::new(Mutex::new(LocalAppHost::new()));
         let sh = |c: &str| vec!["-c".to_string(), c.to_string()];
-        let id = local.lock().unwrap().spawn("sh", &sh("stty -echo; echo ready; exec cat -v"), None, 40, 10).unwrap();
+        let id = local.lock().unwrap().spawn("sh", &sh("stty -echo; echo ready; exec cat -v"), None, 40, 10, None, None).unwrap();
         let srv_local = local.clone();
         let server = std::thread::spawn(move || {
             let shutdown = std::sync::atomic::AtomicBool::new(false);
@@ -920,6 +923,8 @@ mod tests {
                     cwd: None,
                     cols: 80,
                     rows: 24,
+                    env: vec![],
+                    tmux: None,
                 },
             )
             .unwrap();
@@ -1004,6 +1009,8 @@ mod tests {
                 cwd: None,
                 cols: 20,
                 rows: 5,
+                env: vec![],
+                tmux: None,
             },
         )
         .unwrap();
@@ -1098,12 +1105,12 @@ mod tests {
         let mut remote = RemoteAppHost::connect(&path).unwrap();
         // A bogus command path — the apphost will reply with SpawnFailed.
         // (We expect exactly one error, not a panic or hang.)
-        let result = remote.spawn("/nonexistent/command/that/never/exists", &[], None, 80, 24);
+        let result = remote.spawn("/nonexistent/command/that/never/exists", &[], None, 80, 24, None, None);
         assert!(result.is_err(), "spawn of a missing binary must fail");
         // And a second, different failing spawn should also work — meaning
         // the first failure's bookkeeping was cleaned up and didn't block
         // the next request (no req_id collision, no leaked inflight).
-        let result2 = remote.spawn("/also/nonexistent", &[], None, 80, 24);
+        let result2 = remote.spawn("/also/nonexistent", &[], None, 80, 24, None, None);
         assert!(result2.is_err(), "second failing spawn must also be reported cleanly");
 
         // Ask the apphost to shut down so the server thread returns cleanly
@@ -1137,9 +1144,9 @@ mod tests {
 
         let mut desktop = RemoteAppHost::connect(&path).unwrap();
         let titled = desktop
-            .spawn("sh", &["-c".into(), "printf '\\033]2;✳ Probe\\007'; sleep 30".into()], None, 40, 10)
+            .spawn("sh", &["-c".into(), "printf '\\033]2;✳ Probe\\007'; sleep 30".into()], None, 40, 10, None, None)
             .unwrap();
-        let other = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10).unwrap();
+        let other = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10, None, None).unwrap();
         desktop.set_meta(titled, br#"{"title":"Win"}"#.to_vec());
         // The desktop's cache learns the OSC title from the frame stream.
         let mut got_title = false;
@@ -1332,10 +1339,10 @@ mod tests {
         // keeps the connection alive), so its tick reaps the apps when they exit.
         let mut first = RemoteAppHost::connect(&path).unwrap();
         let app = first
-            .spawn("sh", &["-c".into(), "sleep 0.3; exit 3".into()], None, 40, 10)
+            .spawn("sh", &["-c".into(), "sleep 0.3; exit 3".into()], None, 40, 10, None, None)
             .unwrap();
         let app2 = first
-            .spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10)
+            .spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10, None, None)
             .unwrap();
 
         // Second connection (the daemon's seat watcher): connects AFTER the apps
@@ -1414,7 +1421,7 @@ mod tests {
         // The "desktop": spawns the app (RemoteAppHost has no respawn, and the
         // `tuiui restart` CLI talks over its own raw connection anyway).
         let mut desktop = RemoteAppHost::connect(&path).unwrap();
-        let app = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10).unwrap();
+        let app = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10, None, None).unwrap();
         // Wait for the original run's first frame to be cached.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while desktop.snapshot(app).is_none() && std::time::Instant::now() < deadline {
@@ -1456,6 +1463,8 @@ mod tests {
                 cmd: Some("sh".into()),
                 args: Some(vec!["-c".into(), "sleep 30".into()]),
                 cwd: None,
+                env: vec![],
+                tmux: None,
             },
         )
         .unwrap();
@@ -1517,7 +1526,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
 
         let mut desktop = RemoteAppHost::connect(&path).unwrap();
-        let app = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10).unwrap();
+        let app = desktop.spawn("sh", &["-c".into(), "sleep 30".into()], None, 40, 10, None, None).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while desktop.snapshot(app).is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -1550,6 +1559,8 @@ mod tests {
                 cmd: Some("sh".into()),
                 args: Some(vec!["-c".into(), "sleep 30".into()]),
                 cwd: None,
+                env: vec![],
+                tmux: None,
             },
         )
         .unwrap();

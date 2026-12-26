@@ -117,9 +117,13 @@ pub fn frame_to_ansi(changes: &[CellChange], caps: &Caps) -> String {
         let a = &ch.cell.attrs;
         let mut sgr = vec![fg_code(ch.cell.fg, caps), bg_code(ch.cell.bg, caps)];
         if a.bold      { sgr.push("1".into()); }
+        if a.dim       { sgr.push("2".into()); }
         if a.italic    { sgr.push("3".into()); }
         if a.underline { sgr.push("4".into()); }
-        if a.inverse   { sgr.push("7".into()); }
+        if a.blink     { sgr.push("5".into()); }
+        if a.reverse   { sgr.push("7".into()); }
+        if a.hidden    { sgr.push("8".into()); }
+        if a.strike    { sgr.push("9".into()); }
         s.push_str(&format!("\x1b[0;{}m", sgr.join(";")));
         s.push(ch.cell.ch);
     }

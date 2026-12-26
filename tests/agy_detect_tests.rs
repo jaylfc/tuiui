@@ -31,7 +31,7 @@ fn agy_in_home_local_bin_is_detected_and_launches() {
     assert_eq!(e.category.as_deref(), Some("AI"));
 
     // Launching the bare name must find the same binary.
-    let app = tuiui::ptyhost::AppInstance::spawn(&e.command, &e.args, 40, 5, None).expect("spawn agy");
+    let app = tuiui::ptyhost::AppInstance::spawn(&e.command, &e.args, 40, 5, None, None, None).expect("spawn agy");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = String::new();
     while Instant::now() < deadline {

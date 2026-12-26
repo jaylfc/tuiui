@@ -178,7 +178,7 @@ fn view(dir: &Path, args: &[&str]) -> AppInstance {
         "view".to_string(),
     ];
     all.extend(args.iter().map(|a| a.to_string()));
-    AppInstance::spawn("env", &all, 100, 30, None).expect("start the viewer")
+    AppInstance::spawn("env", &all, 100, 30, None, None, None).expect("start the viewer")
 }
 
 /// The viewer's screen once it shows the app, or after 8 s.

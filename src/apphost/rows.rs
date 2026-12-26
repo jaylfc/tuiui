@@ -92,11 +92,27 @@ fn color(n: u32) -> Rgba {
 }
 
 fn bits(a: CellAttrs) -> u8 {
-    a.bold as u8 | (a.italic as u8) << 1 | (a.underline as u8) << 2 | (a.inverse as u8) << 3
+    a.bold as u8
+        | (a.dim as u8) << 1
+        | (a.italic as u8) << 2
+        | (a.underline as u8) << 3
+        | (a.blink as u8) << 4
+        | (a.reverse as u8) << 5
+        | (a.hidden as u8) << 6
+        | (a.strike as u8) << 7
 }
 
 fn from_bits(n: u8) -> CellAttrs {
-    CellAttrs { bold: n & 1 != 0, italic: n & 2 != 0, underline: n & 4 != 0, inverse: n & 8 != 0 }
+    CellAttrs {
+        bold: n & 1 != 0,
+        dim: n & 2 != 0,
+        italic: n & 4 != 0,
+        underline: n & 8 != 0,
+        blink: n & 16 != 0,
+        reverse: n & 32 != 0,
+        hidden: n & 64 != 0,
+        strike: n & 128 != 0,
+    }
 }
 
 #[cfg(test)]

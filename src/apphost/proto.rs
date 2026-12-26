@@ -10,7 +10,7 @@ use std::io::{BufRead, Write};
 /// frontend → apphost.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum HostReq {
-    Spawn { req_id: u64, cmd: String, args: Vec<String>, cwd: Option<String>, cols: i32, rows: i32 },
+    Spawn { req_id: u64, cmd: String, args: Vec<String>, cwd: Option<String>, cols: i32, rows: i32, #[serde(default)] env: Vec<(String, String)>, #[serde(default)] tmux: Option<String> },
     /// Write `bytes` to the app. With a `req_id` (v12+, 0 = none) the apphost
     /// answers with `HostEvt::InputDone`; an older one ignores the field.
     Input {
@@ -52,6 +52,10 @@ pub enum HostReq {
     /// skips unparseable lines), so callers MUST check the roster `proto >= 4`
     /// before sending it or they will wait forever.
     ReadText { req_id: u64, app: u64, from: u32, count: u32 },
+    /// (v14+) Read `count` lines of the app's text starting at line `from`,
+    /// `count` lines, returning runs of identical cell attributes and
+    /// wrapping info. The apphost replies with `HostEvt::Cells`.
+    ReadCells { req_id: u64, app: u64, from: u32, count: u32 },
     /// (v7+) Replace the program running inside `app`'s PTY without changing
     /// its `AppId`, so the daemon window, its position, label and dock entry
     /// all survive. `None` for `cmd`/`args`/`cwd` reuses the app's previous
@@ -69,6 +73,10 @@ pub enum HostReq {
         args: Option<Vec<String>>,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+        #[serde(default)]
+        tmux: Option<String>,
     },
     /// (v11+) Ask the app server to exit, but ONLY if it owns no running app.
     /// The app server decides in one atomic step under its host lock, so an app
@@ -172,7 +180,22 @@ pub struct ImgBlob {
 /// v13: `HostReq::Pictures` asks for pictures as `Frame.rows`, only the changed
 /// rows. Additive, MIN_COMPAT unchanged: without the request `Frame.grid` is as
 /// before, and an older apphost never sends rows.
-pub const PROTO_VERSION: u32 = 13;
+///
+/// v14: adds `HostReq::Spawn` with `env` and `tmux`, `HostReq::ReadCells`,
+/// `AppListEntry::viewers`, and `TMUX_PROTO`. Every new field is `#[serde(default)]`.
+/// A pre-v14 apphost ignores the new `Spawn` fields and an old frontend skips
+/// the new `ReadCells` variant.
+pub const PROTO_VERSION: u32 = 14;
+
+/// The first protocol version that understands `HostReq::Spawn` with `env` and `tmux`,
+/// `HostReq::ReadCells`, and `AppListEntry::viewers`.
+pub const TMUX_PROTO: u32 = 14;
+
+// Compile-time invariant: the tmux proto must not exceed the current proto.
+const _: () = assert!(
+    TMUX_PROTO <= PROTO_VERSION,
+    "the tmux protocol floor must not exceed the current proto"
+);
 
 /// The first protocol version that understands `HostReq::Pictures`.
 pub const PICTURES_PROTO: u32 = 13;
@@ -237,10 +260,51 @@ pub struct AppListEntry {
     /// The app's own OSC 0/2 title (v3+).
     #[serde(default)]
     pub title: Option<String>,
-    /// The working directory the app was spawned in (v5+; `None` = unknown /
-    /// old apphost).
+/// The working directory the app was spawned in (v5+; `None` = unknown /
+/// old apphost).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The number of connections watching exactly this app (v14+). The desktop,
+    /// which watches all, does not count.
+    #[serde(default)]
+    pub viewers: u32,
+}
+
+/// A cell colour as the app set it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub enum CellColor {
+    #[default]
+    Default,
+    Indexed(u8),
+    Rgb { r: u8, g: u8, b: u8 },
+}
+
+/// The second column of a wide character is left out.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CellRun {
+    /// The text content of this run.
+    pub text: String,
+    /// The foreground colour as set by the app.
+    pub fg: CellColor,
+    /// The background colour as set by the app.
+    pub bg: CellColor,
+    /// The cell attributes (bold, dim, italic, underline, blink, reverse, hidden, strike).
+    pub attrs: crate::cell::CellAttrs,
+    /// Whether this run continues into the next line (i.e., not wrapped at the end of the screen).
+    #[serde(default)]
+    pub wrapped: bool,
+}
+
+/// A row of cells from the app's screen, as returned by `HostEvt::Cells`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CellRow {
+    /// The text of this line.
+    pub text: String,
+    /// Runs of identical cell attributes.
+    pub runs: Vec<CellRun>,
+    /// Whether this line is wrapped and continues in the next request.
+    #[serde(default)]
+    pub wrapped: bool,
 }
 
 /// What became of one `HostReq::Input`.
@@ -352,6 +416,11 @@ pub enum HostEvt {
     /// available (scrollback + screen). An out-of-range `from` gives empty
     /// `lines` with the real `total`; an unknown app gives empty / 0.
     Text { req_id: u64, app: u64, lines: Vec<String>, total: u32 },
+    /// (v14+) Reply to `HostReq::ReadCells`: cell rows with runs of identical
+    /// attributes and wrapping info. Colours as the app set them (one of 16,
+    /// one of 256, RGB, or default), not as a theme shows them. The second
+    /// column of a wide character is left out.
+    Cells { req_id: u64, app: u64, total: u32, screen_top: u32, rows: Vec<CellRow> },
     /// (v12+) What became of a `HostReq::Input`, to its sender only: always for
     /// one with a `req_id`, and for one without (`req_id` 0 here) only when the
     /// app did not get it (`Full`, `EnterHeld`).
@@ -480,7 +549,7 @@ mod tests {
     #[test]
     fn req_round_trips() {
         let msgs = vec![
-            HostReq::Spawn { req_id: 7, cmd: "sh".into(), args: vec!["-c".into()], cwd: None, cols: 80, rows: 24 },
+            HostReq::Spawn { req_id: 7, cmd: "sh".into(), args: vec!["-c".into()], cwd: None, cols: 80, rows: 24, env: vec![], tmux: None },
             HostReq::Input { app: 3, bytes: vec![1, 2, 3], req_id: 0 },
             HostReq::Resize { app: 3, cols: 100, rows: 40 },
             HostReq::SetMeta { app: 3, meta: vec![9, 9] },
@@ -490,7 +559,7 @@ mod tests {
             HostReq::Watch { apps: vec![4, 5] },
             HostReq::Watch { apps: vec![] },
             HostReq::ReadText { req_id: 5, app: 3, from: 10, count: 50 },
-            HostReq::Respawn { req_id: 9, app: 3, cmd: Some("sh".into()), args: Some(vec!["-c".into()]), cwd: Some("/tmp".into()) },
+            HostReq::Respawn { req_id: 9, app: 3, cmd: Some("sh".into()), args: Some(vec!["-c".into()]), cwd: Some("/tmp".into()), env: vec![], tmux: None },
         ];
         for m in msgs {
             let mut buf: Vec<u8> = Vec::new();
@@ -517,9 +586,9 @@ mod tests {
         let legacy = b"{\"Respawn\":{\"req_id\":1,\"app\":2}}\n";
         let mut r = std::io::BufReader::new(&legacy[..]);
         match recv::<HostReq, _>(&mut r).unwrap().unwrap() {
-            HostReq::Respawn { req_id, app, cmd, args, cwd } => {
+            HostReq::Respawn { req_id, app, cmd, args, cwd, env, tmux } => {
                 assert_eq!((req_id, app), (1, 2));
-                assert_eq!((cmd, args, cwd), (None, None, None));
+                assert_eq!((cmd, args, cwd, env, tmux), (None, None, None, vec![], None));
             }
             other => panic!("expected Respawn, got {other:?}"),
         }
@@ -545,7 +614,7 @@ mod tests {
     /// MIN_COMPAT stays 0 (nothing is old enough to break), so only the version moves.
     #[test]
     fn proto_version_is_pinned_with_compat_unchanged() {
-        assert_eq!(PROTO_VERSION, 13, "a protocol change must bump this on purpose");
+        assert_eq!(PROTO_VERSION, 14, "a protocol change must bump this on purpose");
         assert_eq!(MIN_COMPAT, 0, "nothing is old enough to force an apphost restart");
     }
 
@@ -775,5 +844,59 @@ mod tests {
             HostEvt::Frame { scroll_offset, .. } => assert_eq!(scroll_offset, 0),
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn v13_spawn_without_env_or_tmux_parses_with_defaults() {
+        let legacy = br#"{"Spawn":{"req_id":1,"cmd":"sh","args":["-c","echo hi"],"cwd":null,"cols":80,"rows":24}}
+"#;
+        let mut r = std::io::BufReader::new(&legacy[..]);
+        match recv::<HostReq, _>(&mut r).unwrap().unwrap() {
+            HostReq::Spawn { req_id, cmd, args, cwd, cols, rows, env, tmux } => {
+                assert_eq!(req_id, 1);
+                assert_eq!(cmd, "sh");
+                assert_eq!(args, vec!["-c", "echo hi"]);
+                assert_eq!(cwd, None);
+                assert_eq!(cols, 80);
+                assert_eq!(rows, 24);
+                assert_eq!(env, Vec::<(String, String)>::new());
+                assert_eq!(tmux, None);
+            }
+            other => panic!("expected Spawn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_reader_skips_new_spawn_fields_and_applist_viewers() {
+        let mut buf: Vec<u8> = Vec::new();
+        send(&mut buf, &HostReq::Spawn {
+            req_id: 7, cmd: "sh".into(), args: vec!["-c".into()], cwd: None, cols: 80, rows: 24,
+            env: vec![("K".into(), "V".into())], tmux: Some("/tmp/tmux.sock".into()),
+        }).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        let spawn = &v["Spawn"];
+        assert_eq!(spawn["env"][0][0], "K");
+        assert_eq!(spawn["tmux"], "/tmp/tmux.sock");
+        #[derive(Deserialize)]
+        struct OldSpawn { req_id: u64, cmd: String, cols: i32, rows: i32 }
+        let old: OldSpawn = serde_json::from_value(spawn.clone()).unwrap();
+        assert_eq!(old.req_id, 7);
+        assert_eq!(old.cmd, "sh");
+        assert_eq!(old.cols, 80);
+        assert_eq!(old.rows, 24);
+
+        let entry = AppListEntry {
+            app: 1, cmd: "sh".into(), args: vec![], pid: None, cols: 80, rows: 24,
+            age_secs: 0, alive: true, meta: vec![], title: None, cwd: None, viewers: 2,
+        };
+        let mut buf2: Vec<u8> = Vec::new();
+        send(&mut buf2, &HostEvt::AppList { apps: vec![entry] }).unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&buf2).unwrap();
+        assert_eq!(v2["AppList"]["apps"][0]["viewers"], 2);
+        #[derive(Deserialize)]
+        struct OldEntry { app: u64, cmd: String }
+        let old_e: OldEntry = serde_json::from_value(v2["AppList"]["apps"][0].clone()).unwrap();
+        assert_eq!(old_e.app, 1);
+        assert_eq!(old_e.cmd, "sh");
     }
 }

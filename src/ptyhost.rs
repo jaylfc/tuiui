@@ -305,17 +305,22 @@ impl AppInstance {
         cols: i32,
         rows: i32,
         cwd: Option<&std::path::Path>,
+        env: Option<Vec<(String, String)>>,
+        tmux: Option<String>,
     ) -> std::io::Result<AppInstance> {
-        AppInstance::spawn_waking(cmd, args, cols, rows, cwd, Wakers::default())
+        AppInstance::spawn_waking(cmd, args, cols, rows, cwd, env, tmux, Wakers::default())
     }
 
     /// Like [`spawn`](Self::spawn); every change to the app also wakes `wakers`.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_waking(
         cmd: &str,
         args: &[String],
         cols: i32,
         rows: i32,
         cwd: Option<&std::path::Path>,
+        env: Option<Vec<(String, String)>>,
+        _tmux: Option<String>,
         wakers: Wakers,
     ) -> std::io::Result<AppInstance> {
         let (cols, rows) = (cols.max(1) as u16, rows.max(1) as u16);
@@ -336,6 +341,16 @@ impl AppInstance {
         // Homebrew binaries in /opt/homebrew/bin) launch and get HOME/LANG.
         for (key, val) in std::env::vars() {
             builder.env(key, val);
+        }
+        // Apply spawn-time env vars, but ignore TERM, COLORTERM, TMUX, TMUX_PANE
+        // as they are managed by tuiui itself and must not leak into apps.
+        if let Some(env_vars) = env {
+            for (key, val) in env_vars {
+                match key.as_str() {
+                    "TERM" | "COLORTERM" | "TMUX" | "TMUX_PANE" => {},
+                    _ => builder.env(&key, &val),
+                }
+            }
         }
         // Pin TERM/COLORTERM to what the embedded emulator implements, letting
         // apps emit 24-bit color (captured here, re-emitted per the real terminal).
@@ -511,9 +526,13 @@ impl AppInstance {
                         bg: resolve_color(cell.bg, DEFAULT_BG),
                         attrs: CellAttrs {
                             bold: flags.contains(Flags::BOLD),
+                            dim: flags.contains(Flags::DIM),
                             italic: flags.contains(Flags::ITALIC),
                             underline: flags.contains(Flags::UNDERLINE),
-                            inverse: flags.contains(Flags::INVERSE),
+                            blink: false,
+                            reverse: flags.contains(Flags::INVERSE),
+                            hidden: flags.contains(Flags::HIDDEN),
+                            strike: flags.contains(Flags::STRIKEOUT),
                         },
                     },
                 );
@@ -563,6 +582,101 @@ impl AppInstance {
             lines.push(s);
         }
         (lines, total as u32)
+    }
+
+    /// Cell rows with runs of identical attributes and wrapping info, reply to
+    /// `HostReq::ReadCells`.
+    pub fn read_cells(&self, from: u32, count: u32) -> (Vec<crate::apphost::proto::CellRow>, u32, u32) {
+        use alacritty_terminal::grid::Dimensions;
+        let t = self.term.lock().unwrap();
+        let grid = t.grid();
+        let total = grid.total_lines();
+        let top = grid.topmost_line().0;
+        let screen_top = top.max(0) as u32;
+        let end = (from as usize).saturating_add(count as usize).min(total);
+        let mut rows = Vec::new();
+        for n in (from as usize)..end {
+            let line = &grid[Line(top + n as i32)];
+            let mut runs: Vec<crate::apphost::proto::CellRun> = Vec::new();
+            let mut cur_text = String::new();
+            let mut cur_fg: Option<crate::apphost::proto::CellColor> = None;
+            let mut cur_bg: Option<crate::apphost::proto::CellColor> = None;
+            let mut cur_attrs: Option<CellAttrs> = None;
+            for x in 0..grid.columns() {
+                let cell = &line[Column(x)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let fg = cell_color(cell.fg);
+                let bg = cell_color(cell.bg);
+                let attrs = CellAttrs {
+                    bold: cell.flags.contains(Flags::BOLD),
+                    dim: cell.flags.contains(Flags::DIM),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.contains(Flags::UNDERLINE),
+                    blink: false,
+                    reverse: cell.flags.contains(Flags::INVERSE),
+                    hidden: cell.flags.contains(Flags::HIDDEN),
+                    strike: cell.flags.contains(Flags::STRIKEOUT),
+                };
+                if cur_text.is_empty() {
+                    cur_text.push(ch);
+                    cur_fg = Some(fg.clone());
+                    cur_bg = Some(bg.clone());
+                    cur_attrs = Some(attrs);
+                } else if cur_fg.as_ref() == Some(&fg) && cur_bg.as_ref() == Some(&bg) && Some(attrs) == cur_attrs {
+                    cur_text.push(ch);
+                } else {
+                    let text = std::mem::take(&mut cur_text);
+                    let trimmed_end = text.trim_end_matches(' ').len();
+                    if trimmed_end > 0 {
+                        runs.push(crate::apphost::proto::CellRun {
+                            text: text[..trimmed_end].to_string(),
+                            fg: cur_fg.take().unwrap(),
+                            bg: cur_bg.take().unwrap(),
+                            attrs: cur_attrs.take().unwrap(),
+                            wrapped: false,
+                        });
+                    }
+                    cur_text.push(ch);
+                    cur_fg = Some(fg);
+                    cur_bg = Some(bg);
+                    cur_attrs = Some(attrs);
+                }
+            }
+            if !cur_text.is_empty() {
+                let trimmed_end = cur_text.trim_end_matches(' ').len();
+                if trimmed_end > 0 {
+                    runs.push(crate::apphost::proto::CellRun {
+                        text: cur_text[..trimmed_end].to_string(),
+                        fg: cur_fg.take().unwrap(),
+                        bg: cur_bg.take().unwrap(),
+                        attrs: cur_attrs.take().unwrap(),
+                        wrapped: false,
+                    });
+                }
+            }
+            // Plain text of the line (wide-char spacers skipped, tabs as spaces).
+            let mut text = String::new();
+            for x in 0..grid.columns() {
+                let cell = &line[Column(x)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c });
+            }
+            text.truncate(text.trim_end_matches(' ').len());
+            // A line is wrapped when the terminal continued it on the next row.
+            let wrapped = grid.columns() > 0
+                && line[Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE);
+            rows.push(crate::apphost::proto::CellRow {
+                text,
+                runs,
+                wrapped,
+            });
+        }
+        (rows, total as u32, screen_top)
     }
 
     /// Resize both the PTY (sends `SIGWINCH`) and the emulator grid.
@@ -767,6 +881,38 @@ fn resolve_color(c: AColor, default: Rgba) -> Rgba {
         AColor::Spec(rgb) => Rgba::rgb(rgb.r, rgb.g, rgb.b),
         AColor::Indexed(i) => idx_to_rgb(i),
         AColor::Named(n) => named_to_rgb(n, default),
+    }
+}
+
+/// Resolve an alacritty cell color into the protocol's color value (as the app set it).
+fn cell_color(c: AColor) -> crate::apphost::proto::CellColor {
+    use crate::apphost::proto::CellColor;
+    match c {
+        AColor::Spec(rgb) => CellColor::Rgb { r: rgb.r, g: rgb.g, b: rgb.b },
+        AColor::Indexed(i) => CellColor::Indexed(i),
+        AColor::Named(n) => {
+            use NamedColor::*;
+            match n {
+                Foreground | Background => CellColor::Default,
+                Black => CellColor::Indexed(0),
+                Red => CellColor::Indexed(1),
+                Green => CellColor::Indexed(2),
+                Yellow => CellColor::Indexed(3),
+                Blue => CellColor::Indexed(4),
+                Magenta => CellColor::Indexed(5),
+                Cyan => CellColor::Indexed(6),
+                White => CellColor::Indexed(7),
+                BrightBlack => CellColor::Indexed(8),
+                BrightRed => CellColor::Indexed(9),
+                BrightGreen => CellColor::Indexed(10),
+                BrightYellow => CellColor::Indexed(11),
+                BrightBlue => CellColor::Indexed(12),
+                BrightMagenta => CellColor::Indexed(13),
+                BrightCyan => CellColor::Indexed(14),
+                BrightWhite => CellColor::Indexed(15),
+                _ => CellColor::Default,
+            }
+        }
     }
 }
 
@@ -976,7 +1122,7 @@ mod tests {
     fn read_text_writes_a_tab_as_spaces_only() {
         // alacritty keeps a '\t' in the tab's first cell and blanks after it;
         // emitting both would double the gap. Text must match the columns.
-        let app = AppInstance::spawn("sh", &["-c".into(), "printf 'a\\tb'; sleep 5".into()], 20, 3, None).unwrap();
+        let app = AppInstance::spawn("sh", &["-c".into(), "printf 'a\\tb'; sleep 5".into()], 20, 3, None, None, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let line = loop {
             let (lines, _) = app.read_text(0, 50);
@@ -1041,7 +1187,7 @@ mod tests {
     /// captured once at the first reap, drained, and not recaptured.
     #[test]
     fn app_instance_exit_code_is_captured_once_and_drained() {
-        let mut app = AppInstance::spawn("sh", &["-c".into(), "exit 3".into()], 20, 3, None).unwrap();
+        let mut app = AppInstance::spawn("sh", &["-c".into(), "exit 3".into()], 20, 3, None, None, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while app.is_alive() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1053,3 +1199,4 @@ mod tests {
         assert_eq!(app.exit_code(), None, "a drained code is not recaptured");
     }
 }
+

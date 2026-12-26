@@ -36,8 +36,8 @@ fn cursor_overlays_inverse() {
     let mut comp = Compositor::new(2,1);
     let base = CellBuffer::new(2,1);
     let frame = comp.composite(&[Layer{z:0,origin:Point::new(0,0),buf:base,opacity:1.0,scissor:None}], Some(Point::new(1,0)));
-    assert!(frame.get(1,0).unwrap().attrs.inverse);
-    assert!(!frame.get(0,0).unwrap().attrs.inverse);
+    assert!(frame.get(1,0).unwrap().attrs.reverse);
+    assert!(!frame.get(0,0).unwrap().attrs.reverse);
 }
 
 #[test]

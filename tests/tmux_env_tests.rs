@@ -168,6 +168,8 @@ fn spawn_app(c: &mut Conn, host: &mut Host) -> u64 {
         cwd: None,
         cols: 80,
         rows: 24,
+        env: vec![],
+        tmux: None,
     });
     let (app, pid) = c.next("the spawn", |e| match e {
         HostEvt::Spawned { req_id: 1, app, pid } => Some((*app, *pid)),
@@ -186,6 +188,8 @@ fn respawn_app(c: &mut Conn, host: &mut Host, app: u64) {
         cmd: Some("sh".into()),
         args: Some(vec!["-c".into(), SCRIPT.into()]),
         cwd: None,
+        env: vec![],
+        tmux: None,
     });
     let pid = c.next("the respawn", |e| match e {
         HostEvt::Respawned { req_id: 2, app: a, pid } if *a == app => Some(*pid),

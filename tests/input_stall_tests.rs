@@ -310,7 +310,7 @@ fn a_viewer_says_when_input_was_not_delivered() {
         "view".to_string(),
         app.to_string(),
     ];
-    let mut view = tuiui::ptyhost::AppInstance::spawn("env", &args, 100, 30, None).expect("start the viewer");
+    let mut view = tuiui::ptyhost::AppInstance::spawn("env", &args, 100, 30, None, None, None).expect("start the viewer");
     poll("the viewer to show the app", || text_of(&view.snapshot()).contains("ready").then_some(()));
     // A bracketed paste: one input, over what is left of the queue.
     let paste = format!("\x1b[200~{}\x1b[201~", "x".repeat(2000));
