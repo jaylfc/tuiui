@@ -188,6 +188,14 @@ def _validate_config(config: dict) -> None:
             raise ValueError(f"rules[{i}].hint must be a string")
         if "on_modify" in rule and not isinstance(rule["on_modify"], bool):
             raise ValueError(f"rules[{i}].on_modify must be a boolean")
+        # Reject unknown rule keys so a mistyped key (e.g. "when_change")
+        # silently never fires instead of being ignored as a shape error.
+        known_rule_keys = {"name", "when_changed", "require_doc", "hint", "on_modify"}
+        for key in rule:
+            if key not in known_rule_keys:
+                raise ValueError(
+                    f"rules[{i}] ({rule.get('name', '?')}).{key} is not a known rule key"
+                )
     gate = config.get("gate", {})
     if not isinstance(gate, dict):
         raise ValueError("'gate' must be a table")
@@ -812,11 +820,6 @@ def _is_path_in_existing_app(path: str, existing_dirs: set[str]) -> bool:
     ):
         return parts[3] in existing_dirs
     return False
-
-
-def _git_commit_messages(base_ref: str) -> list[str]:
-    out = _run_git(["log", f"{base_ref}..HEAD", "--format=%B%x00"], ref=base_ref)
-    return [m for m in out.split("\x00") if m.strip()]
 
 
 def _git_commit_attribution(base_ref: str) -> list[tuple[str, str, str, set[str]]]:

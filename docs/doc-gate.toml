@@ -36,10 +36,9 @@ referenced_paths_scan = [
 # Deliberate tombstones: docs that explain a file was REMOVED must be able to
 # name it without failing the gate forever.
 ignore_tokens = []
-# Generated files the update-catalog workflow produces must never trigger or
-# satisfy a doc-gate rule: they are bot-committed catalogue output, not a
-# person's feature change. Read .github/workflows/update-catalog.yml and list
-# exactly the paths it writes.
+# Generated catalogue output the update-catalog workflow writes is listed here
+# so it never triggers or satisfies a doc-gate rule: it is bot-committed
+# catalogue output, not a person's feature change.
 ignore_paths = ["assets/catalog.json"]
 
 [[invariants.required_sections]]

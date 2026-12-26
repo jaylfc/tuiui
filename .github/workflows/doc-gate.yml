@@ -31,3 +31,5 @@ jobs:
         run: python3 scripts/check_doc_gate.py invariants
       - name: Run diff gate against origin/main
         run: python3 scripts/check_doc_gate.py diff-gate --base origin/main
+      - name: Run the ported unit tests
+        run: python3 -m unittest scripts.test_check_doc_gate -v
