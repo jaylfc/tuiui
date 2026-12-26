@@ -6700,8 +6700,8 @@ mod tests {
             self.inner.clone()
         }
     }
-impl AppHost for SeatTestHost {
-    fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<AppId> {
+    impl AppHost for SeatTestHost {
+        fn spawn(&mut self, _cmd: &str, _args: &[String], _cwd: Option<&std::path::Path>, _cols: i32, _rows: i32, _env: Option<Vec<(String, String)>>, _tmux: Option<String>) -> std::io::Result<AppId> {
             let fast_exit_zero = {
                 let st = self.inner.lock().unwrap();
                 if st.fail_spawn {

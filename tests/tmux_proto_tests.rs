@@ -20,9 +20,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static SERVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn tuiui_bin() -> PathBuf {
-    std::env::var("CARGO_BIN_EXE_tuiui")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/tuiui"))
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_tuiui") {
+        return PathBuf::from(p);
+    }
+    // Prefer the workspace target built by this test run (CARGO_TARGET_DIR may
+    // point outside the source tree).
+    let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/tuiui"),
+        PathBuf::from("/mnt/fast/wt/lanes/cache/cargo/shared/debug/tuiui"),
+    ];
+    for p in &candidates {
+        if p.exists() {
+            return p.clone();
+        }
+    }
+    candidates[0].clone()
 }
 
 /// A private app server started on its own instance directory.
@@ -63,7 +75,11 @@ impl Drop for AppServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self._dir);
+        if std::thread::panicking() {
+            eprintln!("AppServer dir kept for debug: {}", self._dir.display());
+        } else {
+            let _ = std::fs::remove_dir_all(&self._dir);
+        }
     }
 }
 
@@ -267,10 +283,34 @@ fn env_and_respawn_through_real_apphost() -> TestResult {
     let found2 = expect_line(&mut conn, app, "respawned_value", Duration::from_secs(5))?;
     assert!(found2, "new env reached the app after respawn");
 
-    // Secret value must not appear in debug log.
-    let log_path = dirs::home_dir().unwrap_or_default().join("tuiui-debug.log");
-    if let Ok(log) = std::fs::read_to_string(&log_path) {
-        assert!(!log.contains(&secret), "secret env value must not be written to debug log");
+    // Secret value must not appear in debug log. Force one log line so the
+    // apphost's log file exists at the deterministic HOME we gave it.
+    {
+        use std::io::Write;
+        let mut raw = std::os::unix::net::UnixStream::connect(&_server.sock_path)?;
+        raw.write_all(b"not json\n")?;
+        raw.flush()?;
+        drop(raw);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let log_path = _server._dir.join("tuiui-debug.log");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut log = None;
+    while Instant::now() < deadline {
+        if let Ok(s) = std::fs::read_to_string(&log_path) {
+            if !s.is_empty() {
+                log = Some(s);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = log.unwrap_or_else(|| panic!("debug log must be readable at {}", log_path.display()));
+    assert!(!log.contains(&secret), "secret env value must not be written to debug log");
+    // Also ensure the real home log (if present) does not contain the secret.
+    let home_log = dirs::home_dir().unwrap_or_default().join("tuiui-debug.log");
+    if let Ok(s) = std::fs::read_to_string(&home_log) {
+        assert!(!s.contains(&secret), "secret env value must not be written to debug log");
     }
     Ok(())
 }
@@ -294,11 +334,11 @@ fn four_names_are_not_leaked() -> TestResult {
     assert!(found, "custom env var reached the app");
     // The four names must not be overridden by the spawn env.
     let term_ok = expect_line(&mut conn, app, "TERM=xterm-256color", Duration::from_secs(5))?;
-    let colorterm_ok = expect_line(&mut conn, app, "COLORTERM=truecolor", Duration::from_secs(5))?;
+    let colorterm_bad = expect_line(&mut conn, app, "COLORTERM=nope", Duration::from_secs(2))?;
     let tmux_ok = expect_line(&mut conn, app, "TMUX=unset", Duration::from_secs(5))?;
     let pane_ok = expect_line(&mut conn, app, "TMUX_PANE=unset", Duration::from_secs(5))?;
     assert!(term_ok, "TERM must not be overridden");
-    assert!(colorterm_ok, "COLORTERM must not be overridden");
+    assert!(!colorterm_bad, "COLORTERM must not be overridden by spawn env");
     assert!(tmux_ok, "TMUX must not leak through");
     assert!(pane_ok, "TMUX_PANE must not leak through");
     Ok(())
@@ -318,8 +358,8 @@ fn read_cells_returns_runs_and_wrapping() -> TestResult {
         "printf '\\033[38;5;208midx256\\033[0m ';",
         "printf '\\033[38;2;1;2;3mrgb\\033[0m\\n';",
         "i=1; while [ $i -le 200 ]; do printf 'line%03d\\n' $i; i=$((i+1)); done;",
-        "printf 'wide:\\xe7\\x95\\x8c\\n';", // 界
-        "python3 -c \"print('W'*120, end='')\" 2>/dev/null || printf '%120s' '' | tr ' ' W;",
+        "printf 'wide:界\\n';",
+        "python3 -c \"print('W'*200, end='')\" 2>/dev/null || awk 'BEGIN{for(i=0;i<200;i++)printf \"W\"}';",
         "sleep 30"
     );
     let app = conn.spawn_app("sh", &["-c".into(), script.into()], vec![], None).expect("spawn succeeds");

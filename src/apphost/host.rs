@@ -408,9 +408,9 @@ impl AppHost for LocalAppHost {
         self.apps.get(&id).map(|a| a.read_text(from, count))
     }
 
-fn read_cells(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<crate::apphost::proto::CellRow>, u32, u32)> {
-    self.apps.get(&id).map(|a| a.read_cells(from, count))
-}
+    fn read_cells(&self, id: AppId, from: u32, count: u32) -> Option<(Vec<crate::apphost::proto::CellRow>, u32, u32)> {
+        self.apps.get(&id).map(|a| a.read_cells(from, count))
+    }
 
     fn bracketed_paste(&self, id: AppId) -> bool {
         self.apps.get(&id).map(|a| a.bracketed_paste()).unwrap_or(false)

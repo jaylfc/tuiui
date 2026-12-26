@@ -260,8 +260,8 @@ pub struct AppListEntry {
     /// The app's own OSC 0/2 title (v3+).
     #[serde(default)]
     pub title: Option<String>,
-/// The working directory the app was spawned in (v5+; `None` = unknown /
-/// old apphost).
+    /// The working directory the app was spawned in (v5+; `None` = unknown /
+    /// old apphost).
     #[serde(default)]
     pub cwd: Option<String>,
     /// The number of connections watching exactly this app (v14+). The desktop,

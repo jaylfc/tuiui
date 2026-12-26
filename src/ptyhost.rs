@@ -1199,4 +1199,3 @@ mod tests {
         assert_eq!(app.exit_code(), None, "a drained code is not recaptured");
     }
 }
-
