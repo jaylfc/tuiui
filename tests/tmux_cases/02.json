@@ -1,0 +1,10 @@
+[
+  {
+    "id": "fmt-probe-three",
+    "from": "tsk-sztk3f probe",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "x"]],
+    "mask": [],
+    "state": "same"
+  }
+]
