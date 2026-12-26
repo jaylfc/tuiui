@@ -31,6 +31,10 @@ carry user-visible feature work and the occasional breaking config change.
 - **45 more apps in the store.** Newly listed in awesome-tuis, each with a recipe that brings what it needs. Among them the coding agents AgenC Core, Keen Code and SynapsCLI, the file managers elio and FileView, and Mole, sabiql, sshs, lfk, linear-tui and xleak. Find them in the store by name or category.
 
 ### Changed
+- **Ctrl+Space pressed twice now sends Ctrl+Space to the program in the window, as `tuiui view` already does.**
+  - **Why:** a program in a tuiui window could never receive Ctrl+Space (the byte 0): the desktop took it as its leader. Emacs needs it to set the mark.
+  - **What:** pressing the leader twice sends `ClientMsg::Key(vec![0])` to the focused app; leader then plain Space still opens the Spotlight launcher.
+  - **Rollback:** reinstall the previous version.
 - **A typed letter shows up sooner, and the desktop rests while nothing happens.**
   - **Why:** the desktop looked about 60 times a second whether an app, a key or a `tuiui` command had brought something. So a letter waited for the next look, twice: on its way to the app and on its way back.
   - **What:** it sleeps until something happens and then acts at once; still at most about 60 pictures a second. Four times a second it looks for what only time brings; a new file in the desktop folder shows up within about two seconds, as before.

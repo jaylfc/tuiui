@@ -35,6 +35,7 @@ pub fn help_sections() -> &'static [HelpSection] {
             title: "Apps",
             rows: &[
                 ("Space", "spotlight search"),
+                ("leader twice", "send Ctrl+Space (byte 0) to the app"),
                 ("a", "app menu"),
                 ("s / ,", "store / settings"),
                 ("A", "activity monitor"),

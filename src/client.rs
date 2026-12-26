@@ -207,25 +207,27 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                             _ => {}
                         }
                     } else if leader {
-                        leader = false;
-                        match k.code {
-                            KeyCode::Char(' ') => send(&mut out_stream, &ClientMsg::ToggleSpotlight)?,
-                            KeyCode::Char('a') => send(&mut out_stream, &ClientMsg::ToggleMenu)?,
-                            KeyCode::Char('m') | KeyCode::Char('M') => send(&mut out_stream, &ClientMsg::MaximizeFocused)?,
-                            KeyCode::Char('n') | KeyCode::Char('N') => send(&mut out_stream, &ClientMsg::MinimizeFocused)?,
-                            KeyCode::Char('[') | KeyCode::Left => send(&mut out_stream, &ClientMsg::SnapFocused(SnapZone::Left))?,
-                            KeyCode::Char(']') | KeyCode::Right => send(&mut out_stream, &ClientMsg::SnapFocused(SnapZone::Right))?,
-                            KeyCode::Char('s') | KeyCode::Char('S') => send(&mut out_stream, &ClientMsg::OpenStore)?,
-                            KeyCode::Char(',') => send(&mut out_stream, &ClientMsg::OpenSettings)?,
-                            KeyCode::Char('A') => send(&mut out_stream, &ClientMsg::OpenActivity)?,
-                            KeyCode::Char('?') | KeyCode::Char('h') => send(&mut out_stream, &ClientMsg::ToggleHelp)?,
-                            KeyCode::Char('r') | KeyCode::Char('R') => send(&mut out_stream, &ClientMsg::RenameFocused)?,
-                            KeyCode::Char('t') => send(&mut out_stream, &ClientMsg::TileAll)?,
-                            KeyCode::Char('T') => send(&mut out_stream, &ClientMsg::ToggleAutoTile)?,
-                            KeyCode::Char(c @ '1'..='9') => send(&mut out_stream, &ClientMsg::SendToCell(c as u8 - b'0'))?,
-                            KeyCode::Char('q') => break,                       // detach (apps persist)
-                            KeyCode::Char('Q') => send(&mut out_stream, &ClientMsg::AskShutdown)?,
-                            _ => {}
+                        if let Some(msg) = leader_key(&mut leader, k.code, k.modifiers) {
+                            send(&mut out_stream, &msg)?;
+                        } else {
+                            match k.code {
+                                KeyCode::Char('a') => send(&mut out_stream, &ClientMsg::ToggleMenu)?,
+                                KeyCode::Char('m') | KeyCode::Char('M') => send(&mut out_stream, &ClientMsg::MaximizeFocused)?,
+                                KeyCode::Char('n') | KeyCode::Char('N') => send(&mut out_stream, &ClientMsg::MinimizeFocused)?,
+                                KeyCode::Char('[') | KeyCode::Left => send(&mut out_stream, &ClientMsg::SnapFocused(SnapZone::Left))?,
+                                KeyCode::Char(']') | KeyCode::Right => send(&mut out_stream, &ClientMsg::SnapFocused(SnapZone::Right))?,
+                                KeyCode::Char('s') | KeyCode::Char('S') => send(&mut out_stream, &ClientMsg::OpenStore)?,
+                                KeyCode::Char(',') => send(&mut out_stream, &ClientMsg::OpenSettings)?,
+                                KeyCode::Char('A') => send(&mut out_stream, &ClientMsg::OpenActivity)?,
+                                KeyCode::Char('?') | KeyCode::Char('h') => send(&mut out_stream, &ClientMsg::ToggleHelp)?,
+                                KeyCode::Char('r') | KeyCode::Char('R') => send(&mut out_stream, &ClientMsg::RenameFocused)?,
+                                KeyCode::Char('t') => send(&mut out_stream, &ClientMsg::TileAll)?,
+                                KeyCode::Char('T') => send(&mut out_stream, &ClientMsg::ToggleAutoTile)?,
+                                KeyCode::Char(c @ '1'..='9') => send(&mut out_stream, &ClientMsg::SendToCell(c as u8 - b'0'))?,
+                                KeyCode::Char('q') => break,                       // detach (apps persist)
+                                KeyCode::Char('Q') => send(&mut out_stream, &ClientMsg::AskShutdown)?,
+                                _ => {}
+                            }
                         }
                     } else if f.logs_focused {
                         match k.code {
@@ -578,6 +580,30 @@ pub(crate) fn to_mouse_input(
     Some(MouseInput { col: p.x, row: p.y, button, action, mods })
 }
 
+/// Leader-aware key mapping (pure; tested). `leader` is the armed state.
+/// The leader pressed again (Ctrl+Space twice, or leader then `KeyCode::Null`)
+/// sends a NUL byte to the app, as `tuiui view` does; leader then plain Space
+/// opens the Spotlight launcher. Returns `None` for every other key, which the
+/// caller's match dispatches as usual, and arms the leader when not armed.
+fn leader_key(leader: &mut bool, code: KeyCode, mods: KeyModifiers) -> Option<ClientMsg> {
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let is_leader = (ctrl && code == KeyCode::Char(' ')) || code == KeyCode::Null;
+    if *leader {
+        *leader = false;
+        if is_leader {
+            return Some(ClientMsg::Key(vec![0]));
+        }
+        if code == KeyCode::Char(' ') {
+            return Some(ClientMsg::ToggleSpotlight);
+        }
+        return None;
+    }
+    if is_leader {
+        *leader = true;
+    }
+    None
+}
+
 /// Serialize a [`ClientMsg`] as a newline-delimited JSON frame.
 fn send(stream: &mut UnixStream, msg: &ClientMsg) -> std::io::Result<()> {
     let mut buf = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
@@ -743,6 +769,49 @@ mod tests {
         ] {
             assert_eq!(classify(&encode_key(code, mods)), None, "{code:?} {mods:?}");
         }
+    }
+
+    #[test]
+    fn leader_then_space_opens_spotlight() {
+        let mut leader = true;
+        let none = KeyModifiers::NONE;
+        match leader_key(&mut leader, KeyCode::Char(' '), none) {
+            Some(ClientMsg::ToggleSpotlight) => {}
+            got => panic!("expected ToggleSpotlight, got {got:?}"),
+        }
+        assert!(!leader, "leader is consumed");
+    }
+
+    #[test]
+    fn leader_then_ctrl_space_sends_nul() {
+        let mut leader = true;
+        let ctrl = KeyModifiers::CONTROL;
+        match leader_key(&mut leader, KeyCode::Char(' '), ctrl) {
+            Some(ClientMsg::Key(bytes)) if bytes == vec![0] => {}
+            got => panic!("expected Key(vec![0]), got {got:?}"),
+        }
+        assert!(!leader);
+    }
+
+    #[test]
+    fn leader_then_null_sends_nul() {
+        let mut leader = true;
+        match leader_key(&mut leader, KeyCode::Null, KeyModifiers::NONE) {
+            Some(ClientMsg::Key(bytes)) if bytes == vec![0] => {}
+            got => panic!("expected Key(vec![0]), got {got:?}"),
+        }
+        assert!(!leader);
+    }
+
+    #[test]
+    fn ctrl_space_arms_leader_when_not_armed() {
+        let mut leader = false;
+        let ctrl = KeyModifiers::CONTROL;
+        match leader_key(&mut leader, KeyCode::Char(' '), ctrl) {
+            None => {}
+            got => panic!("expected None, got {got:?}"),
+        }
+        assert!(leader);
     }
 }
 
