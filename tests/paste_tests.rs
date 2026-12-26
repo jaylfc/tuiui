@@ -95,6 +95,7 @@ fn run_paste(script: &str, expect_2004: bool) -> String {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     let mut comp = Compositor::new(80, 24);
     // Wait for the app to be ready (prints READY after setting its modes).

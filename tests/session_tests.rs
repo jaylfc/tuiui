@@ -6,7 +6,7 @@ use tuiui::geometry::Point;
 #[test]
 fn launching_app_creates_window_and_dock_entry() {
     let mut core = SessionCore::new(80, 24, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 2".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 2".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     let frame = core.build_frame();
     // a window layer + menubar + dock present
     assert!(frame.layers.len() >= 3);
@@ -17,8 +17,8 @@ fn launching_app_creates_window_and_dock_entry() {
 #[test]
 fn click_dock_focuses_window() {
     let mut core = SessionCore::new(80, 24, Config::default());
-    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(),"sleep 2".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
-    core.apply(ClientMsg::Launch { name: "b".into(), command: "sh".into(), args: vec!["-c".into(),"sleep 2".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(),"sleep 2".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
+    core.apply(ClientMsg::Launch { name: "b".into(), command: "sh".into(), args: vec!["-c".into(),"sleep 2".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     // dock_regions returns (pill_index, Rect); apps "a" and "b" each get their own pill
     let items = core.dock_items_for_test();
     let regions = core.dock_regions();
@@ -284,7 +284,7 @@ fn desktop_image_icon_emits_thumbnail_placement() {
 fn app_graphics_placement_is_emitted_in_frame() {
     // Drive an AppInstance's GraphicsState directly, then assert build_frame emits it.
     let mut core = SessionCore::new(100, 30, Config::default());
-    core.apply(ClientMsg::Launch { name: "sh".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "sh".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     // Inject a placement+image into the launched app's graphics state via a test helper.
     let png = {
         let i = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
@@ -305,7 +305,7 @@ fn restore_rebuilds_app_window_from_meta() {
     // owns the app. We approximate this by reusing the same core: drop its window
     // mapping, then restore.
     let mut core = SessionCore::new(100, 30, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.sync_app_meta();
     let before = core.window_count();
     assert_eq!(before, 1);
@@ -321,7 +321,7 @@ fn restore_rebuilds_app_window_from_meta() {
 #[test]
 fn sync_app_meta_records_window_state() {
     let mut core = SessionCore::new(100, 30, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.sync_app_meta();
     // The app's meta is now populated (non-empty) for restore.
     assert!(core.app_meta_count_for_test() > 0);
@@ -358,7 +358,7 @@ fn mode_toggle_switches_view() {
 fn simple_mode_renders_focused_app_fullscreen_without_desktop() {
     use tuiui::chrome::menubar_mode_region;
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.apply(ClientMsg::MouseDown(Point::new(menubar_mode_region().x, 0)));
     assert!(core.simple_mode());
     let frame = core.build_frame();
@@ -372,7 +372,7 @@ fn simple_mode_renders_focused_app_fullscreen_without_desktop() {
 #[test]
 fn app_mouse_area_none_without_mouse_mode() {
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     // A bare shell hasn't enabled mouse reporting → no app area, passthrough off.
     assert!(core.app_mouse_area().is_none());
     core.shutdown();
@@ -383,7 +383,7 @@ fn app_mouse_area_suppressed_while_launcher_open() {
     // An open overlay (the Go launcher) must take the mouse — even over a focused
     // app — so clicking an app in the menu is never swallowed by passthrough.
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.apply(ClientMsg::ToggleMenu); // open the Go launcher
     assert!(core.launcher_open());
     assert!(core.app_mouse_area().is_none(), "no app passthrough area while the launcher is open");
@@ -393,7 +393,7 @@ fn app_mouse_area_suppressed_while_launcher_open() {
 #[test]
 fn two_same_app_windows_group_in_dock() {
     let mut core = SessionCore::new(120, 40, Config::default());
-    let launch = |c: &mut SessionCore| c.apply(ClientMsg::Launch { name: "Claude".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    let launch = |c: &mut SessionCore| c.apply(ClientMsg::Launch { name: "Claude".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     launch(&mut core);
     assert_eq!(core.dock_pill_count_for_test(), 1); // one window → one pill
     launch(&mut core);
@@ -405,13 +405,13 @@ fn two_same_app_windows_group_in_dock() {
 #[test]
 fn rename_changes_label_not_grouping() {
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "Claude".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "Claude".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.apply(ClientMsg::RenameFocused);
     for c in "appname".chars() { core.apply(ClientMsg::RenameChar(c)); }
     core.apply(ClientMsg::RenameCommit);
     assert_eq!(core.focused_label_for_test(), "appname");
     // a second Claude still groups with the renamed one (same app_key)
-    core.apply(ClientMsg::Launch { name: "Claude".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "Claude".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     assert_eq!(core.dock_pill_count_for_test(), 1);
     core.shutdown();
 }
@@ -421,7 +421,7 @@ fn clicking_titlebar_does_not_move_tiled_window() {
     // Regression: a plain click on a tiled window's titlebar (e.g. to rename it)
     // must NOT untile/move the window — only a real drag should.
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.apply(ClientMsg::SendToCell(1)); // tile into a grid cell
     let before = core.focused_window_rect_for_test().unwrap();
     // Click (down then up at the SAME titlebar point — no drag motion).
@@ -438,7 +438,7 @@ fn double_click_titlebar_full_sequence_keeps_tiled_window_put() {
     // Faithful repro of a real double-click on a tiled window's titlebar with
     // all-motion mouse: Down, Drag(same p), Up, Double, Up.
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.apply(ClientMsg::SendToCell(1));
     let before = core.focused_window_rect_for_test().unwrap();
     let p = Point::new(before.x + 2, before.y);
@@ -458,7 +458,7 @@ fn spurious_teleport_drag_does_not_fling_window() {
     // >half the screen (a click at the top yielded a drag to the bottom),
     // flinging the window off-screen. Such teleports must be ignored.
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "a".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     core.apply(ClientMsg::SendToCell(1));
     let before = core.focused_window_rect_for_test().unwrap();
     let p = Point::new(before.x + 2, before.y);
@@ -515,6 +515,7 @@ fn closing_app_window_requires_confirmation() {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     assert_eq!(core.window_count(), 1);
     let r = core.focused_window_rect_for_test().unwrap();
@@ -559,6 +560,7 @@ fn confirm_dialog_core() -> (SessionCore, Point) {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     let r = core.focused_window_rect_for_test().unwrap();
     let close = Point::new(r.x + r.w - 3, r.y);
@@ -719,6 +721,7 @@ fn app_that_exits_logs_one_close_with_its_command() {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     for _ in 0..100 {
         core.reap_dead();
@@ -778,7 +781,7 @@ fn dock_right_click_ignored_while_another_overlay_is_open() {
     // context menu underneath it: its click-capture runs before the launcher's,
     // so a hidden menu would silently eat the next click.
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     let before = core.focused_window_rect_for_test().unwrap();
     let items = core.dock_items_for_test();
     let (_, pill) = tuiui::chrome::dock_hit_regions(120, 40, &items)[0];
@@ -808,7 +811,7 @@ fn dock_ctx_menu_stays_on_screen_on_tiny_terminal() {
 fn dock_right_click_reset_centres_at_half_size() {
     use tuiui::session::dock_ctx_row_rect;
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     let items = core.dock_items_for_test();
     let (_, pill) = tuiui::chrome::dock_hit_regions(120, 40, &items)[0];
     core.apply(ClientMsg::MouseRightDown(Point::new(pill.x, 39)));
@@ -825,7 +828,7 @@ fn dock_right_click_reset_centres_at_half_size() {
 fn dock_right_click_elsewhere_dismisses_without_acting() {
     use tuiui::session::dock_ctx_row_rect;
     let mut core = SessionCore::new(120, 40, Config::default());
-    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "shell".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     let before = core.focused_window_rect_for_test().unwrap();
     let items = core.dock_items_for_test();
     let (_, pill) = tuiui::chrome::dock_hit_regions(120, 40, &items)[0];
@@ -977,6 +980,7 @@ fn bare_cli_launch_via_client_msg_wraps_in_shell() {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     let (cmd, args) = core.focused_app_launch_cmd_for_test().expect("app launched");
     assert_eq!(cmd, "sh");
@@ -1003,6 +1007,7 @@ fn cli_launch_with_args_via_client_msg_runs_bare() {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     let (cmd, args) = core.focused_app_launch_cmd_for_test().expect("app launched");
     assert_eq!(cmd, "true");
@@ -1035,6 +1040,7 @@ fn claude_window_label_follows_osc_title_until_user_renames() {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     assert!(wait_for_label(&mut core, "First name"), "label follows Claude's title, glyph stripped");
     assert!(wait_for_label(&mut core, "Second"), "and keeps following it");
@@ -1052,13 +1058,13 @@ fn claude_window_label_follows_osc_title_until_user_renames() {
 fn other_apps_keep_their_label_unless_follow_app_titles() {
     let script = vec!["-c".into(), "printf '\\033]2;user@host: ~\\007'; sleep 30".into()];
     let mut core = SessionCore::new(100, 30, Config { apps: vec![], desktop_enabled: false, ..Config::default() });
-    core.apply(ClientMsg::Launch { name: "Shell".into(), command: "sh".into(), args: script.clone(), cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "Shell".into(), command: "sh".into(), args: script.clone(), cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     assert!(!wait_for_label(&mut core, "user@host: ~"), "a plain app's label is left alone by default");
     assert_eq!(core.focused_label_for_test(), "Shell");
 
     let cfg = Config { apps: vec![], desktop_enabled: false, follow_app_titles: true, ..Config::default() };
     let mut core = SessionCore::new(100, 30, cfg);
-    core.apply(ClientMsg::Launch { name: "Shell".into(), command: "sh".into(), args: script, cwd: None, maximized: false, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "Shell".into(), command: "sh".into(), args: script, cwd: None, maximized: false, answers: vec![], answer_timeout: 60, token: None });
     assert!(wait_for_label(&mut core, "user@host: ~"), "follow_app_titles opts every app in");
 }
 
@@ -1140,6 +1146,7 @@ fn launch_max(core: &mut SessionCore, maximized: bool) {
         maximized,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
 }
 
@@ -1186,7 +1193,7 @@ fn restore_keeps_a_maximized_window_maximized() {
     // A `launch --max` seat must stay maximized across a frontend reload: after
     // restore, a resize to a smaller desktop re-fits it to the work area.
     let mut core = SessionCore::new(160, 45, Config::default());
-    core.apply(ClientMsg::Launch { name: "seat".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: true, answers: vec![], answer_timeout: 60 });
+    core.apply(ClientMsg::Launch { name: "seat".into(), command: "sh".into(), args: vec!["-c".into(), "sleep 5".into()], cwd: None, maximized: true, answers: vec![], answer_timeout: 60, token: None });
     core.sync_app_meta();
     core.forget_windows_for_test();
     assert_eq!(core.restore_windows_from_host(), 1);
@@ -1219,6 +1226,7 @@ fn wheel_over_app_window_shows_its_scrollback() {
         maximized: true,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while !frame_has(&core, "newline 200") && std::time::Instant::now() < deadline {
@@ -1244,6 +1252,7 @@ fn launch_script(core: &mut SessionCore, script: &str) {
         maximized: true,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
 }
 
@@ -1347,6 +1356,7 @@ fn closing_a_window_drops_its_unmatched_answers() {
             keys: tuiui::sendkeys::encode_keys("Enter").unwrap(),
         }],
         answer_timeout: 60,
+        token: None,
     });
     let id = core.focused().expect("the launched window is focused");
     assert_eq!(core.auto_answers_for_test(id), 1, "the rule is pending");
