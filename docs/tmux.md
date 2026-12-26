@@ -72,7 +72,7 @@ How each row was checked:
 | tmux | tuiui 0.4.1 | Checked |
 |---|---|---|
 | `.tmux.conf`, options, plugins | No. tuiui has its own `~/.config/tuiui/config.toml` | code |
-| Formats, `#{...}` | No. `tuiui ps --json` has the facts as JSON | live |
+| Formats, `#{...}` | partly. `tuiui expand` supports `#{...}` format expansion, including conditions, comparisons, substitutions, trim/pad modifiers and short forms `#S #W #I #P #D #T #F #H`, but `m/r` gives 0 (no regex) and `s` leaves text with regex-meta characters unchanged. `tuiui ps --json` has the facts as JSON. | live |
 | Hooks | No. `tuiui ps --watch --json` prints changes, but looks once a second: an app that starts and ends in between can be missed ([details](protocol.md#live-list-tuiui-ps---watch---json)) | code |
 | `wait-for`, `pipe-pane` | No. `tuiui wait` waits for the state of a Claude Code app, or for the end of any app; other coding agents show as `unknown` | code |
 | `respawn-pane` | Yes: `tuiui restart`. It asks first, and takes no environment of its own | live |
