@@ -375,9 +375,6 @@ struct Launched {
     name: String,
 }
 
-/// Open an app window in the running desktop and wait until it can be addressed
-/// by its launch name. Shared by `launch` and the saved seats, so it never exits
-/// the process; the error is the whole line to print.
 /// A token `tuiui launch` puts on its `Launch` so the desktop can say which app
 /// it opened even when the program exits at once. Random enough per launch: the
 /// nanosecond clock, the process id and a counter, hex-encoded. No dependency,
@@ -492,6 +489,8 @@ fn await_named(app: u64, name: &str) -> bool {
     have
 }
 
+/// Open an app window in the running desktop and report the new app id.
+/// Waits until it can be addressed by its launch name when possible.
 fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
     use tuiui::session::ClientMsg;
     let base = la.command.rsplit('/').next().unwrap_or(&la.command).to_string();

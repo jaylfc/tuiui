@@ -865,10 +865,10 @@ pub struct SessionCore {
     lost: Option<LostServer>,
     /// Launches that wait for the next app server.
     launch_queue: LaunchQueue,
-            /// The last launches, keyed by token, for `tuiui launch`'s token
-            /// handshake. The daemon's control thread reads it; the session
-            /// writes it. Empty for in-process/test sessions (a private list).
-            launch_records: std::sync::Arc<LaunchRecords>,
+    /// The last launches, keyed by token, for `tuiui launch`'s token
+    /// handshake. The daemon's control thread reads it; the session
+    /// writes it. Empty for in-process/test sessions (a private list).
+    launch_records: std::sync::Arc<LaunchRecords>,
     /// tsk-b7wpsh review 13436 item B: a replacement has already been performed
     /// this daemon life. When the server that came up after it STILL reports
     /// another build (the service runs a different binary), the pump must not

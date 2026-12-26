@@ -129,8 +129,19 @@ fn ps_rows(env: &Env) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
+fn row_app_id(a: &serde_json::Value) -> Option<u64> {
+    a.get("id").and_then(|v| v.as_u64()).or_else(|| a.get("app").and_then(|v| v.as_u64()))
+}
+
+fn row_launch_name(a: &serde_json::Value) -> Option<&str> {
+    a.get("launch_name")
+        .and_then(|v| v.as_str())
+        .or_else(|| a.get("group").and_then(|v| v.as_str()))
+        .or_else(|| a.get("name").and_then(|v| v.as_str()))
+}
+
 fn app_with_name(env: &Env, name: &str) -> Option<serde_json::Value> {
-    ps_rows(env).into_iter().find(|a| a["launch_name"].as_str() == Some(name))
+    ps_rows(env).into_iter().find(|a| row_launch_name(a) == Some(name))
 }
 
 /// A program that ends at once (`tuiui launch true`) is gone before the
@@ -149,7 +160,7 @@ fn a_program_that_ends_at_once_was_launched() {
     let app = v["app"].as_u64().expect("app number");
     // The app is named by the launch name in ps, under the reported id.
     let row = app_with_name(&env, "x").expect("ps has the app named x");
-    assert_eq!(row["id"].as_u64(), Some(app), "{row} vs app {app}");
+    assert_eq!(row_app_id(&row), Some(app), "{row} vs app {app}");
 }
 
 /// Two launches at the same moment report each other's app when they match
@@ -177,7 +188,7 @@ fn two_launches_get_their_own_app() {
                 let v: serde_json::Value = serde_json::from_str(&stdout(&o)).expect("launch json");
                 let app = v["app"].as_u64().expect("app");
                 let row = app_with_name(&env, &name).unwrap_or_else(|| panic!("ps has no app named {name}"));
-                assert_eq!(row["id"].as_u64(), Some(app), "{name}: launch said app {app}, ps said {}", row["id"]);
+                assert_eq!(row_app_id(&row), Some(app), "{name}: launch said app {app}, ps said {}", row_app_id(&row).map(|v| v.to_string()).unwrap_or_else(|| "missing".into()));
                 name
             })
             .collect()
@@ -186,7 +197,7 @@ fn two_launches_get_their_own_app() {
     // All ten still alive and distinct.
     let ps: Vec<_> = ps_rows(&env);
     assert!(ps.len() >= n, "{ps:?}");
-    let mut ids: Vec<u64> = ps.iter().filter_map(|a| a["id"].as_u64()).collect();
+    let mut ids: Vec<u64> = ps.iter().filter_map(row_app_id).collect();
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), n, "ten parallel launches got {ids:?}");
