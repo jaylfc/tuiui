@@ -378,6 +378,12 @@ from the key branch (`src/client.rs:run`, the non-ctrl-alt branch) and from the
 ctrl-alt fallback (`src/client.rs:run`, the `ctrl_alt` branch). Shift is already
 reflected in the character crossterm reports.
 
+The desktop leader is `Ctrl+Space`. Leader then plain `Space` opens the
+Spotlight launcher; the leader pressed again -- `Ctrl+Space` twice, or leader
+then `KeyCode::Null` -- sends `ClientMsg::Key(vec![0])`, the NUL byte, to the
+focused app, so a program in a window can receive Ctrl+Space as tmux's
+`send-prefix` would.
+
 Paste: the client enables bracketed paste on the real terminal in
 `Terminal::enter` (`EnableBracketedPaste`) and disables it in `Terminal`'s
 `Drop` (the single restore path for detach, takeover, reload, system switch

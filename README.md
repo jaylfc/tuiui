@@ -45,6 +45,7 @@ tuiui uses a **leader key** (`Ctrl+Space`) so its shortcuts never collide with m
 | Shortcut | Action | Script / API |
 |---|---|---|
 | `Ctrl+Space` then `Space` | Spotlight launcher (type to filter, ↑/↓, Enter) | `tuiui msg '"ToggleSpotlight"'` |
+| `Ctrl+Space` twice | Send the Ctrl+Space byte (0) to the program in the window, as `tuiui view` does | |
 | `Ctrl+Space` then `a` | App menu (dropdown) | `tuiui msg '"ToggleMenu"'` |
 | `Ctrl+Space` then `m` / `n` | Maximize / minimize focused window | `tuiui msg '"MaximizeFocused"'` / `'"MinimizeFocused"'` |
 | `Ctrl+Space` then `[` / `]` (or `←` / `→`) | Snap focused window left / right half | `tuiui msg '{"SnapFocused":"Left"}'` (or `"Right"`) |
