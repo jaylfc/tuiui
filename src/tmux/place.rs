@@ -44,11 +44,13 @@ pub fn choose(
                 kind: PlaceKind::Named(dir),
             };
         }
-        // Any other PATH means the instance folder PATH.tuiui
-        let dir = path_obj.to_path_buf().join(".tuiui");
+        // Any other PATH means the instance folder PATH.tuiui (/run/x.sock.tuiui)
+        // Append ".tuiui" to the path string, not join as a child
+        let dir_str = format!("{}.tuiui", path_obj.display());
+        let dir = Path::new(&dir_str);
         return Place {
-            dir: dir.clone(),
-            kind: PlaceKind::Named(dir),
+            dir: dir.to_path_buf(),
+            kind: PlaceKind::Named(dir.to_path_buf()),
         };
     }
 
@@ -74,7 +76,8 @@ pub fn choose(
         }
 
         // -L NAME is the folder tmux-NAME beside the desktop's folder
-        let named_dir = desktop.join(format!("tmux-{name}"));
+        // "beside" means sibling, not inside desktop folder
+        let named_dir = desktop.parent().expect("desktop has parent").join(format!("tmux-{name}"));
         return Place {
             dir: named_dir.clone(),
             kind: PlaceKind::Named(named_dir),
@@ -141,16 +144,13 @@ pub fn is_private(dir: &Path, desktop: &Path) -> bool {
     if symlink_meta.map(|m| m.file_type().is_symlink()).unwrap_or(true) {
         return false;
     }
-    // Check it holds the real path of dir
-    let real_dir = match dir.canonicalize() {
-        Ok(p) => p,
+    // Check it holds the real path of dir by reading file contents
+    let content = match fs::read_to_string(&made_by_file) {
+        Ok(c) => c,
         Err(_) => return false,
     };
-    let real_made = match made_by_file.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    if real_made != real_dir {
+    let expected = dir.canonicalize().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    if content.trim() != expected {
         return false;
     }
     // Check the real path of dir is not the real path of desktop
@@ -158,22 +158,24 @@ pub fn is_private(dir: &Path, desktop: &Path) -> bool {
         Ok(p) => p,
         Err(_) => return false,
     };
+    let real_dir = match dir.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
     real_dir != real_desktop
 }
 
-pub fn mark_private(dir: &Path) -> io::Error {
+pub fn mark_private(dir: &Path) -> io::Result<()> {
     let made_by_file = dir.join("made-by-tmux");
     // Write the real path of dir into the file
     let content = match dir.canonicalize() {
         Ok(p) => p.to_string_lossy().to_string(),
         Err(_) => dir.to_path_buf().to_string_lossy().to_string(),
     };
-    if let Err(e) = fs::write(&made_by_file, content) {
-        return e;
-    }
+    fs::write(&made_by_file, &content)?;
     // Set permissions so only the owner can read/write
     let _ = fs::set_permissions(made_by_file, std::fs::Permissions::from_mode(0o600));
-    io::Error::other("marked private")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,8 +197,8 @@ mod tests {
         let desktop = Path::new("/home/user");
         let base = Path::new("/home/user/.tuiui");
         let place = choose(None, Some("/some/other/path"), None, desktop, base);
-        // PATH.tuiui
-        assert!(place.dir.ends_with(".tuiui"));
+        // PATH.tuiui - check via to_string since ends_with checks components
+        assert!(place.dir.to_string_lossy().ends_with(".tuiui"));
     }
 
     #[test]
@@ -213,7 +215,8 @@ mod tests {
         let desktop = Path::new("/home/user");
         let base = Path::new("/home/user/.tuiui");
         let place = choose(Some("myname"), None, None, desktop, base);
-        let expected = desktop.join("tmux-myname");
+        // -L NAME is the folder tmux-NAME beside the desktop's folder
+        let expected = desktop.parent().expect("desktop has parent").join("tmux-myname");
         assert_eq!(place.kind, PlaceKind::Named(expected));
     }
 

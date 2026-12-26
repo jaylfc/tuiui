@@ -79,7 +79,7 @@ How each row was checked:
 | Control mode (`-C`, `-CC`) | No | code |
 | `kill-session`, `kill-server` | `tuiui kill-app`, `tuiui kill`. Both ask first; a script gets a code to confirm with | live |
 | **Target finding** (`tuiui tmux has-session -t NAME`, `tuiui tmux list-panes -t $N`, etc.) | Yes | **live** |
-| **Show name** (`tuiui tmux show-name "a.b:c"`)` | Yes | **live** |
+| **Show name** (`tuiui tmux show-name "a.b:c"`) | Yes | **live** |
 | **Place choosing** (`tuiui tmux -S PATH`, `tuiui tmux -L NAME`, `TMUX` env) | Yes | **live** |
 | **Private directory** (`tuiui tmux is-private`, `mark-private`) | Yes | **live** |
 | **Hand over to real tmux** (`tuiui tmux hand-over`) | Yes | **live** |

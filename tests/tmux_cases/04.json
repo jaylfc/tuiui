@@ -1,0 +1,818 @@
+[
+  {
+    "id": "target-session-exact",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "target-session-prefix",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "o"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "target-session-ambiguous",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "on"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-exact-eq",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "=one"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "target-window-number",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "@0"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "target-pane-number",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-pane",
+        "-t",
+        "$0"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "target-default-missing",
+    "from": "taOS card tmux targets",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "target-pane-zero",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        "$0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "uses tuiui internal find, not tmux command"
+  },
+  {
+    "id": "target-pane-five-error",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        "$5"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "returns can't find pane: 5, not a tmux command"
+  },
+  {
+    "id": "target-window-five-error",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "window",
+        "@5"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "returns can't find window: 5, not a tmux command"
+  },
+  {
+    "id": "target-session-percent-number",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "%0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "uses %N session number syntax, not tmux command"
+  },
+  {
+    "id": "target-name-exact",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "one"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "session name exact match, not a tmux command"
+  },
+  {
+    "id": "target-name-prefix",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "o"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "session name prefix match, not a tmux command"
+  },
+  {
+    "id": "target-name-pattern-star",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "t*"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "pattern match with *, not a tmux command"
+  },
+  {
+    "id": "target-name-question",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "one?"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "pattern match with ?, not a tmux command"
+  },
+  {
+    "id": "target-dot-zero-pane",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        ".0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "pane .0 syntax, not a tmux command"
+  },
+  {
+    "id": "target-colon-zero-pane",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        ":0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "pane :0 syntax, not a tmux command"
+  },
+  {
+    "id": "target-colon-zero-window",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "window",
+        ":0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "window :0 syntax, not a tmux command"
+  },
+  {
+    "id": "target-name-colon-zero",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        "one:0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "name:0 syntax for window 0 of session, not a tmux command"
+  },
+  {
+    "id": "target-name-colon-dot-zero",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        "one:0.0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "name:0.0 syntax for pane 0.0 of session, not a tmux command"
+  },
+  {
+    "id": "target-name-at-number",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "window",
+        "name:@0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "name:@0 syntax for window 0, not a tmux command"
+  },
+  {
+    "id": "own-pane-in-list",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "activity": 5,
+        "app": 0
+      },
+      {
+        "name": "two",
+        "activity": 9,
+        "app": 1
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "",
+        "--own-pane",
+        "0"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "own_pane 0 with session app==0 in list, returns 0"
+  },
+  {
+    "id": "own-pane-not-in-list",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "activity": 5,
+        "app": 0
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "",
+        "--own-pane",
+        "5"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "own_pane 5 not in list, falls through to newest activity"
+  },
+  {
+    "id": "own-pane-nonexistent",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "activity": 5,
+        "app": 0
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        "",
+        "--own-pane",
+        "99"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "own_pane 99 not in list, no sessions, returns no current target"
+  },
+  {
+    "id": "no-current-target-empty",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "session",
+        ""
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "no sessions and no own_pane, returns no current target"
+  },
+  {
+    "id": "can't-find-pane-nope",
+    "from": "taOS card tmux targets new",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "find",
+        "--kind",
+        "pane",
+        "nope"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "returns can't find pane: nope per card spec"
+  },
+  {
+    "id": "place-s-wins",
+    "from": "taOS card tmux targets",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "place",
+        "-S",
+        "/some/path"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "place-l-default",
+    "from": "taOS card tmux targets",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "place",
+        "-L",
+        "default"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "place-l-named",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "place",
+        "-L",
+        "work"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "-L NAME creates folder beside desktop, not inside it"
+  },
+  {
+    "id": "place-s-not-apphost-sock",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "place",
+        "-S",
+        "/other/dir"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "-S PATH becomes PATH.tuiui, not PATH/.tuiui"
+  },
+  {
+    "id": "place-tmux-real",
+    "from": "taOS card tmux targets",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "place",
+        "TMUX",
+        "/other/socket"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "is-private-false-link",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/some/folder",
+        "/desktop"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "link to desktop folder returns false"
+  },
+  {
+    "id": "is-private-false-socket",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/run/tmux-1000",
+        "/home/user/Desktop"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "-S with real desktop socket path returns false"
+  },
+  {
+    "id": "is-private-false-dd",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/tmp/path/with/..",
+        "/desktop"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "path with .. in it returns false"
+  },
+  {
+    "id": "is-private-false-default",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/tmp/anything",
+        "/tmp/anything"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "-L default returns false (dir == desktop)"
+  },
+  {
+    "id": "is-private-false-tmux",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/tmp/test",
+        "/desktop"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "TMUX env set to desktop socket returns false"
+  },
+  {
+    "id": "is-private-false-copied",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/tmp/copied_dir",
+        "/other"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "copied made-by-tmux returns false"
+  },
+  {
+    "id": "is-private-true-marked",
+    "from": "taOS card tmux targets new",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "is-private",
+        "/tmp/marked_dir",
+        "/desktop"
+      ]
+    ],
+    "mask": [],
+    "state": "own",
+    "why": "folder marked by mark_private returns true"
+  },
+  {
+    "id": "hand-over-error",
+    "from": "taOS card tmux targets",
+    "sessions": [],
+    "run": [
+      [
+        "tuiui",
+        "tmux",
+        "hand-over"
+      ]
+    ],
+    "mask": [],
+    "state": "same"
+  }
+]
