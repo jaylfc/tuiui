@@ -162,12 +162,9 @@ fn handle_key(leader: &mut bool, code: KeyCode, mods: KeyModifiers) -> KeyOutcom
 }
 
 fn encoded(code: KeyCode, mods: KeyModifiers) -> KeyOutcome {
-    let mut bytes = crate::client::encode_key(code, mods);
+    let bytes = crate::client::encode_key(code, mods);
     if bytes.is_empty() {
         return KeyOutcome::Nothing;
-    }
-    if mods.contains(KeyModifiers::ALT) && matches!(code, KeyCode::Char(_)) {
-        bytes.insert(0, 0x1b);
     }
     KeyOutcome::Send(bytes)
 }
@@ -610,5 +607,14 @@ mod tests {
         // Alt+char is ESC-prefixed; extra navigation keys are encoded.
         assert_eq!(handle_key(&mut l, KeyCode::Char('b'), KeyModifiers::ALT), KeyOutcome::Send(b"\x1bb".to_vec()));
         assert_eq!(handle_key(&mut l, KeyCode::PageUp, none), KeyOutcome::Send(b"\x1b[5~".to_vec()));
+    }
+
+    #[test]
+    fn viewer_encodes_alt_and_function_keys() {
+        let mut l = false;
+        let none = KeyModifiers::NONE;
+        assert_eq!(handle_key(&mut l, KeyCode::Char('b'), KeyModifiers::ALT), KeyOutcome::Send(b"\x1bb".to_vec()));
+        assert_eq!(handle_key(&mut l, KeyCode::Enter, KeyModifiers::ALT), KeyOutcome::Send(b"\x1b\r".to_vec()));
+        assert_eq!(handle_key(&mut l, KeyCode::F(5), none), KeyOutcome::Send(b"\x1b[15~".to_vec()));
     }
 }
