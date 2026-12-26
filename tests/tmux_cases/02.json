@@ -1,9 +1,225 @@
 [
   {
-    "id": "fmt-probe-three",
-    "from": "tsk-sztk3f probe",
+    "id": "fmt-conditional-simple",
+    "from": "tsk-sztk3f format",
     "sessions": [{"name": "one", "cmd": "sleep 60"}],
-    "run": [["display-message", "-p", "-t", "one", "x"]],
+    "run": [["display-message", "-p", "-t", "one", "#{?session_attached,yes,no}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-conditional-zero",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{?0,yes,no}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-comparison-equals",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{==:a,a}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-comparison-not-equals",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{!=:a,b}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-comparison-less",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{<:10,9}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-comparison-greater",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{>:9,10}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-comparison-lte",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{<=:2,2}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-comparison-gte",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{>=:3,2}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-match-glob",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{m:on*,#{session_name}}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-match-regex-gives-zero",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{m/r:^o*,#{session_name}}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-substitution",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{s/o/0/:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-substitution-ignore-case",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{s/o/0/i:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-trim",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{=2:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-trim-negative",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{=-2:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-pad-positive",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{p5:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-pad-negative",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{p-5:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-b",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{b:pane_current_path}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-d",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{d:pane_current_path}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-q",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{q:pane_current_path}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-l",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{l:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-n",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{n:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-w",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{w:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-t",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{t:session_created}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-modifier-E",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{E:session_name}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-short-forms",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#S#W#I#P#D#T#F#H"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-nested-conditional",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{?#{==:#{pane_dead},1},dead,#{pane_current_command}}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-session-pane-index",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{session_name}:#{window_index}.#{pane_index}"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "fmt-tab-and-unit-separator",
+    "from": "tsk-sztk3f format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{session_name}\t#{pane_id}", "#{session_name}\x1f#{pane_id}"]],
     "mask": [],
     "state": "same"
   }

@@ -205,7 +205,13 @@ fn parse_action(expr: &str) -> Action {
     if let Some(rest) = expr.strip_prefix('?') {
         return match split_three(rest) {
             Some((c, y, n)) => Action::Cond(c, y, n),
-            None => Action::Plain(expr.to_string()),
+            None => {
+                let parts = split_top_level_comma_parts(rest);
+                if parts.len() == 2 {
+                    return Action::Cond(parts[0].clone(), parts[1].clone(), String::new());
+                }
+                Action::Plain(expr.to_string())
+            }
         };
     }
     for op in ["==", "!=", "<=", ">=", "<", ">", "||", "&&"] {
