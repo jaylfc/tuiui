@@ -26,7 +26,7 @@ use crate::launcher::Launcher;
 use crate::settings::Settings;
 use crate::activity::Activity;
 use crate::store::{self, Store};
-use crate::window::WindowId;
+use crate::window::{WindowId, WindowState};
 use crate::wm::{WindowManager, render_window};
 use crate::seatwatch::{self, SeatWatchState};
 use std::collections::HashMap;
@@ -696,6 +696,9 @@ pub struct SessionCore {
     /// passed the drag threshold. A plain click (or sub-threshold jitter) on a
     /// titlebar must NOT move/untile the window — only a real drag does.
     drag_start: Option<Point>,
+    /// Rect and state of the window when a titlebar move began. A swap gives
+    /// the other window this cell, not the position the drag has moved to.
+    drag_from: Option<(Rect, WindowState)>,
     drag_armed: bool,
     cursor: Point,
     /// Set when the user clicks the menubar quit button; polled by the loop.
@@ -906,6 +909,7 @@ impl SessionCore {
             h,
             drag: None,
             drag_start: None,
+            drag_from: None,
             drag_armed: false,
             cursor: Point::new(w / 2, h / 2),
             quit: false,
@@ -2876,6 +2880,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // Re-fit any maximized window and its app to the new work area.
                 self.sync_all_app_sizes();
                 self.auto_tile_if_enabled();
+                if self.cfg.auto_tile {
+                    // Every window just got a new tile, so a drag that began on
+                    // the old screen ends here: its first tile no longer exists.
+                    self.end_drag();
+                }
                 if self.simple {
                     if let Some(fid) = self.wm.focused() {
                         self.sync_app_size(fid);
@@ -4652,12 +4661,28 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
+    /// Forget the drag in progress, if any; windows stay where they are.
+    fn end_drag(&mut self) {
+        self.drag = None;
+        self.drag_start = None;
+        self.drag_from = None;
+        self.drag_armed = false;
+        self.drag_preview = None;
+    }
+
     /// Execute a resolved [`Action`] against the window manager and app state.
     fn exec(&mut self, action: Action, p: Point) {
         match action {
             Action::BeginMove(id) => {
                 self.wm.raise(id);
-                let r = self.wm.get(id).unwrap().rect;
+                let w = self.wm.get(id).unwrap();
+                let r = w.rect;
+                // A maximized window hands over the tile it had before that, not
+                // the whole work area: what a second maximize would restore.
+                self.drag_from = Some(match w.state {
+                    WindowState::Maximized => w.before_max.unwrap_or((w.restore_rect, WindowState::Floating)),
+                    state => (r, state),
+                });
                 self.drag = Some(Hit::Moving {
                     id,
                     grab_dx: p.x - r.x,
@@ -4784,9 +4809,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                         // the two windows; otherwise place into the target cell.
                         match self.window_in_cell(grid, row, col, id) {
                             Some(other) if self.cfg.auto_tile => {
-                                self.wm.swap_cells(id, other);
-                                self.sync_app_size(id);
-                                self.sync_app_size(other);
+                                if let Some(from) = self.drag_from {
+                                    self.wm.swap_cells(id, other, from);
+                                    self.sync_app_size(id);
+                                    self.sync_app_size(other);
+                                }
                             }
                             _ => {
                                 self.wm.send_to_cell(id, grid, row, col, self.cfg.tile_gap);
@@ -4795,10 +4822,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                         }
                     }
                 }
-                self.drag = None;
-                self.drag_start = None;
-                self.drag_armed = false;
-                self.drag_preview = None;
+                self.end_drag();
             }
             Action::None => {}
         }
@@ -8034,6 +8058,78 @@ mod tests {
         core.apply(ClientMsg::MouseDown(Point::new(10, 2)));
         core.pump_auto_answers();
         assert!(core.auto_answers_for_test(win) > 0, "a titlebar click must not end the rule");
+    }
+
+    /// Auto-tile on, two windows `a` and `b`; also their tiles. `b` has the focus.
+    fn two_tiled_windows() -> (SessionCore, Rect, Rect) {
+        let (_state, fake) = FakeAppHost::new();
+        let cfg = Config { auto_tile: true, desktop_enabled: false, ..Config::default() };
+        let mut core = SessionCore::with_apphost(80, 24, cfg, Box::new(fake));
+        for name in ["a", "b"] {
+            let launch = format!(r#"{{"Launch":{{"name":"{name}","command":"true","args":[]}}}}"#);
+            core.apply(serde_json::from_str(&launch).unwrap());
+        }
+        assert_eq!(core.window_count(), 2);
+        let a = focus_nth(&mut core, 0, "a");
+        let b = focus_nth(&mut core, 1, "b");
+        assert_ne!(a, b);
+        (core, a, b)
+    }
+
+    /// Click dock entry `i`, which must be `label`, and return its window's rect.
+    fn focus_nth(core: &mut SessionCore, i: usize, label: &str) -> Rect {
+        let (_, r) = core.dock_regions()[i];
+        core.apply(ClientMsg::MouseDown(Point::new(r.x + r.w / 2, r.y)));
+        assert_eq!(core.focused_label_for_test(), label);
+        core.focused_window_rect_for_test().unwrap()
+    }
+
+    /// Drag the first by its titlebar onto the top edge of the second one's
+    /// tile: they exchange tiles, and both stay visible.
+    #[test]
+    fn drag_titlebar_onto_other_cell_swaps_them() {
+        let (mut core, a, b) = two_tiled_windows();
+        // Clear of the control buttons, and within the snap threshold.
+        core.apply(ClientMsg::MouseDown(Point::new(a.x + 2, a.y)));
+        core.apply(ClientMsg::MouseDrag(Point::new(b.x + 2, b.y)));
+        core.apply(ClientMsg::MouseUp(Point::new(b.x + 2, b.y)));
+        assert_eq!(focus_nth(&mut core, 0, "a"), b);
+        assert_eq!(focus_nth(&mut core, 1, "b"), a);
+    }
+
+    /// The dragged window was maximized: the other one gets the tile it had
+    /// before that, not the whole screen.
+    #[test]
+    fn a_maximized_window_swaps_with_the_tile_it_had() {
+        let (mut core, a, b) = two_tiled_windows();
+        focus_nth(&mut core, 0, "a");
+        core.apply(ClientMsg::MaximizeFocused);
+        let full = core.focused_window_rect_for_test().unwrap();
+        assert_ne!(full, a);
+        core.apply(ClientMsg::MouseDown(Point::new(full.x + 2, full.y)));
+        core.apply(ClientMsg::MouseDrag(Point::new(b.x + 2, b.y)));
+        core.apply(ClientMsg::MouseUp(Point::new(b.x + 2, b.y)));
+        assert_eq!(focus_nth(&mut core, 0, "a"), b);
+        assert_eq!(focus_nth(&mut core, 1, "b"), a);
+    }
+
+    /// The screen changes size during a drag: every window has a new tile, so
+    /// the drop does nothing and no window ends outside the screen.
+    #[test]
+    fn a_resize_during_a_drag_ends_it() {
+        let (mut core, a, b) = two_tiled_windows();
+        core.apply(ClientMsg::MouseDown(Point::new(a.x + 2, a.y)));
+        core.apply(ClientMsg::MouseDrag(Point::new(b.x + 2, b.y)));
+        core.apply(ClientMsg::Resize { w: 50, h: 16 });
+        let new_a = focus_nth(&mut core, 0, "a");
+        let new_b = focus_nth(&mut core, 1, "b");
+        assert_ne!(new_a, new_b);
+        core.apply(ClientMsg::MouseUp(Point::new(new_a.x + 2, new_a.y)));
+        assert_eq!(focus_nth(&mut core, 0, "a"), new_a);
+        assert_eq!(focus_nth(&mut core, 1, "b"), new_b);
+        for r in [new_a, new_b] {
+            assert!(r.x >= 0 && r.x + r.w <= 50 && r.y + r.h <= 16, "{r:?} is outside the screen");
+        }
     }
 
     /// A fake app host whose respawn the test drives, like the real apphost: the

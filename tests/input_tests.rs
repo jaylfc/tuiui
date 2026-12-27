@@ -3,7 +3,7 @@ use tuiui::geometry::{Rect, Point};
 use tuiui::window::{Window, WindowId, WindowState};
 
 fn win(id: u64, rect: Rect, z: i32) -> Window {
-    Window { id: WindowId(id), title: "t".into(), rect, z, state: WindowState::Floating, restore_rect: rect, minimized: false }
+    Window { id: WindowId(id), title: "t".into(), rect, z, state: WindowState::Floating, restore_rect: rect, before_max: None, minimized: false }
 }
 
 #[test]

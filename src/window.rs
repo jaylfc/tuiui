@@ -49,6 +49,11 @@ pub struct Window {
     pub state: WindowState,
     /// Saved `rect` to restore when un-snapping or un-maximizing.
     pub restore_rect: Rect,
+    /// Rect and state from just before the last maximize. Restored by a second
+    /// maximize. `None` when the window has not been maximized, or the work
+    /// area changed while it was, so an old cell of another screen size is
+    /// never used.
+    pub before_max: Option<(Rect, WindowState)>,
     /// When `true` the window is hidden from the desktop but kept in the dock.
     pub minimized: bool,
 }

@@ -159,8 +159,95 @@ fn swap_cells_exchanges_two_windows() {
     let a = m.add_window("a".into(), Rect::new(0, 1, 3, 3));
     let b = m.add_window("b".into(), Rect::new(0, 1, 3, 3));
     m.tile_all(Grid { rows: 1, cols: 2 }, 0);
-    let (ra, rb) = (m.get(a).unwrap().rect, m.get(b).unwrap().rect);
-    m.swap_cells(a, b);
+    let (ra, sa) = {
+        let w = m.get(a).unwrap();
+        (w.rect, w.state)
+    };
+    let rb = m.get(b).unwrap().rect;
+    m.swap_cells(a, b, (ra, sa));
     assert_eq!(m.get(a).unwrap().rect, rb);
     assert_eq!(m.get(b).unwrap().rect, ra);
+}
+
+#[test]
+fn swap_cells_uses_the_cell_the_drag_started_in() {
+    let work = Rect::new(0, 1, 12, 6);
+    let mut m = WindowManager::new(work);
+    let a = m.add_window("a".into(), Rect::new(0, 1, 3, 3));
+    let b = m.add_window("b".into(), Rect::new(0, 1, 3, 3));
+    m.tile_all(Grid { rows: 1, cols: 2 }, 0);
+    let from = {
+        let w = m.get(a).unwrap();
+        (w.rect, w.state)
+    };
+    let other = {
+        let w = m.get(b).unwrap();
+        (w.rect, w.state)
+    };
+    // A drag calls move_to, which floats the window and lays it on the other.
+    m.move_to(a, other.0.x, other.0.y);
+    m.swap_cells(a, b, from);
+    let wa = m.get(a).unwrap();
+    let wb = m.get(b).unwrap();
+    assert_eq!((wa.rect, wa.state), other);
+    assert_eq!((wb.rect, wb.state), from);
+    assert_ne!(wa.rect, wb.rect);
+}
+
+#[test]
+fn maximize_toggle_restores_tiled_cell() {
+    let mut m = wm();
+    let a = m.add_window("a".into(), Rect::new(10, 5, 20, 8));
+    m.send_to_cell(a, Grid { rows: 2, cols: 2 }, 1, 0, 0);
+    let rect = m.get(a).unwrap().rect;
+    assert_eq!(m.get(a).unwrap().state, WindowState::Tiled { row: 1, col: 0 });
+    m.maximize_toggle(a);
+    assert_eq!(m.get(a).unwrap().rect, m.work_area());
+    assert_eq!(m.get(a).unwrap().state, WindowState::Maximized);
+    m.maximize_toggle(a);
+    let w = m.get(a).unwrap();
+    assert_eq!(w.rect, rect);
+    assert_eq!(w.state, WindowState::Tiled { row: 1, col: 0 });
+}
+
+#[test]
+fn maximize_toggle_restores_snapped_half() {
+    let mut m = wm();
+    let a = m.add_window("a".into(), Rect::new(10, 5, 20, 8));
+    m.snap(a, SnapZone::Right);
+    let rect = m.get(a).unwrap().rect;
+    assert_eq!(m.get(a).unwrap().state, WindowState::SnappedRight);
+    m.maximize_toggle(a);
+    assert_eq!(m.get(a).unwrap().state, WindowState::Maximized);
+    m.maximize_toggle(a);
+    let w = m.get(a).unwrap();
+    assert_eq!(w.rect, rect);
+    assert_eq!(w.state, WindowState::SnappedRight);
+}
+
+#[test]
+fn maximize_toggle_restores_floating_as_before() {
+    let mut m = wm();
+    let a = m.add_window("a".into(), Rect::new(10, 5, 20, 8));
+    m.maximize_toggle(a);
+    m.maximize_toggle(a);
+    let w = m.get(a).unwrap();
+    assert_eq!(w.rect, Rect::new(10, 5, 20, 8));
+    assert_eq!(w.state, WindowState::Floating);
+}
+
+#[test]
+fn maximize_toggle_after_work_area_change_restores_floating() {
+    let mut m = wm();
+    let a = m.add_window("a".into(), Rect::new(10, 5, 20, 8));
+    m.send_to_cell(a, Grid { rows: 1, cols: 2 }, 0, 0, 0);
+    let cell = m.get(a).unwrap().rect;
+    m.maximize_toggle(a);
+    m.set_work_area(Rect::new(0, 1, 60, 18));
+    assert_eq!(m.get(a).unwrap().rect, Rect::new(0, 1, 60, 18));
+    m.maximize_toggle(a);
+    let w = m.get(a).unwrap();
+    assert_eq!(w.state, WindowState::Floating);
+    assert_eq!(w.rect, Rect::new(10, 5, 20, 8));
+    assert_ne!(w.rect, cell);
 }
