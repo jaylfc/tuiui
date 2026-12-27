@@ -1,0 +1,1486 @@
+[
+  {
+    "id": "target-session-number-session",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "$0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-number-session",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "$0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-number-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "@0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-number-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "@0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-number-pane",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "%0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-number-pane",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "%0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-no-session-9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "$9"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-no-session-9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "$9"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-no-window-9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "@9"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-no-window-9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "@9"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-no-pane-9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "%9"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-no-pane-9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "%9"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-digit-in-name",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "x1"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-digit-in-name",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "x1"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-name",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-name",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-name-colon",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-name-colon",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-name-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-name-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-name-window-pane",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:0.0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-name-window-pane",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:0.0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-name-dot-pane",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:.0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-name-dot-pane",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:.0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-window-5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:5"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-window-5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:5"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-pane-5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:0.5"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-pane-5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:0.5"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-dot-pane-5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "one:.5"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-dot-pane-5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "one:.5"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-start",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "tw"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-start",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "tw"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-start-of-two",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "on"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-start-of-two",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "on"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-pattern-of-two",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "on*"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-pattern-of-two",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "on*"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-pattern",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "t?o"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-pattern",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "t?o"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-class",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "[t]wo"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-class",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "[t]wo"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-class-not",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "[!o]wo"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-class-not",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "[!o]wo"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-exact",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "=one"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-exact",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "=one"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-exact-start",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "=on"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-exact-start",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "=on"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-exact-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "=one:0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-exact-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "=one:0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-missing",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "nope"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-missing",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "nope"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-missing-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "nope:0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-missing-window",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "nope:0"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-not-ascii",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "èx"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-not-ascii",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "èx"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-session-mouse",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "has-session",
+        "-t",
+        "="
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "target-pane-mouse",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "once",
+        "cmd": "sleep 60"
+      },
+      {
+        "name": "two",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "capture-pane",
+        "-p",
+        "-t",
+        "="
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  }
+]
