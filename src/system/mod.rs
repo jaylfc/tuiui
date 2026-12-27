@@ -210,8 +210,7 @@ pub fn exec_search_dirs() -> Vec<std::path::PathBuf> {
 }
 
 /// Run a command with a hard timeout, returning stdout on success.
-/// Never blocks longer than `secs`, plus a tenth of a second to finish
-/// reading; kills the child on timeout. This is the
+/// Never blocks longer than `secs`; kills the child on timeout. This is the
 /// **only** sanctioned way to shell out. It keeps a hung tool from freezing
 /// any caller (the poller or a control dispatch).
 pub fn run_capped(program: &str, args: &[&str], secs: u64) -> Option<String> {
@@ -229,16 +228,11 @@ pub fn run_capped_lossy(program: &str, args: &[&str], secs: u64) -> Option<Strin
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
 fn run_capped_bytes(program: &str, args: &[&str], secs: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::process::{Command, Stdio};
-    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
-    /// After the program has ended, how long to wait for the rest of its
-    /// output. A background process may hold the pipe open, so this stays
-    /// short, and the wait never runs past the deadline by more than this.
-    const OUTPUT_TAIL: Duration = Duration::from_millis(100);
-    const POLL: Duration = Duration::from_millis(20);
+    const POLL_MS: u64 = 20;
 
     let mut child = Command::new(program)
         .args(args)
@@ -247,111 +241,82 @@ fn run_capped_bytes(program: &str, args: &[&str], secs: u64) -> Option<Vec<u8>> 
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let Some(stdout) = child.stdout.take() else {
+    let end = |child: &mut std::process::Child| {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
     };
-    // Pieces, not one read at the end: the caller has whatever arrived even
-    // when the pipe never closes. The thread is not joined. It ends when the
-    // last writer closes the pipe, or when a send fails because nobody takes
-    // the pieces any more.
-    let (tx, rx) = mpsc::sync_channel(8);
-    std::thread::spawn(move || {
-        let mut stdout = stdout;
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            };
-            if tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    let mut pipe = child.stdout.take()?;
+    let fd = pipe.as_raw_fd();
+    // Our end only: the program's end of a pipe has flags of its own.
+    // SAFETY: `fd` is open for as long as `pipe` lives.
+    let set = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    };
+    if !set {
+        end(&mut child);
+        return None;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(secs);
     let mut out = Vec::new();
-    // `None` while the program is still running.
-    let mut ended: Option<(std::process::ExitStatus, Instant)> = None;
-
-    // The child is ours. A process it left in the background is not: kill
-    // only when `try_wait` says this child is still running, then wait so it
-    // is not left as a zombie.
-    let reap = |child: &mut std::process::Child| {
-        if matches!(child.try_wait(), Ok(None)) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    };
-    let push = |out: &mut Vec<u8>, piece: &[u8]| -> bool {
-        if out.len().saturating_add(piece.len()) > MAX_OUTPUT {
-            return false;
-        }
-        out.extend_from_slice(piece);
-        true
-    };
-
+    let mut open = true;
     loop {
-        if ended.is_none() {
-            match child.try_wait() {
-                Ok(Some(status)) => ended = Some((status, Instant::now())),
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+        // Asked BEFORE reading: everything an ended program wrote is in the
+        // pipe by then, so one read until it is empty has the whole answer. A
+        // process it left in the background may keep the pipe open; it is not
+        // ours, so it is neither waited for nor killed.
+        let ended = match child.try_wait() {
+            Ok(e) => e,
+            Err(_) => {
+                end(&mut child);
+                return None;
+            }
+        };
+        if open {
+            match read_ready(&mut pipe, &mut out) {
+                Some(more) => open = more,
+                None => {
+                    if ended.is_none() {
+                        end(&mut child);
+                    }
                     return None;
                 }
-                Ok(None) => {}
-                Err(_) => return None,
             }
         }
-
-        let now = Instant::now();
-        let wait = if let Some((_, at)) = ended {
-            let until = (at + OUTPUT_TAIL).min(deadline + OUTPUT_TAIL);
-            if now >= until {
-                while let Ok(piece) = rx.try_recv() {
-                    if !push(&mut out, &piece) {
-                        return None;
-                    }
-                }
-                break;
-            }
-            until.saturating_duration_since(now)
+        if let Some(status) = ended {
+            return status.success().then_some(out);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            end(&mut child);
+            return None;
+        }
+        let nap = left.min(Duration::from_millis(POLL_MS));
+        if open {
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd, and the count says one.
+            unsafe { libc::poll(&mut p, 1, nap.as_millis().max(1) as libc::c_int) };
         } else {
-            deadline.saturating_duration_since(now).min(POLL)
-        };
-
-        match rx.recv_timeout(wait) {
-            Ok(piece) => {
-                if !push(&mut out, &piece) {
-                    if ended.is_none() {
-                        reap(&mut child);
-                    }
-                    return None;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) if ended.is_some() => break,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) if ended.is_some() => break,
-            Err(RecvTimeoutError::Disconnected) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(left.min(POLL));
-            }
+            std::thread::sleep(nap);
         }
     }
+}
 
-    match ended {
-        Some((status, _)) if status.success() => Some(out),
-        _ => None,
+/// Read what is in the pipe now. `Some(true)`: empty for the moment,
+/// `Some(false)`: closed, `None`: more than [`MAX_OUTPUT`].
+fn read_ready(pipe: &mut std::process::ChildStdout, out: &mut Vec<u8>) -> Option<bool> {
+    use std::io::{ErrorKind, Read};
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return Some(false),
+            Ok(n) if out.len() + n > MAX_OUTPUT => return None,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Some(true),
+            Err(_) => return Some(false),
+        }
     }
 }
 
@@ -401,5 +366,14 @@ mod tests {
         let _got = run_capped("sh", &["-c", "yes x & exit 0"], 10);
         let took = started.elapsed();
         assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+
+    /// Every byte written before the end counts, also with the pipe held open.
+    #[test]
+    fn the_last_bytes_are_not_lost() {
+        for _ in 0..30 {
+            let got = run_capped_bytes("sh", &["-c", "sleep 2 & head -c 60000 /dev/zero"], 10);
+            assert_eq!(got.map(|b| b.len()), Some(60000));
+        }
     }
 }
