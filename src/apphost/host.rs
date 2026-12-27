@@ -235,7 +235,8 @@ impl LocalAppHost {
     /// marked `alive: false`. The live set is separate; the reply merges the
     /// two and skips any app that is live again.
     pub fn recent_entries(&self) -> Vec<crate::apphost::proto::AppListEntry> {
-        self.recent.iter().map(|r| r.entry.clone()).collect()
+        // An idle desktop removes nothing, so the age counts here too.
+        self.recent.iter().filter(|r| r.exited.elapsed().as_secs() <= RECENT_AGE_SECS).map(|r| r.entry.clone()).collect()
     }
 }
 
@@ -391,6 +392,12 @@ impl AppHost for LocalAppHost {
     }
 
     fn set_meta(&mut self, id: AppId, meta: Vec<u8>) {
+        // The name of an app that ended at once may arrive after its end.
+        if !self.apps.contains_key(&id) {
+            if let Some(r) = self.recent.iter_mut().find(|r| r.entry.app == id.0) {
+                r.entry.meta = meta.clone();
+            }
+        }
         self.meta.insert(id, meta);
     }
 
@@ -727,6 +734,21 @@ mod tests {
         assert_eq!(host.take_exit_code(id3), None, "a killed app reports no code");
         host.remove(id3);
         assert_eq!(host.remembered_exit(id3), None, "a killed app leaves nothing behind");
+    }
+
+    #[test]
+    fn a_name_that_comes_after_the_end_reaches_the_ended_app() {
+        let mut host = LocalAppHost::new();
+        let id = host.spawn("true", &[], None, 20, 5).expect("spawn");
+        host.remove(id);
+        host.set_meta(id, b"named".to_vec());
+        let ended = host.recent_entries();
+        assert_eq!(ended.iter().map(|e| (e.app, e.alive, e.meta.as_slice())).collect::<Vec<_>>(), [(id.0, false, b"named".as_slice())]);
+        // Nothing else has to end before an old one goes.
+        if let Some(old) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(RECENT_AGE_SECS + 2)) {
+            host.recent[0].exited = old;
+            assert!(host.recent_entries().is_empty());
+        }
     }
 
     /// tsk-cednkh round-2 item 8: the bounded exit memory evicts by EXIT order

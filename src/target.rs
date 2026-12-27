@@ -51,6 +51,14 @@ pub fn reads_as_id(name: &str) -> bool {
     name.parse::<u64>().is_ok() || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The app list names an ended app for a while: it never competes with a
+/// running one.
+fn live_first(found: &mut Vec<&AppRef>) {
+    if found.iter().any(|a| a.alive) {
+        found.retain(|a| a.alive);
+    }
+}
+
 /// Resolve `target` against `apps`. Rules, in order:
 /// 1. a target that parses as a u64 is an id, even if an app is named "5";
 /// 2. a launch name wins over every current name, so no app can take another
@@ -74,9 +82,7 @@ pub fn resolve_app(target: &str, apps: &[AppRef]) -> Result<u64, TargetError> {
         _ => Some(Err(TargetError::Ambiguous(target.to_string(), found.iter().map(|a| a.id).collect()))),
     };
     let mut launched: Vec<&AppRef> = apps.iter().filter(|a| a.launch_name == target).collect();
-    if launched.iter().any(|a| a.alive) {
-        launched.retain(|a| a.alive);
-    }
+    live_first(&mut launched);
     let named: Vec<&AppRef> = launched.iter().copied().filter(|a| a.name == target).collect();
     if let [one] = named.as_slice() {
         return Ok(one.id);
@@ -84,12 +90,14 @@ pub fn resolve_app(target: &str, apps: &[AppRef]) -> Result<u64, TargetError> {
     if let Some(r) = pick(&launched) {
         return r;
     }
-    let exact: Vec<&AppRef> = apps.iter().filter(|a| a.name == target).collect();
+    let mut exact: Vec<&AppRef> = apps.iter().filter(|a| a.name == target).collect();
+    live_first(&mut exact);
     if let Some(r) = pick(&exact) {
         return r;
     }
     let want = target.to_lowercase();
     let starts = |n: &str| n.to_lowercase().starts_with(&want);
-    let prefix: Vec<&AppRef> = apps.iter().filter(|a| starts(&a.launch_name) || starts(&a.name)).collect();
+    let mut prefix: Vec<&AppRef> = apps.iter().filter(|a| starts(&a.launch_name) || starts(&a.name)).collect();
+    live_first(&mut prefix);
     pick(&prefix).unwrap_or_else(|| Err(TargetError::NoMatch(target.to_string())))
 }

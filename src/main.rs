@@ -466,7 +466,7 @@ fn await_named(app: u64, name: &str) -> bool {
         apps.iter()
             .any(|a| a.app == app && tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name))
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut have = query_app_list().map(|l| named(&l.apps)).unwrap_or(false);
     while !have && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
@@ -566,7 +566,9 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
                 // The app number is the desktop's, not a diff. Wait for the name
                 // (so `launch --name x` then `send x` works) unless the app
                 // already exited, in which case there is no name to wait for.
-                await_named(app, &name);
+                if !await_named(app, &name) {
+                    tuiui::dbg_log(&format!("launch: app {app} has no name {name:?} yet, or has ended"));
+                }
                 return Ok(Launched { app, pid, name });
             }
             Probe::Answered(LaunchAnswer::Error(e)) => return Err(e),
@@ -574,7 +576,7 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             Probe::Answered(LaunchAnswer::Waiting) | Probe::Pending => {}
             Probe::Closed => {
                 // The desktop does not know the request: today's behaviour.
-                return launch_old_diff(&name, &command, &known, away, limit);
+                return launch_old_diff(&name, &command, &known, away, limit, deadline);
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -593,18 +595,21 @@ fn launch_old_diff(
     name: &str,
     command: &str,
     known: &std::collections::HashMap<u64, Option<u32>>,
-    away: bool,
+    mut away: bool,
     limit: u64,
+    deadline: std::time::Instant,
 ) -> Result<Launched, String> {
     let same_cmd = |a: &str| a == command || a.rsplit('/').next() == command.rsplit('/').next();
-    let deadline = std::time::Instant::now() + Duration::from_secs(limit);
     let named = |a: &tuiui::apphost::AppListEntry| {
         tuiui::session::decode_window_meta(&a.meta).is_some_and(|m| m.group == name)
     };
     loop {
         let now = match query_app_list() {
             Ok(l) => l.apps,
+            // The app server ended or is being replaced: the desktop opens the
+            // app in the next one, which counts its apps from 1 again.
             Err(e) => {
+                away = true;
                 if std::time::Instant::now() >= deadline {
                     return Err(format!("{e}\ntuiui launch: the app opens as soon as the app server is back; do not launch it again"));
                 }
@@ -2188,7 +2193,9 @@ fn capture(args: &[String]) -> std::io::Result<()> {
     // A listed app with no retained text yet (just launched) is not an error:
     // it prints nothing and exits 0, so scripts can poll a fresh app.
     let (_, total) = c.read_text(app, 0, 0)?;
-    let lines = if total == 0 {
+    let lines = if total == 0 && !entry.alive {
+        no_app()
+    } else if total == 0 {
         Vec::new()
     } else {
         let (from, count) = tuiui::capture::tail_window(total, want, MAX_READ_LINES);
