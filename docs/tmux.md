@@ -5,10 +5,11 @@ differently, and what it does not do.
 
 **As of 2026-12-25: tuiui 0.4.1 beside tmux 3.5a, on Linux.** Not checked on macOS.
 
-tuiui is not a replacement for tmux in scripts today. There is no `tmux`
-command, it does not read `.tmux.conf`, and tools that call `tmux` do not see
-apps that run in tuiui. Both can run side by side, and tmux runs fine inside a
-tuiui window.
+tuiui is not a replacement for tmux in scripts today. `tuiui tmux` reads a
+tmux 3.5a command line, `-V` prints `tmux 3.5a`, and then every command says
+it is not built yet. It does not read `.tmux.conf`, and tools that call `tmux`
+do not see apps that run in tuiui. Both can run side by side, and tmux runs
+fine inside a tuiui window.
 
 How each row was checked:
 
@@ -40,8 +41,8 @@ How each row was checked:
 | Move and resize | Yes, with the mouse: windows float and may overlap | live |
 | Split a window into panes | No. Windows can be tiled beside each other instead | code |
 | Layouts | One grid with rows and columns you choose. `Ctrl+Space` then `t` tiles all windows, `T` keeps them tiled, `[` and `]` give half the screen, `1` to `9` a cell. Two windows can share a cell; the upper one hides the other | live |
-| Swap panes | Yes, from the next release. Dropping a tiled window on another at the edge of the screen swaps their tiles, and both stay visible. In 0.4.1 the dragged one covers the other and the first tile is empty | code |
-| Zoom | `Ctrl+Space` then `m`. From the next release a tiled window comes back in its tile, and one snapped to the left or right half comes back in that half. In 0.4.1 it comes back at the size it had before it was tiled | code |
+| Swap panes | Yes, from the next release, while windows are kept tiled (`Ctrl+Space` then `T`). Dropping one on another at the edge of the screen swaps their tiles, and both stay visible. In 0.4.1 the dragged one covers the other and the first tile is empty | code |
+| Zoom | `Ctrl+Space` then `m`. From the next release a tiled window comes back in its tile, and one snapped to the left or right half comes back in that half, unless tuiui was reloaded in between. In 0.4.1 it comes back at the size it had before it was tiled | code |
 | Break, join, rotate panes | No | code |
 | Type into several panes at once | No | code |
 | Popups and menus from scripts | No | code |
@@ -76,8 +77,9 @@ How each row was checked:
 | Hooks | No. `tuiui ps --watch --json` prints changes, but looks once a second: an app that starts and ends in between can be missed ([details](protocol.md#live-list-tuiui-ps---watch---json)) | code |
 | `wait-for`, `pipe-pane` | No. `tuiui wait` waits for the state of a Claude Code app, or for the end of any app; other coding agents show as `unknown` | code |
 | `respawn-pane` | Yes: `tuiui restart`. It asks first, and takes no environment of its own | live |
-| Control mode (`-C`, `-CC`) | No | code |
-| `kill-session`, `kill-server` | `tuiui kill-app`, `tuiui kill`. Both ask first; a script gets a code to confirm with | live |
+| A tmux command line (`new`, `ls`, `send-keys`, ...) | `tuiui tmux` reads it the way tmux 3.5a does, including the short names and the flags. `-V` prints `tmux 3.5a`. Every command then says it is not built yet | code |
+| Control mode (`-C`, `-CC`) | No. `tuiui tmux -C` says control mode is not built yet | code |
+| `kill-session`, `kill-server` | `tuiui kill-app`, `tuiui kill`. Both ask first; a script gets a code to confirm with. `tuiui tmux kill-session` is read and then says it is not built yet | code |
 
 ## Display, alerts and other machines
 

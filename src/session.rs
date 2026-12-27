@@ -2880,6 +2880,11 @@ or a remote-side error — its authorized_keys was left untouched)",
                 // Re-fit any maximized window and its app to the new work area.
                 self.sync_all_app_sizes();
                 self.auto_tile_if_enabled();
+                if self.cfg.auto_tile {
+                    // Every window just got a new tile, so a drag that began on
+                    // the old screen ends here: its first tile no longer exists.
+                    self.end_drag();
+                }
                 if self.simple {
                     if let Some(fid) = self.wm.focused() {
                         self.sync_app_size(fid);
@@ -4656,6 +4661,15 @@ or a remote-side error — its authorized_keys was left untouched)",
         }
     }
 
+    /// Forget the drag in progress, if any; windows stay where they are.
+    fn end_drag(&mut self) {
+        self.drag = None;
+        self.drag_start = None;
+        self.drag_from = None;
+        self.drag_armed = false;
+        self.drag_preview = None;
+    }
+
     /// Execute a resolved [`Action`] against the window manager and app state.
     fn exec(&mut self, action: Action, p: Point) {
         match action {
@@ -4663,7 +4677,12 @@ or a remote-side error — its authorized_keys was left untouched)",
                 self.wm.raise(id);
                 let w = self.wm.get(id).unwrap();
                 let r = w.rect;
-                self.drag_from = Some((r, w.state));
+                // A maximized window hands over the tile it had before that, not
+                // the whole work area: what a second maximize would restore.
+                self.drag_from = Some(match w.state {
+                    WindowState::Maximized => w.before_max.unwrap_or((w.restore_rect, WindowState::Floating)),
+                    state => (r, state),
+                });
                 self.drag = Some(Hit::Moving {
                     id,
                     grab_dx: p.x - r.x,
@@ -4803,11 +4822,7 @@ or a remote-side error — its authorized_keys was left untouched)",
                         }
                     }
                 }
-                self.drag = None;
-                self.drag_start = None;
-                self.drag_from = None;
-                self.drag_armed = false;
-                self.drag_preview = None;
+                self.end_drag();
             }
             Action::None => {}
         }
@@ -8045,57 +8060,83 @@ mod tests {
         assert!(core.auto_answers_for_test(win) > 0, "a titlebar click must not end the rule");
     }
 
-    /// Auto-tile on, two windows. Drag the first by its titlebar onto the top
-    /// edge of the second one's cell: they exchange cells, and both stay visible.
+    /// Auto-tile on, two windows `a` and `b`; also their tiles. `b` has the focus.
+    fn two_tiled_windows() -> (SessionCore, Rect, Rect) {
+        let (_state, fake) = FakeAppHost::new();
+        let cfg = Config { auto_tile: true, desktop_enabled: false, ..Config::default() };
+        let mut core = SessionCore::with_apphost(80, 24, cfg, Box::new(fake));
+        for name in ["a", "b"] {
+            core.apply(ClientMsg::Launch {
+                name: name.into(),
+                command: "true".into(),
+                args: vec![],
+                cwd: None,
+                maximized: false,
+                answers: vec![],
+                answer_timeout: 60,
+            });
+        }
+        assert_eq!(core.window_count(), 2);
+        let a = focus_nth(&mut core, 0, "a");
+        let b = focus_nth(&mut core, 1, "b");
+        assert_ne!(a, b);
+        (core, a, b)
+    }
+
+    /// Click dock entry `i`, which must be `label`, and return its window's rect.
+    fn focus_nth(core: &mut SessionCore, i: usize, label: &str) -> Rect {
+        let (_, r) = core.dock_regions()[i];
+        core.apply(ClientMsg::MouseDown(Point::new(r.x + r.w / 2, r.y)));
+        assert_eq!(core.focused_label_for_test(), label);
+        core.focused_window_rect_for_test().unwrap()
+    }
+
+    /// Drag the first by its titlebar onto the top edge of the second one's
+    /// tile: they exchange tiles, and both stay visible.
     #[test]
     fn drag_titlebar_onto_other_cell_swaps_them() {
-        let (_state, fake) = FakeAppHost::new();
-        let cfg = Config {
-            auto_tile: true,
-            desktop_enabled: false,
-            ..Config::default()
-        };
-        let mut core = SessionCore::with_apphost(80, 24, cfg, Box::new(fake));
-        let launch = |name: &str| ClientMsg::Launch {
-            name: name.into(),
-            command: "true".into(),
-            args: vec![],
-            cwd: None,
-            maximized: false,
-            answers: vec![],
-            answer_timeout: 60,
-        };
-        core.apply(launch("a"));
-        core.apply(launch("b"));
-        assert_eq!(core.window_count(), 2);
+        let (mut core, a, b) = two_tiled_windows();
+        // Clear of the control buttons, and within the snap threshold.
+        core.apply(ClientMsg::MouseDown(Point::new(a.x + 2, a.y)));
+        core.apply(ClientMsg::MouseDrag(Point::new(b.x + 2, b.y)));
+        core.apply(ClientMsg::MouseUp(Point::new(b.x + 2, b.y)));
+        assert_eq!(focus_nth(&mut core, 0, "a"), b);
+        assert_eq!(focus_nth(&mut core, 1, "b"), a);
+    }
 
-        let focus_pill = |core: &mut SessionCore, i: usize| {
-            let regions = core.dock_regions();
-            let (_, r) = regions[i];
-            core.apply(ClientMsg::MouseDown(Point::new(r.x + r.w / 2, r.y)));
-            core.focused_window_rect_for_test().unwrap()
-        };
-        let a_rect = focus_pill(&mut core, 0);
-        assert_eq!(core.focused_label_for_test(), "a");
-        let b_rect = focus_pill(&mut core, 1);
-        assert_eq!(core.focused_label_for_test(), "b");
-        assert_ne!(a_rect, b_rect);
+    /// The dragged window was maximized: the other one gets the tile it had
+    /// before that, not the whole screen.
+    #[test]
+    fn a_maximized_window_swaps_with_the_tile_it_had() {
+        let (mut core, a, b) = two_tiled_windows();
+        focus_nth(&mut core, 0, "a");
+        core.apply(ClientMsg::MaximizeFocused);
+        let full = core.focused_window_rect_for_test().unwrap();
+        assert_ne!(full, a);
+        core.apply(ClientMsg::MouseDown(Point::new(full.x + 2, full.y)));
+        core.apply(ClientMsg::MouseDrag(Point::new(b.x + 2, b.y)));
+        core.apply(ClientMsg::MouseUp(Point::new(b.x + 2, b.y)));
+        assert_eq!(focus_nth(&mut core, 0, "a"), b);
+        assert_eq!(focus_nth(&mut core, 1, "b"), a);
+    }
 
-        // Grab the titlebar clear of the control buttons, and drop on the top
-        // edge of b's cell (within the snap threshold) so the windows swap.
-        let press = Point::new(a_rect.x + 2, a_rect.y);
-        let drop = Point::new(b_rect.x + 2, b_rect.y);
-        core.apply(ClientMsg::MouseDown(press));
-        core.apply(ClientMsg::MouseDrag(drop));
-        core.apply(ClientMsg::MouseUp(drop));
-
-        let a_after = focus_pill(&mut core, 0);
-        assert_eq!(core.focused_label_for_test(), "a");
-        let b_after = focus_pill(&mut core, 1);
-        assert_eq!(core.focused_label_for_test(), "b");
-        assert_eq!(a_after, b_rect);
-        assert_eq!(b_after, a_rect);
-        assert_ne!(a_after, b_after);
+    /// The screen changes size during a drag: every window has a new tile, so
+    /// the drop does nothing and no window ends outside the screen.
+    #[test]
+    fn a_resize_during_a_drag_ends_it() {
+        let (mut core, a, b) = two_tiled_windows();
+        core.apply(ClientMsg::MouseDown(Point::new(a.x + 2, a.y)));
+        core.apply(ClientMsg::MouseDrag(Point::new(b.x + 2, b.y)));
+        core.apply(ClientMsg::Resize { w: 50, h: 16 });
+        let new_a = focus_nth(&mut core, 0, "a");
+        let new_b = focus_nth(&mut core, 1, "b");
+        assert_ne!(new_a, new_b);
+        core.apply(ClientMsg::MouseUp(Point::new(new_a.x + 2, new_a.y)));
+        assert_eq!(focus_nth(&mut core, 0, "a"), new_a);
+        assert_eq!(focus_nth(&mut core, 1, "b"), new_b);
+        for r in [new_a, new_b] {
+            assert!(r.x >= 0 && r.x + r.w <= 50 && r.y + r.h <= 16, "{r:?} is outside the screen");
+        }
     }
 
     /// A fake app host whose respawn the test drives, like the real apphost: the

@@ -26,6 +26,8 @@
 //! - `tuiui tile`       tile all windows into the configured grid.
 //! - `tuiui theme <t>`  switch the theme.
 //! - `tuiui msg '<j>'`  send a raw ClientMsg (the assistant's escape hatch).
+//! - `tuiui tmux`       read a tmux 3.5a command line. The same when this
+//!   program is named `tmux`. Commands are recognised and then refused.
 //!
 //! The daemon owns the windows and child processes and persists across client
 //! detaches, so closing a client (or an SSH disconnect) leaves everything running.
@@ -219,10 +221,37 @@ fn execv(path: &Path, argv: &[OsString]) -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
+/// `tuiui tmux`, and the same when this program is named `tmux`. The words are
+/// not tuiui flags: `--help` is tmux's.
+fn tmux_main(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| {
+            a.clone().into_string().unwrap_or_else(|bad| {
+                eprintln!("tuiui: argument {bad:?} is not valid UTF-8");
+                std::process::exit(2);
+            })
+        })
+        .collect();
+    let out = tuiui::tmux::args::run(&args);
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    stdout.write_all(out.out.as_bytes())?;
+    stderr.write_all(out.err.as_bytes())?;
+    stdout.flush()?;
+    stderr.flush()?;
+    std::process::exit(out.code);
+}
+
 fn run() -> std::io::Result<()> {
     let started = Started::record();
     // Raw arguments: `std::env::args()` panics on one that is not UTF-8.
-    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // The program name `tmux` is the same command as `tuiui tmux`. Nothing installs that name.
+    if os_args.first().is_some_and(|a| tuiui::tmux::args::program_is_tmux(a)) {
+        return tmux_main(&os_args[1..]);
+    }
+    let mut args: Vec<std::ffi::OsString> = os_args.into_iter().skip(1).collect();
     let explicit = take_instance(&mut args);
     let mut args = args.into_iter().map(|a| {
         a.into_string().unwrap_or_else(|a| {
@@ -243,7 +272,8 @@ fn run() -> std::io::Result<()> {
             eprintln!("tuiui: unknown command '{name}' (try: {}, --instance DIR <command>, --help)", clihelp::names());
             std::process::exit(2);
         };
-        if clihelp::wants_help(name, &rest) {
+        // What follows `tmux` is a tmux command line, including `--help` and `-h`.
+        if name != "tmux" && clihelp::wants_help(name, &rest) {
             return print_lines(&[clihelp::text(c)]);
         }
         if matches!(name, "--daemon" | "--apphost" | "reload" | "tile") {
@@ -335,6 +365,7 @@ fn run() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         },
+        Some("tmux") => tmux_main(&rest.iter().map(std::ffi::OsString::from).collect::<Vec<_>>()),
         // In the table but not above: a mistake in this file, and nothing runs.
         Some(other) => usage_exit(&clihelp::unexpected(other, other)),
         None => {

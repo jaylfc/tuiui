@@ -12,6 +12,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **What to do:** update every copy (`type -a tuiui` in bash or zsh lists them) and use `tuiui kill` of this version, which asks and then confirms the stop to the running processes. Your own programs run `tuiui kill --json`, then `tuiui kill --confirm CODE`.
 
 ### Added
+- **`tuiui tmux` is being built.** So far it reads a command line the way tmux 3.5a does (`-V` prints `tmux 3.5a`, and the names and flags are recognised) and then says the command is not built yet.
 - **A page that compares tuiui with tmux, feature by feature:** [`docs/tmux.md`](docs/tmux.md).
   - **Why:** the README says "like tmux", but not where that ends.
   - **What:** what 0.4.1 has, what works differently and what is missing, each with how it was checked. Among the gaps: some keys do not reach the app, there are no splits and no copy mode, and there is no `tmux` command for scripts.
@@ -72,8 +73,9 @@ carry user-visible feature work and the occasional breaking config change.
 ### Fixed
 - **Dropping one tiled window on another swaps their tiles, and maximise puts a tiled window back in its tile.**
   - **What was wrong:** with auto-tile on, dragging a window by its title bar onto the other and dropping it near the edge of the screen left the dragged one exactly on top of the other. The first tile was empty, and the window underneath could not be seen. Maximising a tiled window, or one snapped to the left or right half, and maximising again brought it back floating at the size it had before it was tiled.
-  - **Now:** the two windows exchange tiles, and both stay visible. A second maximise (`Ctrl+Space` then `m`, or the title-bar button) returns a tiled window to its tile and a snapped window to its half. If the screen size changes while a window is maximised, it comes back floating at its earlier size, so a tile from another screen size is never used.
+  - **Now:** while auto-tile is on (`Ctrl+Space` then `T`), the two windows exchange tiles, and both stay visible. A second maximise (`Ctrl+Space` then `m`, or the title-bar button) returns a tiled window to its tile and a snapped window to its half. If the screen size changes while a window is maximised, it comes back floating at its earlier size, so a tile from another screen size is never used. After `tuiui reload` a window that was maximised at that moment has forgotten its tile too.
   - **Upgrade:** `tuiui reload`. Your apps keep running. **Rollback:** reinstall the previous version. Nothing is stored.
+- **A helper program that leaves something running in the background can no longer hold up the desktop past its time limit.** A check that starts a program, such as the menu bar, stops waiting when its time is up even if that program left something else running. **Upgrade:** `tuiui reload`, your apps keep running. **Rollback:** reinstall the previous version. Nothing is stored.
 - **A tool that takes tuiui for tmux and sends its server SIGUSR1 can no longer end the app server and your apps.** The signal is noted in the debug log and otherwise ignored. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps the running app server, so the old behaviour stays until then. **Rollback:** reinstall the previous version.
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
