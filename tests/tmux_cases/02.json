@@ -1,0 +1,377 @@
+[
+  {
+    "id": "unknown-option",
+    "sessions": [],
+    "run": [["-z"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "unknown-before-version",
+    "sessions": [],
+    "run": [["-z", "-V"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "help",
+    "sessions": [],
+    "run": [["--help"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "missing-argument",
+    "sessions": [],
+    "run": [["-L"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "missing-file",
+    "sessions": [],
+    "run": [["-f"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "version-after-control",
+    "sessions": [],
+    "run": [["-C", "-V"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "version-after-shell",
+    "sessions": [],
+    "run": [["-c", "true", "-V"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "global-d",
+    "sessions": [],
+    "run": [["-d"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "global-U",
+    "sessions": [],
+    "run": [["-U"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "global-D-with-command",
+    "sessions": [],
+    "run": [["-D", "has-session"]],
+    "mask": [],
+    "state": "own",
+    "why": "-D is accepted and the command is then refused; tmux prints usage when -D is given with a command",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: has-session is not built yet\n"}
+    ]
+  },
+  {
+    "id": "ambiguous-list",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "ambiguous-select",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["select"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "unknown-flag-has",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-Q"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "too-many",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "extra"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "flag-needs-value",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "usage-question",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-?"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "usage-kill-server",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["kill-server", "-?"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "usage-start-server",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["start-server", "-?"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "too-many-display",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "hello", "world"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "invalid-flag",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["new-session", "-."]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "lone-dash",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["-"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "dashdash-command",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["--", "-V"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "cluster-unknown",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["new-session", "-dP", "-Q"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "end-of-flags",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "--", "-t"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "kept-semicolon",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "extra\\;"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "semicolon-stops",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "extra;", "list-sessions"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "first-parse-stops",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-Q", ";", "list-sessions"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "repeated-flag",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-t", "one", "-t", "two", "-Q"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "empty-command",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [[";"]],
+    "mask": [],
+    "state": "same"
+  },
+  {
+    "id": "has-short",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has", "-tfoo"]],
+    "mask": [],
+    "state": "own",
+    "why": "has is recognised as has-session and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: has-session is not built yet\n"}
+    ]
+  },
+  {
+    "id": "list-panes-id",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-panes", "-a", "-F", "#{pane_id}"]],
+    "mask": [],
+    "state": "own",
+    "why": "list-panes is recognised and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: list-panes is not built yet\n"}
+    ]
+  },
+  {
+    "id": "send-keys-literal",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["send-keys", "-t", "%1", "-l", "--", "-x"]],
+    "mask": [],
+    "state": "own",
+    "why": "send-keys is recognised and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: send-keys is not built yet\n"}
+    ]
+  },
+  {
+    "id": "two-commands",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["select-window", "-t", "@1", ";", "select-pane", "-t", "%1"]],
+    "mask": [],
+    "state": "own",
+    "why": "the first command is not built, so the second does not run",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: select-window is not built yet\n"}
+    ]
+  },
+  {
+    "id": "short-ls",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["ls"]],
+    "mask": [],
+    "state": "own",
+    "why": "ls is recognised as list-sessions and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: list-sessions is not built yet\n"}
+    ]
+  },
+  {
+    "id": "short-list-s",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-s"]],
+    "mask": [],
+    "state": "own",
+    "why": "list-s is recognised as list-sessions and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: list-sessions is not built yet\n"}
+    ]
+  },
+  {
+    "id": "short-attach",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["a"]],
+    "mask": [],
+    "state": "own",
+    "why": "a is recognised as attach-session and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: attach-session is not built yet\n"}
+    ]
+  },
+  {
+    "id": "display-then-has",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "hi", ";", "has-session", "-t", "nope"]],
+    "mask": [],
+    "state": "own",
+    "why": "display-message is recognised and refused, so the second command does not run",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: display-message is not built yet\n"}
+    ]
+  },
+  {
+    "id": "start",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["start-server"]],
+    "mask": [],
+    "state": "own",
+    "why": "start-server is recognised and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: start-server is not built yet\n"}
+    ]
+  },
+  {
+    "id": "attach",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["attach-session", "-t", "one"]],
+    "mask": [],
+    "state": "own",
+    "why": "attach-session is recognised and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: attach-session is not built yet\n"}
+    ]
+  },
+  {
+    "id": "no-command",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["-2"]],
+    "mask": [],
+    "state": "own",
+    "why": "no command means new-session, which is then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: new-session is not built yet\n"}
+    ]
+  },
+  {
+    "id": "global-q",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["-q"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "shell-c",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["-c", "true"]],
+    "mask": [],
+    "state": "own",
+    "why": "-c is refused with the text this build names",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: -c is not built yet\n"}
+    ]
+  },
+  {
+    "id": "control",
+    "sessions": [{"name": "ctrl", "cmd": "sleep 60"}],
+    "run": [["-C"]],
+    "mask": [],
+    "state": "own",
+    "why": "control mode is refused with the text this build names",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: control mode is not built yet\n"}
+    ]
+  },
+  {
+    "id": "new-session-line",
+    "sessions": [{"name": "hold", "cmd": "sleep 60"}],
+    "run": [["new-session", "-d", "-s", "a", "-x", "80", "-y", "24", "-P", "-F", "#{pane_id}", "-e", "A=b", "true"]],
+    "mask": [],
+    "state": "own",
+    "why": "new-session is recognised and then refused",
+    "own": [
+      {"code": 1, "out": "", "err": "tuiui: new-session is not built yet\n"}
+    ]
+  },
+  {
+    "id": "split-pane",
+    "sessions": [{"name": "split", "cmd": "sleep 60"}],
+    "run": [["split-pane"]],
+    "mask": [],
+    "state": "later"
+  }
+]

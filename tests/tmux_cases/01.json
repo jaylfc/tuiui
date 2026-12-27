@@ -96,14 +96,14 @@
     "sessions": [{"name": "one", "cmd": "sleep 60"}],
     "run": [["foo"]],
     "mask": [],
-    "state": "later"
+    "state": "same"
   },
   {
     "id": "unknown-flag",
     "sessions": [{"name": "one", "cmd": "sleep 60"}],
     "run": [["list-panes", "-Z"]],
     "mask": [],
-    "state": "later"
+    "state": "same"
   },
   {
     "id": "has-prefix-two",
@@ -124,7 +124,7 @@
     "sessions": [],
     "run": [["-V"]],
     "mask": [],
-    "state": "later"
+    "state": "same"
   },
   {
     "id": "new-print",
