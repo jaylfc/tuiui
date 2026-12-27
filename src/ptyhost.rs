@@ -831,8 +831,9 @@ fn idx_to_rgb(i: u8) -> Rgba {
 /// cursor keys (DECCKM, `ESC [ ? 1 h`). `bytes` must be exactly `ESC [` and
 /// one of `A B C D H F`; the result is `ESC O` and that same letter. Every
 /// other input is `None`, including another length, a key with modifiers
-/// (`ESC [ 1 ; 5 C`), `ESC [ Z`, two keys in one piece, or a paste. The
-/// caller then sends the original bytes. The mode is read by the caller
+/// (`ESC [ 1 ; 5 C`), `ESC [ Z`, two keys in one piece, or a paste, unless the
+/// paste is exactly one such sequence without paste markers: that looks the
+/// same as the key. The caller then sends the original bytes. The mode is read by the caller
 /// while it already holds the terminal lock.
 fn cursor_key(mode: alacritty_terminal::term::TermMode, bytes: &[u8]) -> Option<[u8; 3]> {
     use alacritty_terminal::term::TermMode;

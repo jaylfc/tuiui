@@ -101,7 +101,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **What:** nothing to set. Opening an app, or restarting the program in its window, no longer passes those two variables on. The desktop and the program in your own terminal are unchanged.
   - **Upgrade:** takes effect when the app server starts with the new version. After an update tuiui starts that one by itself as soon as no app is running.
   - **Rollback:** reinstall the previous version.
-- **Arrow keys, Home and End now work in full screen programs that ask for application cursor keys,** for example many curses menus. Those keys were arriving in the ordinary form, so the program read an arrow as Escape and the menu did not move. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps the running app server. **Rollback:** reinstall the previous version.
+- **Arrow keys, Home and End now work in full screen programs that ask for application cursor keys,** for example many curses menus. Those keys were arriving in the ordinary form, so the program read an arrow as Escape and the menu did not move. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps an app server that has apps running. **Rollback:** save your work, close the apps, reinstall the previous version, then `tuiui reload`; with apps still open the newer app server stays, and so does the new form of these keys.
 
 ## [0.4.1] - 2026-12-23
 

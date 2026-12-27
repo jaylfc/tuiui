@@ -173,10 +173,10 @@ pub fn run(stream: UnixStream) -> std::io::Result<ClientExit> {
                                 send(&mut out_stream, &ClientMsg::ConfirmCloseNo)?
                             }
                             KeyCode::Right | KeyCode::Tab if f.confirm_close_nav => {
-                                send(&mut out_stream, &ClientMsg::Key(encode_key(k.code, k.modifiers)))?
+                                send(&mut out_stream, &ClientMsg::Key(dialog_key(k.code)))?
                             }
                             KeyCode::Left | KeyCode::BackTab if f.confirm_close_nav => {
-                                send(&mut out_stream, &ClientMsg::Key(encode_key(k.code, k.modifiers)))?
+                                send(&mut out_stream, &ClientMsg::Key(dialog_key(k.code)))?
                             }
                             _ => {}
                         }
@@ -611,6 +611,12 @@ fn send(stream: &mut UnixStream, msg: &ClientMsg) -> std::io::Result<()> {
     stream.write_all(&buf)
 }
 
+/// A key for tuiui's own dialogs, which know only the plain form: held
+/// modifiers are dropped, so Ctrl+Right moves the choice like Right.
+fn dialog_key(code: KeyCode) -> Vec<u8> {
+    encode_key(code, KeyModifiers::NONE)
+}
+
 /// Encode a key into the bytes forwarded to the focused PTY app.
 pub(crate) fn encode_key(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
     let m = modifier_param(mods);
@@ -799,6 +805,15 @@ mod tests {
 
     // The page keys must leave the real client as the bytes scrollkeys.rs
     // claims; session tests inject those bytes directly, so pin the encoder.
+    #[test]
+    fn a_dialog_gets_plain_keys_whatever_is_held() {
+        // The exact bytes that SessionCore's confirm dialogs accept.
+        assert_eq!(dialog_key(KeyCode::Right), b"\x1b[C");
+        assert_eq!(dialog_key(KeyCode::Left), b"\x1b[D");
+        assert_eq!(dialog_key(KeyCode::Tab), b"\t");
+        assert_eq!(dialog_key(KeyCode::BackTab), b"\x1b[Z");
+    }
+
     #[test]
     fn page_keys_encode_as_scrollkeys_expects() {
         use crate::scrollkeys::{classify, ScrollKey};
