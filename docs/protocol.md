@@ -360,23 +360,36 @@ and Home/End jump to the top/bottom only while already scrolled back
 `Frame.scroll_offset`, apphost proto v8). An app on the alternate screen
 (vim, less) always gets the bytes.
 
-The terminal client encodes keys with modifiers in `src/client.rs:encode_key`:
-`Char` + `Control` → `(c.to_ascii_uppercase() as u8).wrapping_sub(0x40)`
-(Ctrl-C = 0x03). This only gives a control byte for ASCII letters and
-`@ [ \ ] ^ _`; for any other character (a digit, or a non-ASCII character
-such as `é`, whose code point is truncated to its low byte) it sends a
-meaningless byte, so a third-party client should send Ctrl only with those
-characters. Plain
-`Char` with no `Control` → UTF-8 bytes (`c.to_string().into_bytes()`), which
-also covers `Alt`+`Char` since `encode_key` only special-cases `Control` and
-ignores `Alt`; `Enter` → `\r`, `Backspace` → 0x7f, `Tab` → `\t`, `Esc` → 0x1b,
-arrow keys → CSI sequences (`ESC[A`..`ESC[D`), `Home` → `ESC[H`, `End` →
-`ESC[F`, `PageUp`/`PageDown` → `ESC[5~`/`ESC[6~` (with Shift:
-`ESC[5;2~`/`ESC[6;2~`), `Delete` → `ESC[3~`, `BackTab` (Shift+Tab) → `ESC[Z`,
-every other code → an empty vector. It is called
-from the key branch (`src/client.rs:run`, the non-ctrl-alt branch) and from the
-ctrl-alt fallback (`src/client.rs:run`, the `ctrl_alt` branch). Shift is already
-reflected in the character crossterm reports.
+The terminal client encodes keys in `src/client.rs:encode_key`, as xterm does.
+A third-party client should send the same bytes. `m` is
+1 + Shift + 2 x Alt + 4 x Ctrl:
+
+| Key | plain | with modifiers |
+|---|---|---|
+| Up, Down, Right, Left | `ESC[A`, `B`, `C`, `D` | `ESC[1;mA` ... |
+| Home, End | `ESC[H`, `ESC[F` | `ESC[1;mH`, `ESC[1;mF` |
+| Insert, Delete, PageUp, PageDown | `ESC[2~`, `3`, `5`, `6` | `ESC[2;m~` ... |
+| F1 to F4 | `ESC O P`, `Q`, `R`, `S` | `ESC[1;mP` ... |
+| F5 to F12 | `ESC[15~`, `17`, `18`, `19`, `20`, `21`, `23`, `24` | `ESC[15;m~` ... |
+| Enter, Tab, Backspace, Esc | `\r`, `\t`, 0x7f, 0x1b | Alt puts ESC in front, Shift and Ctrl change nothing |
+| BackTab (Shift+Tab) | `ESC[Z` | the same |
+
+A character is sent as UTF-8; Shift is already in the character crossterm
+reports. With Ctrl, a letter becomes its control byte (Ctrl-C = 0x03), and
+space, `@`, `2` = 0x00; `[`, `3` = 0x1b; `\`, `4` = 0x1c; `]`, `5` = 0x1d;
+`^`, `6` = 0x1e; `_`, `7`, `/`, `-` = 0x1f; `?`, `8` = 0x7f. Any other character
+is sent as if Ctrl was not held. Alt puts ESC in front of the result. Every
+other key sends an empty vector.
+
+Always send the plain arrows, Home and End as `ESC[A` and so on: the app server
+turns a single one into `ESC O A` when the app has asked for application cursor
+keys (DECCKM, `src/ptyhost.rs:cursor_key`).
+
+The desktop leader is `Ctrl+Space`. Leader then plain `Space` opens the
+Spotlight launcher; the leader pressed again -- `Ctrl+Space` twice, or leader
+then `KeyCode::Null` -- sends `ClientMsg::Key(vec![0])`, the NUL byte, to the
+focused app, so a program in a window can receive Ctrl+Space as tmux's
+`send-prefix` would.
 
 Paste: the client enables bracketed paste on the real terminal in
 `Terminal::enter` (`EnableBracketedPaste`) and disables it in `Terminal`'s
