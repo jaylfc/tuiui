@@ -1139,5 +1139,348 @@
     ],
     "mask": [],
     "state": "later"
+  },
+  {
+    "id": "fmt-is-true-no-trim-space",
+    "from": "tsk-jwcsm5 B3",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@sp",
+        " "
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{&&: ,1}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?@sp,a,b}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-n-bytes-w-width",
+    "from": "tsk-jwcsm5 B4",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@e",
+        "\u00e9"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{n:@e}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{w:@e}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-l-escape",
+    "from": "tsk-jwcsm5 B5",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{l:#{pane_index}#,x}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{l:a#,b#}c}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-basename-dirname",
+    "from": "tsk-jwcsm5 B6",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@root",
+        "/"
+      ],
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@slash",
+        "//a//b//"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{b:@root}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{d:@root}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{b:@slash}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{d:@slash}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-t-in-chain",
+    "from": "tsk-jwcsm5 B7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@z",
+        "1700000000"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{t;n:@z}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{n;t:@z}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{t;q:@z}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{t:1700000000}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-s-pattern-expanded",
+    "from": "tsk-jwcsm5 B8",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@o",
+        "o"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{s/#{l:o}/X/:session_name}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{s/#{@o}/X/:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-trim-columns",
+    "from": "tsk-jwcsm5 B9",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@w",
+        "\u754cx"
+      ],
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@v",
+        "x\u754c"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=2:@w}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=1:@w}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=-2:@v}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=-1:@v}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=/2/..:@w}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-emoji-width",
+    "from": "tsk-jwcsm5 B10",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "set-option",
+        "-t",
+        "one",
+        "@th",
+        "\ud83d\udc4d"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{w:@th}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{p4:@th}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{p-4:@th}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
   }
 ]

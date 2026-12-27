@@ -1016,6 +1016,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "toml",
+ "unicode-width",
 ]
 
 [[package]]

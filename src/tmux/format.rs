@@ -4,9 +4,16 @@
 //! prints nothing, and no format ever starts a program. A name the facts do
 //! not hold prints nothing, as tmux does.
 
+use unicode_width::UnicodeWidthChar;
+
 const MAX_DEPTH: usize = 100;
 const MAX_OUT: usize = 1024 * 1024;
 const MAX_STEPS: u32 = 10000;
+/// The work budget of one `expand`, shared by the glob match and the
+/// case-insensitive `s` (round 3, point 12). Each character comparison counts
+/// as one; when the budget is used up the match gives `0` and the substitution
+/// leaves the rest of the text unchanged.
+const MAX_WORK: u64 = 10_000_000;
 
 /// One expansion of one format. `expand` builds it once and hands `&mut` of it
 /// to every function, so `depth`, `out_left` and `steps_left` are counted for
@@ -23,12 +30,15 @@ struct Ctx<'a> {
     /// comparison or `m` without a comma) ends the text being walked, so the
     /// walk stops where it stands and what it has so far stays (rework point 9).
     broken: bool,
+    /// The work budget left for this one `expand`, shared by the glob match and
+    /// the case-insensitive `s` (round 3, point 12).
+    work_left: u64,
     out: String,
 }
 
 impl<'a> Ctx<'a> {
     fn new(facts: &'a dyn Fn(&str) -> Option<String>, now: i64) -> Self {
-        Ctx { facts, now, depth: 0, out_left: MAX_OUT, steps_left: MAX_STEPS, broken: false, out: String::new() }
+        Ctx { facts, now, depth: 0, out_left: MAX_OUT, steps_left: MAX_STEPS, broken: false, work_left: MAX_WORK, out: String::new() }
     }
 
     /// Copy text into the output, cut at a character boundary when the budget
@@ -280,7 +290,9 @@ enum TimeForm {
 }
 
 fn is_chain_letter(c: char) -> bool {
-    matches!(c, 'b' | 'd' | 'q' | 'l' | 'n' | 'w' | 'E')
+    // `t` joins the chain letters (round 3, point 7): a time form works in a
+    // chain, in any place, and is applied before the others.
+    matches!(c, 'b' | 'd' | 'q' | 'l' | 'n' | 'w' | 'E' | 't')
 }
 
 /// Read one action out of the inside of a `#{...}`.
@@ -314,7 +326,15 @@ fn parse_action(expr: &str) -> Action {
                 value,
             };
         }
-        return Action::Plain(expr.to_string());
+        // A form of `s` that cannot be read is no modifier error: the value is
+        // given unchanged (round 3, point 1). tmux splits the modifier from the
+        // value at the first `:`, so the value is the part after it; with no
+        // colon the whole expression is the value. `#{sא}` is empty and
+        // `#{sא:session_name}` is `one`, both as real tmux 3.5a answers.
+        return match expr.find(':') {
+            Some(colon) => Action::Plain(expr[colon + 1..].to_string()),
+            None => Action::Plain(expr.to_string()),
+        };
     }
     if let Some(rest) = expr.strip_prefix('=') {
         if let Some((limit, marker, value)) = parse_eq(rest) {
@@ -341,16 +361,25 @@ fn parse_action(expr: &str) -> Action {
     // the chain is kept only at its first place (rework point 2).
     if let Some(colon) = expr.find(':') {
         let head = &expr[..colon];
+        // Round 3, point 11: every letter is checked as it is read, BEFORE any
+        // is collected. A head that is empty, or holds a character that is not
+        // a chain letter and not `;`, is not a chain at all, and nothing is
+        // collected from it.
         let mut mods: Vec<char> = Vec::new();
-        for c in head.chars().filter(|c| *c != ';') {
+        let mut valid = !head.is_empty();
+        for c in head.chars() {
+            if c == ';' {
+                continue;
+            }
+            if !is_chain_letter(c) {
+                valid = false;
+                break;
+            }
             if !mods.contains(&c) {
                 mods.push(c);
             }
         }
-        let all_mods = !head.is_empty()
-            && head.chars().all(|c| c == ';' || is_chain_letter(c))
-            && mods.iter().all(|c| is_chain_letter(*c));
-        if all_mods {
+        if valid {
             let value = &expr[colon + 1..];
             return Action::Chain { mods, value: value.to_string() };
         }
@@ -468,14 +497,17 @@ fn parse_s(rest: &str) -> Option<(String, String, bool, String)> {
         return None;
     }
     // A substitution has a delimiter character after the `s`; a plain name
-    // that happens to start with `s` is not one.
-    let first = bytes[0] as char;
+    // that happens to start with `s` is not one. The delimiter is read as a
+    // CHARACTER, not a byte: a form of `s` whose delimiter is a multibyte
+    // character (as in `#{sא}`) is no substitution, and reading one byte of it
+    // would slice the string at a non-boundary and panic (round 3, point 1).
+    let first = rest.chars().next()?;
     if first.is_alphanumeric() {
         return None;
     }
     let delim = first;
     // pattern
-    let mut i = 1;
+    let mut i = delim.len_utf8();
     let pat = take_delimited(rest, &mut i, delim)?;
     let repl = take_delimited(rest, &mut i, delim)?;
     // flags up to the `:`
@@ -636,8 +668,9 @@ fn split_top_level_comma_parts(s: &str) -> Vec<String> {
 }
 
 fn is_true(s: &str) -> bool {
-    let t = s.trim();
-    !t.is_empty() && t != "0"
+    // tmux `format_true`: false only for the empty text and for exactly `0`.
+    // The text is NOT trimmed, so a single space is true (round 3, point 3).
+    !s.is_empty() && s != "0"
 }
 
 /// Split at the top-level comma of a comparison or match: the first is the
@@ -727,10 +760,12 @@ impl<'a> Ctx<'a> {
                 }
                 let (pattern, text) = self.split_comma(&value);
                 // A pattern of more than 1000 characters gives 0 (fault 8).
+                // The glob match draws on the one work budget of this `expand`
+                // (round 3, point 12): when it is used up the match gives `0`.
                 let ok = if flags.contains('r') || pattern.chars().count() > 1000 {
                     false
                 } else {
-                    glob_match(&pattern, &text, flags.contains('i'))
+                    glob_match(&pattern, &text, flags.contains('i'), &mut self.work_left)
                 };
                 if ok { "1".to_string() } else { "0".to_string() }
             }
@@ -757,12 +792,16 @@ impl<'a> Ctx<'a> {
             }
             Action::Subst { pat, repl, ignore_case, value } => {
                 let v = self.resolve_value(&value);
-                // The replacement is expanded too (fault 7).
+                // The pattern is expanded too, like the replacement (round 3,
+                // point 8): tmux expands both halves of `s`. The check for
+                // regular expression characters in `substitute` then looks at
+                // the EXPANDED pattern.
+                let pat = self.run_str(&pat);
                 let repl = self.run_str(&repl);
                 // The room that is left bounds the result, so a substitution of
                 // a big text with a big replacement stops at the budget instead
                 // of building the whole result first (rework point 1).
-                substitute(&v, &pat, &repl, ignore_case, self.out_left)
+                substitute(&v, &pat, &repl, ignore_case, self.out_left, &mut self.work_left)
             }
             Action::Chain { mods, value } => {
                 let literal = mods.contains(&'l');
@@ -773,6 +812,16 @@ impl<'a> Ctx<'a> {
                 } else {
                     (self.facts)(&value).unwrap_or_default()
                 };
+                // Round 3, point 7: `t` in a chain is applied FIRST, whatever
+                // its place, and turns the value into its ctime form. tmux does
+                // this in `format_find`, which returns the time and skips
+                // `b`, `d` and `q`, so those are left out of a chain that holds
+                // `t`. `n`, `w`, `E` and `l` still apply after it.
+                if mods.contains(&'t') {
+                    v = self.eval_time(TimeForm::Ctime, &value);
+                    v = self.apply_chain_rest(&mods, &v);
+                    return v;
+                }
                 for &m in &mods {
                     v = self.apply_single(m, &v);
                 }
@@ -805,6 +854,19 @@ impl<'a> Ctx<'a> {
         (self.facts)(trimmed).unwrap_or_default()
     }
 
+    /// The modifiers of a chain that holds `t`, minus the ones tmux skips once
+    /// the time form is out: `b`, `d` and `q` (round 3, point 7). `t` itself is
+    /// already applied, and `n`, `w`, `E` and `l` still run.
+    fn apply_chain_rest(&mut self, mods: &[char], v: &str) -> String {
+        let mut v = v.to_string();
+        for &m in mods {
+            if !matches!(m, 'b' | 'd' | 'q' | 't') {
+                v = self.apply_single(m, &v);
+            }
+        }
+        v
+    }
+
     /// One single-letter modifier on a value. `E` expands its value on THIS
     /// context, so it stays usable and nested, and the depth and output caps
     /// apply to it too (fault 1).
@@ -814,7 +876,7 @@ impl<'a> Ctx<'a> {
             'd' => dirname(v),
             'q' => quote_shell(v),
             'l' => v.to_string(),
-            'n' => v.chars().count().to_string(),
+            'n' => v.len().to_string(),
             'w' => display_width(v).to_string(),
             'E' => self.run_str(v),
             _ => v.to_string(),
@@ -868,7 +930,9 @@ fn apply_trim(text: &str, limit: i64, marker: Option<&str>) -> String {
         }
         trimmed
     } else {
-        let trimmed = trim_right(text, (-limit) as usize);
+        // `-limit` overflows when the limit is `i64::MIN`, so the width is
+        // taken as an unsigned magnitude (round 3, point 2).
+        let trimmed = trim_right(text, limit.unsigned_abs() as usize);
         if marker.is_some() && trimmed != text {
             return format!("{}{}", marker.unwrap_or(""), trimmed);
         }
@@ -876,7 +940,7 @@ fn apply_trim(text: &str, limit: i64, marker: Option<&str>) -> String {
     }
 }
 
-fn glob_match(pattern: &str, text: &str, ignore_case: bool) -> bool {
+fn glob_match(pattern: &str, text: &str, ignore_case: bool, work: &mut u64) -> bool {
     let p: Vec<char> = if ignore_case { pattern.to_lowercase().chars().collect() } else { pattern.chars().collect() };
     let t: Vec<char> = if ignore_case { text.to_lowercase().chars().collect() } else { text.chars().collect() };
     enum Tok {
@@ -953,11 +1017,19 @@ fn glob_match(pattern: &str, text: &str, ignore_case: bool) -> bool {
             }
             Tok::Lit(c) => {
                 for j in 1..=tn {
+                    if *work == 0 {
+                        return false;
+                    }
+                    *work -= 1;
                     cur[j] = prev[j - 1] && *c == t[j - 1];
                 }
             }
             Tok::Class(ranges, negate) => {
                 for j in 1..=tn {
+                    if *work == 0 {
+                        return false;
+                    }
+                    *work -= 1;
                     let c = t[j - 1];
                     let mut ok = ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
                     if *negate {
@@ -977,7 +1049,7 @@ fn glob_match(pattern: &str, text: &str, ignore_case: bool) -> bool {
 /// room runs out. The result is never built in full first: a substitution of a
 /// big text with a big replacement stops at the room, so the memory stays
 /// bounded (fault 6, and the 3000 x 3000 case of the rework).
-fn substitute(text: &str, pattern: &str, replacement: &str, ignore_case: bool, room: usize) -> String {
+fn substitute(text: &str, pattern: &str, replacement: &str, ignore_case: bool, room: usize, work: &mut u64) -> String {
     if has_regex_meta(pattern) || pattern.is_empty() {
         return cut_at_room(text, room);
     }
@@ -1006,7 +1078,9 @@ fn substitute(text: &str, pattern: &str, replacement: &str, ignore_case: bool, r
     // Compare character by character in the ORIGINAL text: two characters are
     // equal when they are the same, or when the lowercase of each is ONE
     // character and those are the same. A byte offset of a lowercased copy is
-    // never used in the original (fault 4).
+    // never used in the original (fault 4). The case-insensitive scan draws on
+    // the one work budget of this `expand` (round 3, point 12): when it is used
+    // up, the rest of the text is left unchanged.
     let pat: Vec<char> = pattern.chars().collect();
     let text_chars: Vec<char> = text.chars().collect();
     let n = text_chars.len();
@@ -1014,7 +1088,11 @@ fn substitute(text: &str, pattern: &str, replacement: &str, ignore_case: bool, r
     let mut out = String::new();
     let mut i = 0;
     while i < n && out.len() < room {
-        if i + m <= n && ci_char_slice_eq(&text_chars[i..i + m], &pat) {
+        if *work == 0 {
+            push_cut(&mut out, &text[i..], room);
+            break;
+        }
+        if i + m <= n && ci_char_slice_eq(&text_chars[i..i + m], &pat, work) {
             push_cut(&mut out, replacement, room);
             i += m;
         } else {
@@ -1052,48 +1130,59 @@ fn cut_at_room(s: &str, room: usize) -> String {
 
 /// Whether two same-length character slices are equal, case-insensitively by
 /// the card's rule: the same, or each lowercases to ONE character and those
-/// are the same.
-fn ci_char_slice_eq(a: &[char], b: &[char]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            if x == y {
-                return true;
-            }
-            let lx: Vec<char> = x.to_lowercase().collect();
-            let ly: Vec<char> = y.to_lowercase().collect();
-            lx.len() == 1 && ly.len() == 1 && lx[0] == ly[0]
-        })
+/// are the same. Each character compared takes one of the work budget (round 3,
+/// point 12); when the budget runs out mid-slice the slices are not equal.
+fn ci_char_slice_eq(a: &[char], b: &[char], work: &mut u64) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (x, y) in a.iter().zip(b) {
+        if *work == 0 {
+            return false;
+        }
+        *work -= 1;
+        if x == y {
+            continue;
+        }
+        let lx: Vec<char> = x.to_lowercase().collect();
+        let ly: Vec<char> = y.to_lowercase().collect();
+        if !(lx.len() == 1 && ly.len() == 1 && lx[0] == ly[0]) {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_regex_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'))
 }
 
+/// The `l` modifier: tmux `format_unescape`. A `#{` opens a bracket; inside a
+/// bracket the escapes are literal. At bracket level 0 a `#` before one of
+/// `,#{}` is an escape and gives the character after it, so `#}` gives `}` and
+/// `#,` gives `,`. A plain `}` closes one bracket. This matches tmux 3.5a
+/// `format_unescape` (round 3, point 5).
 fn unescape_literal(s: &str) -> String {
     let mut out = String::new();
+    let mut brackets: i32 = 0;
     let bytes = s.as_bytes();
     let mut i = 0;
-    let mut brackets = 0i32;
     while i < bytes.len() {
-        if bytes[i] == b'#' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'{' => brackets += 1,
-                b'}' => {
-                    if brackets > 0 {
-                        brackets -= 1;
-                    }
-                }
-                b',' | b'#' | b':' => {
-                    if brackets == 0 {
-                        out.push(bytes[i + 1] as char);
-                        i += 2;
-                        continue;
-                    }
-                    out.push(bytes[i] as char);
-                    i += 1;
-                }
-                _ => {}
-            }
+        let b = bytes[i];
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            brackets += 1;
+        }
+        if brackets == 0
+            && b == b'#'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b',' | b'#' | b'{' | b'}' | b':')
+        {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'}' {
+            brackets -= 1;
         }
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
@@ -1102,20 +1191,43 @@ fn unescape_literal(s: &str) -> String {
     out
 }
 
+/// Keep the leftmost characters whose total width is at most `n` columns
+/// (round 3, point 9). A character that would push the width past `n` is left
+/// out, so a wide character that does not fit is dropped, as tmux's
+/// `format_trim_left` does. `#{=2:界x}` keeps `界` (2 columns) and drops `x`.
 fn trim_left(text: &str, n: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= n {
-        return text.to_string();
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let w = char_width(ch);
+        if width + w > n {
+            break;
+        }
+        out.push(ch);
+        width += w;
     }
-    chars[..n].iter().collect()
+    out
 }
 
+/// Keep the rightmost characters whose total width is at most `n` columns
+/// (round 3, point 9). A character that would push the width past `n` is left
+/// out, so a wide character that does not fit is dropped, as tmux's
+/// `format_trim_right` does. `#{=-2:x界}` keeps `界` and drops `x`.
 fn trim_right(text: &str, n: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= n {
-        return text.to_string();
+    let mut out = String::new();
+    let mut width = 0;
+    let mut i = chars.len();
+    while i > 0 {
+        let w = char_width(chars[i - 1]);
+        if width + w > n {
+            break;
+        }
+        out.insert(0, chars[i - 1]);
+        width += w;
+        i -= 1;
     }
-    chars[chars.len() - n..].iter().collect()
+    out
 }
 
 fn pad_right(text: &str, width: usize) -> String {
@@ -1147,52 +1259,52 @@ fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 
+/// The width of one character in terminal columns, as tmux measures it: the
+/// Unicode width from the `unicode-width` crate (round 3, point 10). A control
+/// character has no width and counts 0, as tmux's `format_width` does. The old
+/// hand-written range table is gone; `é` stays 1, `界` stays 2, and an emoji is
+/// 2.
 fn char_width(ch: char) -> usize {
-    let c = ch as u32;
-    if (0x0300..=0x036F).contains(&c)
-        || (0x0483..=0x0489).contains(&c)
-        || (0x1AB0..=0x1AFF).contains(&c)
-        || (0x1DC0..=0x1DFF).contains(&c)
-        || (0x20D0..=0x20FF).contains(&c)
-        || (0xFE20..=0xFE2F).contains(&c)
-    {
-        return 0;
-    }
-    if (0x1100..=0x115F).contains(&c)
-        || (0x2E80..=0xA4CF).contains(&c)
-        || (0xAC00..=0xD7A3).contains(&c)
-        || (0xF900..=0xFAFF).contains(&c)
-        || (0xFE10..=0xFE1F).contains(&c)
-        || (0xFE30..=0xFE6F).contains(&c)
-        || (0xFF00..=0xFF60).contains(&c)
-        || (0xFFE0..=0xFFE6).contains(&c)
-    {
-        return 2;
-    }
-    1
+    ch.width().unwrap_or(0)
 }
 
+/// The last piece of a path, as libc `basename` does it (round 3, point 6):
+/// `/` gives `/`, `//a//b//` gives `b`, `tmp` gives `tmp`. This is the POSIX
+/// rule tmux gets from libc `basename`, written here so no mutable C string is
+/// needed.
 fn basename(s: &str) -> String {
-    let s = s.trim_end_matches('/');
-    if s.is_empty() {
-        return String::new();
+    // A path of only slashes gives a single slash.
+    if !s.is_empty() && s.bytes().all(|b| b == b'/') {
+        return "/".to_string();
     }
-    match s.rsplit('/').next() {
-        Some(x) if !x.is_empty() => x.to_string(),
-        _ => String::new(),
+    // Strip trailing slashes (but keep at least the last character when the
+    // whole path is slashes, handled above), then take the last piece.
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(pos) => trimmed[pos + 1..].to_string(),
+        None => trimmed.to_string(),
     }
 }
 
+/// The directory of a path, as libc `dirname` does it (round 3, point 6):
+/// `/` gives `/`, `//a//b//` gives `//a`, `/tmp` gives `/`, `tmp` gives `.`.
+/// tmux calls libc `dirname`, whose slash runs (`//`) this rule is not trivial
+/// to restate, so this calls libc too, on a mutable NUL-terminated copy. The
+/// returned pointer may point into the copy or to a static string; it is read
+/// while the copy is still alive.
 fn dirname(s: &str) -> String {
-    let s = s.trim_end_matches('/');
-    if s.is_empty() {
+    let mut buf = s.as_bytes().to_vec();
+    buf.push(0);
+    let ptr = unsafe { libc::dirname(buf.as_mut_ptr().cast()) };
+    if ptr.is_null() {
         return String::new();
     }
-    match s.rfind('/') {
-        None => ".".to_string(),
-        Some(0) => "/".to_string(),
-        Some(pos) => s[..pos].to_string(),
-    }
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn quote_shell(s: &str) -> String {
@@ -1385,6 +1497,30 @@ mod tests {
 
     fn ex(format: &str) -> String {
         expand(format, &facts(), 0)
+    }
+
+    /// The facts of the round-3 card: the base facts plus the `@` values the
+    /// card names. `@e` is e-acute, `@sp` one space, `@o` o, `@z` the epoch
+    /// 1700000000, `@root` `/`, `@slash` `//a//b//`, `@w` `界x`, `@v` `x界`,
+    /// `@th` the thumbs-up emoji.
+    fn card_facts() -> impl Fn(&str) -> Option<String> {
+        let base = facts();
+        move |name: &str| match name {
+            "@e" => Some("\u{e9}".to_string()),
+            "@sp" => Some(" ".to_string()),
+            "@o" => Some("o".to_string()),
+            "@z" => Some("1700000000".to_string()),
+            "@root" => Some("/".to_string()),
+            "@slash" => Some("//a//b//".to_string()),
+            "@w" => Some("\u{754c}x".to_string()),
+            "@v" => Some("x\u{754c}".to_string()),
+            "@th" => Some("\u{1f44d}".to_string()),
+            _ => base(name),
+        }
+    }
+
+    fn exf(format: &str) -> String {
+        expand(format, &card_facts(), 0)
     }
 
     /// Whether the machine's local zone is UTC. The time tests fill `tm` with
@@ -2003,5 +2139,167 @@ mod tests {
         assert_eq!(e("#{t/p:d1228}"), "Dec25");
         assert_eq!(e("#{t/p:d1222}"), "Dec25");
         assert_eq!(e("#{t/p:tomorrow}"), "04:50");
+    }
+
+    // ---------------------------------------------------------------------
+    // Round 3 (tsk-jwcsm5). The `limits_` tests pin one limit each and are
+    // seen red once that limit is removed; the `real_` tests hold the inputs
+    // measured with real tmux 3.5a, TZ=UTC0. The facts of the card are the
+    // ones `card_facts` holds.
+    // ---------------------------------------------------------------------
+
+    // A, point 1: a form of `s` that cannot be read is no modifier error. The
+    // delimiter is read as a character, so a multibyte one cannot slice the
+    // string at a non-boundary and panic; the value is given unchanged. Red at
+    // the base commit, where the delimiter is read as one byte.
+    #[test]
+    fn limits_s_form_that_cannot_be_read_gives_the_value_unchanged() {
+        assert_eq!(exf("#{s\u{05d0}}"), "");
+        assert_eq!(exf("#{s\u{05d0}:session_name}"), "one");
+    }
+
+    // A, point 2: `-limit` with the limit `i64::MIN` overflows when it is
+    // negated, so the width is taken as an unsigned magnitude. Red at the base
+    // commit, where `-limit` panics.
+    #[test]
+    fn limits_negative_int_min_limit_does_not_panic() {
+        assert_eq!(ex("#{=-9223372036854775808:session_name}"), "one");
+    }
+
+    // B, point 3: `is_true` must not trim. Only the empty text and exactly `0`
+    // are false, so a single space is true. Red at the base commit, where the
+    // text is trimmed first.
+    #[test]
+    fn real_is_true_does_not_trim() {
+        assert_eq!(exf("#{&&: ,1}"), "1");
+        assert_eq!(exf("#{?@sp,a,b}"), "a");
+    }
+
+    // B, point 4: `n` is the length in bytes, `w` stays the width. Red at the
+    // base commit, where `n` counted characters.
+    #[test]
+    fn real_n_is_bytes_and_w_is_width() {
+        assert_eq!(exf("#{n:@e}"), "2");
+        assert_eq!(exf("#{w:@e}"), "1");
+    }
+
+    // B, point 5: `l` treats a plain `}` as closing a `#{` and `#}` as an
+    // escape. Red at the base commit, where `#}` was not an escape.
+    #[test]
+    fn real_l_plain_brace_closes_and_hash_brace_escapes() {
+        assert_eq!(exf("#{l:#{pane_index}#,x}"), "#{pane_index},x");
+        assert_eq!(exf("#{l:a#,b#}c}"), "a,b}c");
+    }
+
+    // B, point 6: `b` and `d` are basename and dirname, as POSIX gives them.
+    #[test]
+    fn real_b_and_d_are_basename_and_dirname() {
+        assert_eq!(exf("#{b:@root}"), "/");
+        assert_eq!(exf("#{d:@root}"), "/");
+        assert_eq!(exf("#{b:@slash}"), "b");
+        assert_eq!(exf("#{d:@slash}"), "//a");
+    }
+
+    // B, point 7: `t` works in a chain, in any place, and is applied before the
+    // others; a name only, as before. Red at the base commit, where `t` was not
+    // a chain letter and the chain did not apply the time first.
+    #[test]
+    fn real_t_in_a_chain_is_applied_first() {
+        run_time_test_in_utc("real_t_in_a_chain_is_applied_first_inner");
+    }
+
+    #[test]
+    fn real_t_in_a_chain_is_applied_first_inner() {
+        if !local_is_utc() {
+            return;
+        }
+        assert_eq!(exf("#{t;n:@z}"), "24");
+        assert_eq!(exf("#{n;t:@z}"), "24");
+        assert_eq!(exf("#{t;q:@z}"), "Tue Nov 14 22:13:20 2023");
+        assert_eq!(exf("#{t:1700000000}"), "");
+    }
+
+    // B, point 8: the pattern of `s` is expanded too, like the replacement, and
+    // the check for regular expression characters looks at the EXPANDED
+    // pattern. Red at the base commit, where only the replacement was expanded.
+    #[test]
+    fn real_s_pattern_is_expanded_like_the_replacement() {
+        assert_eq!(exf("#{s/#{l:o}/X/:session_name}"), "Xne");
+        assert_eq!(exf("#{s/#{@o}/X/:session_name}"), "Xne");
+    }
+
+    // B, point 9: `=` counts terminal columns, and a wide character that does
+    // not fit is left out.
+    #[test]
+    fn real_equals_counts_terminal_columns() {
+        assert_eq!(exf("#{=2:@w}"), "\u{754c}");
+        assert_eq!(exf("#{=1:@w}"), "");
+        assert_eq!(exf("#{=-2:@v}"), "\u{754c}");
+        assert_eq!(exf("#{=-1:@v}"), "");
+        assert_eq!(exf("#{=/2/..:@w}"), "\u{754c}..");
+    }
+
+    // B, point 10: an emoji is two columns. The range table is gone; the width
+    // comes from `unicode-width`. `é` and `界` keep their width.
+    #[test]
+    fn real_emoji_is_two_columns() {
+        assert_eq!(exf("#{w:@th}"), "2");
+        assert_eq!(exf("#{p4:@th}"), "\u{1f44d}  ");
+        assert_eq!(exf("#{p-4:@th}"), "  \u{1f44d}");
+        assert_eq!(exf("#{w:@e}"), "1");
+        assert_eq!(exf("#{w:@w}"), "3");
+    }
+
+    // C, point 11: the chain head is checked letter by letter BEFORE any letter
+    // is collected, so a head that is not a chain collects nothing. The empty
+    // head is not a chain and the whole expression is a name.
+    #[test]
+    fn limits_chain_head_is_checked_before_any_letter_is_collected() {
+        // An empty head is not a chain: the whole expression is a name.
+        assert_eq!(exf("#{n:@o}"), "1");
+        // A head with a letter that is not a chain letter collects nothing:
+        // the whole expression is a name, and the name is not found, so empty.
+        assert_eq!(exf("#{xz:@o}"), "");
+        // A repeated letter counts once, at its first place.
+        assert_eq!(exf("#{q;q:@b}"), exf("#{q:@b}"));
+    }
+
+    // C, point 12: the work counter. One `expand` has 10 million comparisons,
+    // shared by the glob match and the case-insensitive `s`; when it is used up
+    // the match gives `0` and the substitution leaves the rest unchanged. The
+    // counter is asserted, not the time.
+    #[test]
+    fn limits_work_counter_bounds_glob_and_ci_substitution() {
+        // The glob match: 1000 `a` as pattern against 1 MB of `a`. The budget
+        // runs out and the match gives `0`.
+        let pattern = "a".repeat(1000);
+        let text = "a".repeat(1_000_000);
+        let facts = card_facts();
+        let expr = format!("m:{pattern},{text}");
+        let mut ctx = Ctx::new(&facts, 0);
+        let val = ctx.eval_expr(&expr);
+        assert_eq!(val, "0", "glob match must give 0 once the budget is used up");
+        assert_eq!(ctx.work_left, 0, "glob match must use the whole budget");
+
+        // The case-insensitive `s`: the card's numbers, 25000 `A` plus `B` with
+        // `i` against 50000 `a`. The text is provided by a fact, because the
+        // `s` value is resolved as a fact name. Every position charges one unit
+        // per character compared, so the budget runs out well before the text
+        // ends; the rest is left unchanged.
+        let pat = format!("{}{}", "A".repeat(25000), "B");
+        let big_text = "a".repeat(50_000);
+        let big_for_closure = big_text.clone();
+        let ci_facts = move |name: &str| {
+            if name == "@big" { Some(big_for_closure.clone()) } else { card_facts()(name) }
+        };
+        let expr2 = format!("s/{pat}/X/i:@big");
+        let mut ctx = Ctx::new(&ci_facts, 0);
+        let val2 = ctx.eval_expr(&expr2);
+        assert_eq!(ctx.work_left, 0, "ci substitution must use the whole budget");
+        // The pattern ends in `B`, so it never matches all-`a` text: no
+        // replacement happens. The scan draws one unit per character until the
+        // budget is used up, then leaves the rest unchanged, so the result is
+        // the text itself.
+        assert_eq!(val2, big_text, "ci substitution must leave the text unchanged");
     }
 }

@@ -2,7 +2,8 @@
 
 /// Facts for one app: one session `$N`, one window `@N`, one pane `%N`.
 /// Every field is one app's numbers and strings, as a tmux 3.5a format sees
-/// them. A field left empty or unset is not known, and reads as `None`.
+/// them. An empty text is a known value and reads as `Some("")`; `None` is an
+/// unknown name or a field that is not set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     // session
