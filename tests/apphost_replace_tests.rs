@@ -1182,6 +1182,7 @@ fn a_failed_bringup_adopts_a_server_that_appears_later() {
             maximized: false,
             answers: vec![],
             answer_timeout: 0,
+            token: None,
         };
         send(&mut desktop.s, &launch).expect("send a launch");
         let worst = desktop.worst_repaint(Duration::from_secs(16));

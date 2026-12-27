@@ -199,7 +199,7 @@ pub fn rows(apps: &[AppListEntry], look: impl Fn(&AppListEntry) -> Seen) -> Vec<
                 user_renamed: meta.as_ref().map(|m| m.user_renamed).unwrap_or(false),
                 on_desktop: meta.is_some(),
                 minimized: meta.as_ref().map(|m| m.minimized).unwrap_or(false),
-                claude: seen.session.as_ref().map(|s| PsClaude { session_id: s.session_id.clone(), name: s.name.clone() }),
+                claude: seen.session.as_ref().filter(|_| a.alive).map(|s| PsClaude { session_id: s.session_id.clone(), name: s.name.clone() }),
                 name,
                 cwd: a.cwd.clone(),
                 state,

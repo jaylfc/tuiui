@@ -31,6 +31,7 @@ fn focused_pty_window_paints_its_text_cursor() {
         maximized: false,
         answers: vec![],
         answer_timeout: 60,
+        token: None,
     });
     let mut comp = Compositor::new(80, 24);
     let mut hit = None;

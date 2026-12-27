@@ -21,6 +21,10 @@ pub struct Launch {
     pub maximized: bool,
     pub answers: Vec<crate::autoanswer::AnswerSpec>,
     pub answer_timeout: u64,
+    /// The token `tuiui launch` sent, kept so the window's `WinMeta` carries it
+    /// and the desktop can answer `LaunchResult` with this app's number/pid.
+    /// `None` for launches that do not ask (the desktop, seats, the assistant).
+    pub token: Option<String>,
 }
 
 pub enum Waiting {

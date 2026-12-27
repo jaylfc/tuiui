@@ -114,3 +114,17 @@ fn names_that_read_as_ids() {
         assert!(!reads_as_id(n), "{n}");
     }
 }
+
+/// `ps` lists an app that has ended for a while; the running one is meant.
+#[test]
+fn an_ended_app_does_not_compete_with_a_running_one() {
+    let mut a = apps(&[(1, "foo-bar"), (2, "foo-bar")]);
+    a[0].alive = false;
+    assert_eq!(resolve_app("foo", &a), Ok(2), "by the start of the name");
+    assert_eq!(resolve_app("foo-bar", &a), Ok(2), "by the name");
+    a[1].name = "title".into();
+    a[0].name = "title".into();
+    assert_eq!(resolve_app("title", &a), Ok(2), "by the current name");
+    a[1].alive = false;
+    assert_eq!(resolve_app("foo", &a), Err(TargetError::Ambiguous("foo".into(), vec![1, 2])));
+}

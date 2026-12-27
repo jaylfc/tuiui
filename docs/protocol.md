@@ -507,13 +507,24 @@ except `tuiui view`, which renders full-screen in the current one.
   wait (default 60, accepted 1 to 600; `0` on the command line is a usage
   error); only the wire field `Launch.answer_timeout` treats 0 as the 60 s
   default. Both travel as `Launch.answers` and `Launch.answer_timeout`.
-  `--place` runs it through the `remote_launch` hook. The CLI reads the app
-  list, sends `Launch`, then polls the apphost every 100 ms for up to 5 s for
-  a new app id whose command matches, and prints `launched app <id>` or, with
-  `--json`, `{"app":ID,"pid":PID|null,"name":"NAME"}`. Exit 1 with one stderr
-  line if no daemon is running or no new app appeared in time (a command that
-  exits at once can vanish before it is seen); exit 2 on a usage error. It
-  works with no client attached.
+  `--place` runs it through the `remote_launch` hook. The CLI sends `Launch`,
+  asks the desktop which app it opened (next paragraph), and prints `launched
+  app <id>` or, with `--json`, `{"app":ID,"pid":PID|null,"name":"NAME"}`, also
+  for a program that has already ended. For a running one it waits up to 3 s
+  more until the app carries its launch name, so that `send NAME` works
+  straight away. Exit 1 with one stderr line if no daemon is running, the app
+  could not be opened, or the desktop did not say within 5 s which app it
+  opened (10 s while no app server is running); the app may still open then, so
+  look at `tuiui ps` first. Exit 2 on a usage error. It works with no client
+  attached.
+  The `Launch` message carries a random `token`. `launch` then asks on a control
+  connection of its own with `{"LaunchResult":{"token":T}}` and reads one JSON
+  line: `{"token":T,"app":N,"pid":P}`, `{"token":T,"error":"..."}` or
+  `{"token":T,"waiting":true}` (ask again; a token the desktop does not know gets
+  this answer too). The desktop keeps the last 64 launches. An older desktop
+  closes the connection without an answer; the CLI then compares the app list
+  before and after, every 100 ms, where a program that ends at once can be
+  missed. `token` is optional in `Launch`.
 - `tuiui ps --json`: list hosted apps.
 - `tuiui ps --watch --json`: the list as a live stream, see
   [below](#live-list-tuiui-ps---watch---json).

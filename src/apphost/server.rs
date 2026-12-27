@@ -636,6 +636,17 @@ fn list_apps(host: &mut LocalAppHost) -> Vec<AppListEntry> {
             cwd: host.cwd(id).map(str::to_string),
         });
     }
+    // Append the apps that exited and were reaped but are still remembered, so
+    // `ps` shows them (alive: false, with their window metadata) instead of
+    // dropping them the moment the child dies. A live app with the same id is
+    // not duplicated. The desktop keeps its own live-only cache, so this does
+    // not change what the session sees.
+    let live: HashSet<u64> = apps.iter().map(|a| a.app).collect();
+    for r in host.recent_entries() {
+        if !live.contains(&r.app) {
+            apps.push(r);
+        }
+    }
     apps.sort_by_key(|a| a.app);
     apps
 }
