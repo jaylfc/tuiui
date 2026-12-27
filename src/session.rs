@@ -8066,15 +8066,8 @@ mod tests {
         let cfg = Config { auto_tile: true, desktop_enabled: false, ..Config::default() };
         let mut core = SessionCore::with_apphost(80, 24, cfg, Box::new(fake));
         for name in ["a", "b"] {
-            core.apply(ClientMsg::Launch {
-                name: name.into(),
-                command: "true".into(),
-                args: vec![],
-                cwd: None,
-                maximized: false,
-                answers: vec![],
-                answer_timeout: 60,
-            });
+            let launch = format!(r#"{{"Launch":{{"name":"{name}","command":"true","args":[]}}}}"#);
+            core.apply(serde_json::from_str(&launch).unwrap());
         }
         assert_eq!(core.window_count(), 2);
         let a = focus_nth(&mut core, 0, "a");
