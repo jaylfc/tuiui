@@ -169,6 +169,11 @@ def _validate_config(config: dict) -> None:
     for i, rule in enumerate(rules):
         if not isinstance(rule, dict):
             raise ValueError(f"rules[{i}] must be a table")
+        if not rule.get("when_changed"):
+            raise ValueError(
+                f"rules[{i}] ({rule.get('name', '?')}).when_changed is missing or empty, "
+                "so the rule can never fire"
+            )
         # Validate rule members
         if "name" in rule and not isinstance(rule["name"], str):
             raise ValueError(f"rules[{i}].name must be a string")
@@ -297,16 +302,23 @@ def _rule_target_resolves(repo_root: Path, pattern: str) -> bool:
 
 
 def _rule_trigger_resolves(repo_root: Path, pattern: str) -> bool:
-    """True when a rule's when_changed names a tree that exists.
+    """True when a rule's when_changed names something that exists.
 
-    Deliberately the PARENT directory for a concrete path, not the file: a rule
-    that names a file the current change set is DELETING must still fire to
-    demand its doc update, and by the time the pre-flight runs the file is
-    already gone from the working tree. The tree it sits in is the part that
-    must not vanish."""
+    A concrete path that is gone from the working tree still counts while HEAD
+    or origin/main has it: the current change set is DELETING it, and the rule
+    must fire to demand its doc update. A path neither of them has is a typo or
+    was removed earlier, and the rule could never fire."""
     if any(c in pattern for c in _GLOB_CHARS):
         return (repo_root / _literal_prefix(pattern)).is_dir()
-    return (repo_root / pattern).parent.is_dir()
+    if (repo_root / pattern).exists():
+        return True
+    for ref in ("HEAD", "origin/main"):
+        try:
+            if run_git(["ls-tree", "--name-only", ref, "--", pattern], cwd=repo_root).strip():
+                return True
+        except subprocess.CalledProcessError:
+            continue
+    return False
 
 
 def check_config_targets_resolve(repo_root: Path, config: dict) -> list[str]:
@@ -569,8 +581,8 @@ def _trailer_scope(line: str, trailer: str) -> tuple[set[str] | None, str] | Non
     non-empty reason after the prefix / after the scope). Otherwise returns
     `(rule_names, why)` where `rule_names` is the set named in a leading
     `[a, b]` scope, or None for an unscoped trailer that covers every rule
-    its commit trips. An empty scope `[]` and a scope with no reason after
-    it are both rejected, so a trailer cannot be narrowed into vouching for
+    its commit trips. An empty scope `[]`, a scope that is not closed and a
+    scope with no reason after it are all rejected, so a trailer cannot be narrowed into vouching for
     nothing while still reading as an override in the log.
     """
     stripped = line.strip()
@@ -582,7 +594,7 @@ def _trailer_scope(line: str, trailer: str) -> tuple[set[str] | None, str] | Non
     if rest.startswith("["):
         close = rest.find("]")
         if close < 0:
-            return None, rest
+            return None
         names = {n.strip() for n in rest[1:close].split(",") if n.strip()}
         why = rest[close + 1:].strip()
         if not names or not why:

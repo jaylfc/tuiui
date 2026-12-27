@@ -228,10 +228,10 @@ class TestParseNameStatus(unittest.TestCase):
     """Parser-level tests for _parse_name_status."""
 
     def test_r100_rename(self):
-        """R100<TAB>old/path<TAB>new/path -> ('R', 'new/path')."""
+        """R100<TAB>old/path<TAB>new/path -> both paths, each as 'R'."""
         output = "R100\told/path.py\tnew/path.py"
         changed = _parse_name_status(output)
-        self.assertEqual(changed, [("R", "new/path.py")])
+        self.assertEqual(changed, [("R", "old/path.py"), ("R", "new/path.py")])
 
     def test_c75_copy(self):
         """C75<TAB>src.md<TAB>copy.md -> ('C', 'copy.md')."""
@@ -261,7 +261,7 @@ class TestParseNameStatus(unittest.TestCase):
         """Blank lines in input are skipped."""
         output = "\nR100\told.py\tnew.py\n\nA\tfile.py\n"
         changed = _parse_name_status(output)
-        self.assertEqual(changed, [("R", "new.py"), ("A", "file.py")])
+        self.assertEqual(changed, [("R", "old.py"), ("R", "new.py"), ("A", "file.py")])
 
     def test_composed_r_status_red(self):
         """Mixed block: R-status when_changed hit with no doc goes RED."""
@@ -699,6 +699,53 @@ def test_ignore_paths_never_triggers_or_satisfies():
     changed = [("M", "assets/catalog.json")]
     failures = evaluate_rules(changed, [], config)
     assert failures == []
+
+
+def test_a_moved_file_triggers_with_its_old_path():
+    """A file moved out of src/ is a change under src/."""
+    for text in ("R100\0src/cell.rs\0cell.rs\0", "R100\tsrc/cell.rs\tcell.rs\n"):
+        changed = _parse_name_status(text)
+        assert sorted(changed) == [("R", "cell.rs"), ("R", "src/cell.rs")], changed
+        config = _base_config()
+        config["rules"][0]["when_changed"] = ["src/**"]
+        assert len(evaluate_rules(changed, [], config)) == 1
+    assert _parse_name_status("C100\0src/a.rs\0b.rs\0") == [("C", "b.rs")]
+
+
+def test_a_rule_without_a_trigger_is_a_config_error():
+    for bad in ({"name": "x"}, {"name": "x", "when_changed": []}):
+        try:
+            _validate_config({"rules": [bad]})
+        except ValueError as e:
+            assert "can never fire" in str(e)
+        else:
+            raise AssertionError(f"accepted {bad}")
+
+
+def test_a_mistyped_trigger_does_not_resolve_but_a_deleted_one_does():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        (repo / "src").mkdir()
+        _git_commit(repo, "src/protocol.rs", "x\n", "init")
+        assert _MOD._rule_trigger_resolves(repo, "src/protocol.rs")
+        assert not _MOD._rule_trigger_resolves(repo, "src/protcol.rs")
+        (repo / "src" / "protocol.rs").unlink()
+        assert _MOD._rule_trigger_resolves(repo, "src/protocol.rs")
+
+
+def test_a_scope_that_is_not_closed_waives_nothing():
+    config = _base_config()
+    changed = [("M", "src/clihelp.rs")]
+    assert len(evaluate_rules(changed, ["x\n\nDocs-Reviewed: [test_cli no change"], config)) == 1
+
+
+def load_tests(loader, tests, pattern):
+    """unittest finds only classes by itself; add the test functions above."""
+    for name, func in sorted(globals().items()):
+        if name.startswith("test_") and callable(func):
+            tests.addTest(unittest.FunctionTestCase(func))
+    return tests
 
 
 if __name__ == "__main__":

@@ -47,6 +47,10 @@ def parse_name_status(output: str) -> list[tuple[str, str]]:
                 new_path = parts[i]
                 i += 1
                 if new_path:
+                    # A move also takes the old path away, so it counts too. A
+                    # copy leaves the old one as it was.
+                    if status[0] == "R":
+                        changed.append(("R", path))
                     path = new_path
             changed.append((status[0], path))
     else:
@@ -56,5 +60,7 @@ def parse_name_status(output: str) -> list[tuple[str, str]]:
             parts = line.split("\t")
             status = parts[0]
             path = parts[-1]
+            if status[0] == "R" and len(parts) == 3:
+                changed.append(("R", parts[1]))
             changed.append((status[0], path))
     return changed
