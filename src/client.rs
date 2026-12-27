@@ -587,41 +587,108 @@ fn send(stream: &mut UnixStream, msg: &ClientMsg) -> std::io::Result<()> {
 
 /// Encode a key into the bytes forwarded to the focused PTY app.
 pub(crate) fn encode_key(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
+    let m = modifier_param(mods);
     match code {
-        KeyCode::Char(c) => {
-            if mods.contains(KeyModifiers::CONTROL) {
-                vec![(c.to_ascii_uppercase() as u8).wrapping_sub(0x40)]
-            } else {
-                c.to_string().into_bytes()
-            }
-        }
-        KeyCode::Enter => vec![b'\r'],
-        KeyCode::Backspace => vec![0x7f],
-        KeyCode::Tab => vec![b'\t'],
-        KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => b"\x1b[A".to_vec(),
-        KeyCode::Down => b"\x1b[B".to_vec(),
-        KeyCode::Right => b"\x1b[C".to_vec(),
-        KeyCode::Left => b"\x1b[D".to_vec(),
-        KeyCode::Home => b"\x1b[H".to_vec(),
-        KeyCode::End => b"\x1b[F".to_vec(),
-        // scrollkeys.rs claims the plain and the Shift-only form; with Ctrl or
-        // Alt the key goes to the app.
-        KeyCode::PageUp => encode_page(5, mods),
-        KeyCode::PageDown => encode_page(6, mods),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::Char(c) => encode_char(c, mods),
+        KeyCode::Enter => with_alt_prefix(b"\r".to_vec(), mods),
+        KeyCode::Backspace => with_alt_prefix(vec![0x7f], mods),
+        KeyCode::Tab => with_alt_prefix(b"\t".to_vec(), mods),
+        KeyCode::Esc => with_alt_prefix(vec![0x1b], mods),
         KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Up => encode_csi_letter(b'A', m),
+        KeyCode::Down => encode_csi_letter(b'B', m),
+        KeyCode::Right => encode_csi_letter(b'C', m),
+        KeyCode::Left => encode_csi_letter(b'D', m),
+        KeyCode::Home => encode_csi_letter(b'H', m),
+        KeyCode::End => encode_csi_letter(b'F', m),
+        KeyCode::Insert => encode_csi_tilde(2, m),
+        KeyCode::Delete => encode_csi_tilde(3, m),
+        KeyCode::PageUp => encode_csi_tilde(5, m),
+        KeyCode::PageDown => encode_csi_tilde(6, m),
+        KeyCode::F(1) => encode_ss3_or_csi(b'P', m),
+        KeyCode::F(2) => encode_ss3_or_csi(b'Q', m),
+        KeyCode::F(3) => encode_ss3_or_csi(b'R', m),
+        KeyCode::F(4) => encode_ss3_or_csi(b'S', m),
+        KeyCode::F(5) => encode_csi_tilde(15, m),
+        KeyCode::F(6) => encode_csi_tilde(17, m),
+        KeyCode::F(7) => encode_csi_tilde(18, m),
+        KeyCode::F(8) => encode_csi_tilde(19, m),
+        KeyCode::F(9) => encode_csi_tilde(20, m),
+        KeyCode::F(10) => encode_csi_tilde(21, m),
+        KeyCode::F(11) => encode_csi_tilde(23, m),
+        KeyCode::F(12) => encode_csi_tilde(24, m),
+        KeyCode::F(_) => vec![],
         _ => vec![],
     }
 }
 
-/// Encode a page key as xterm does: `ESC [ <n> ~` plain, `ESC [ <n> ; <m> ~`
-/// with modifiers, where `m` = 1 + Shift + 2*Alt + 4*Ctrl.
-fn encode_page(n: u8, mods: KeyModifiers) -> Vec<u8> {
+fn modifier_param(mods: KeyModifiers) -> u8 {
     let bit = |m, v| if mods.contains(m) { v } else { 0 };
-    match 1 + bit(KeyModifiers::SHIFT, 1) + bit(KeyModifiers::ALT, 2) + bit(KeyModifiers::CONTROL, 4) {
-        1 => format!("\x1b[{n}~").into_bytes(),
-        m => format!("\x1b[{n};{m}~").into_bytes(),
+    1 + bit(KeyModifiers::SHIFT, 1) + bit(KeyModifiers::ALT, 2) + bit(KeyModifiers::CONTROL, 4)
+}
+
+fn with_alt_prefix(mut bytes: Vec<u8>, mods: KeyModifiers) -> Vec<u8> {
+    if mods.contains(KeyModifiers::ALT) {
+        bytes.insert(0, 0x1b);
+    }
+    bytes
+}
+
+fn encode_csi_letter(letter: u8, m: u8) -> Vec<u8> {
+    if m == 1 {
+        vec![0x1b, b'[', letter]
+    } else {
+        format!("\x1b[1;{m}{}", letter as char).into_bytes()
+    }
+}
+
+fn encode_csi_tilde(n: u8, m: u8) -> Vec<u8> {
+    if m == 1 {
+        format!("\x1b[{n}~").into_bytes()
+    } else {
+        format!("\x1b[{n};{m}~").into_bytes()
+    }
+}
+
+fn encode_ss3_or_csi(letter: u8, m: u8) -> Vec<u8> {
+    if m == 1 {
+        vec![0x1b, b'O', letter]
+    } else {
+        format!("\x1b[1;{m}{}", letter as char).into_bytes()
+    }
+}
+
+fn encode_char(c: char, mods: KeyModifiers) -> Vec<u8> {
+    let mut bytes = if mods.contains(KeyModifiers::CONTROL) {
+        if let Some(b) = ctrl_byte(c) {
+            vec![b]
+        } else {
+            c.to_string().into_bytes()
+        }
+    } else {
+        c.to_string().into_bytes()
+    };
+    if mods.contains(KeyModifiers::ALT) {
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        out.push(0x1b);
+        out.extend_from_slice(&bytes);
+        bytes = out;
+    }
+    bytes
+}
+
+fn ctrl_byte(c: char) -> Option<u8> {
+    match c {
+        'a'..='z' => Some((c as u8) & 0x1f),
+        'A'..='Z' => Some((c.to_ascii_lowercase() as u8) & 0x1f),
+        ' ' | '@' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '7' | '/' | '-' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
+        _ => None,
     }
 }
 
@@ -742,6 +809,173 @@ mod tests {
             (KeyCode::PageUp, alt),
         ] {
             assert_eq!(classify(&encode_key(code, mods)), None, "{code:?} {mods:?}");
+        }
+    }
+
+    #[test]
+    fn every_key_reaches_the_app() {
+        let none = KeyModifiers::NONE;
+        let shift = KeyModifiers::SHIFT;
+        let alt = KeyModifiers::ALT;
+        let ctrl = KeyModifiers::CONTROL;
+        let shift_alt = KeyModifiers::SHIFT | KeyModifiers::ALT;
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let ctrl_shift_alt = KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT;
+
+        let cases: Vec<(KeyCode, KeyModifiers, &[u8])> = vec![
+            // Up, Right, Home, End, Insert, Delete, PageUp, F1, F4, F5, F12
+            // plain and with m = 2 to 8
+            (KeyCode::Up, none, b"\x1b[A"),
+            (KeyCode::Up, shift, b"\x1b[1;2A"),
+            (KeyCode::Up, alt, b"\x1b[1;3A"),
+            (KeyCode::Up, shift_alt, b"\x1b[1;4A"),
+            (KeyCode::Up, ctrl, b"\x1b[1;5A"),
+            (KeyCode::Up, ctrl_shift, b"\x1b[1;6A"),
+            (KeyCode::Up, ctrl_alt, b"\x1b[1;7A"),
+            (KeyCode::Up, ctrl_shift_alt, b"\x1b[1;8A"),
+            (KeyCode::Right, none, b"\x1b[C"),
+            (KeyCode::Right, shift, b"\x1b[1;2C"),
+            (KeyCode::Right, alt, b"\x1b[1;3C"),
+            (KeyCode::Right, shift_alt, b"\x1b[1;4C"),
+            (KeyCode::Right, ctrl, b"\x1b[1;5C"),
+            (KeyCode::Right, ctrl_shift, b"\x1b[1;6C"),
+            (KeyCode::Right, ctrl_alt, b"\x1b[1;7C"),
+            (KeyCode::Right, ctrl_shift_alt, b"\x1b[1;8C"),
+            (KeyCode::Home, none, b"\x1b[H"),
+            (KeyCode::Home, shift, b"\x1b[1;2H"),
+            (KeyCode::Home, alt, b"\x1b[1;3H"),
+            (KeyCode::Home, shift_alt, b"\x1b[1;4H"),
+            (KeyCode::Home, ctrl, b"\x1b[1;5H"),
+            (KeyCode::Home, ctrl_shift, b"\x1b[1;6H"),
+            (KeyCode::Home, ctrl_alt, b"\x1b[1;7H"),
+            (KeyCode::Home, ctrl_shift_alt, b"\x1b[1;8H"),
+            (KeyCode::End, none, b"\x1b[F"),
+            (KeyCode::End, shift, b"\x1b[1;2F"),
+            (KeyCode::End, alt, b"\x1b[1;3F"),
+            (KeyCode::End, shift_alt, b"\x1b[1;4F"),
+            (KeyCode::End, ctrl, b"\x1b[1;5F"),
+            (KeyCode::End, ctrl_shift, b"\x1b[1;6F"),
+            (KeyCode::End, ctrl_alt, b"\x1b[1;7F"),
+            (KeyCode::End, ctrl_shift_alt, b"\x1b[1;8F"),
+            (KeyCode::Insert, none, b"\x1b[2~"),
+            (KeyCode::Insert, shift, b"\x1b[2;2~"),
+            (KeyCode::Insert, alt, b"\x1b[2;3~"),
+            (KeyCode::Insert, shift_alt, b"\x1b[2;4~"),
+            (KeyCode::Insert, ctrl, b"\x1b[2;5~"),
+            (KeyCode::Insert, ctrl_shift, b"\x1b[2;6~"),
+            (KeyCode::Insert, ctrl_alt, b"\x1b[2;7~"),
+            (KeyCode::Insert, ctrl_shift_alt, b"\x1b[2;8~"),
+            (KeyCode::Delete, none, b"\x1b[3~"),
+            (KeyCode::Delete, shift, b"\x1b[3;2~"),
+            (KeyCode::Delete, alt, b"\x1b[3;3~"),
+            (KeyCode::Delete, shift_alt, b"\x1b[3;4~"),
+            (KeyCode::Delete, ctrl, b"\x1b[3;5~"),
+            (KeyCode::Delete, ctrl_shift, b"\x1b[3;6~"),
+            (KeyCode::Delete, ctrl_alt, b"\x1b[3;7~"),
+            (KeyCode::Delete, ctrl_shift_alt, b"\x1b[3;8~"),
+            (KeyCode::PageUp, none, b"\x1b[5~"),
+            (KeyCode::PageUp, shift, b"\x1b[5;2~"),
+            (KeyCode::PageUp, alt, b"\x1b[5;3~"),
+            (KeyCode::PageUp, shift_alt, b"\x1b[5;4~"),
+            (KeyCode::PageUp, ctrl, b"\x1b[5;5~"),
+            (KeyCode::PageUp, ctrl_shift, b"\x1b[5;6~"),
+            (KeyCode::PageUp, ctrl_alt, b"\x1b[5;7~"),
+            (KeyCode::PageUp, ctrl_shift_alt, b"\x1b[5;8~"),
+            (KeyCode::F(1), none, b"\x1bOP"),
+            (KeyCode::F(1), shift, b"\x1b[1;2P"),
+            (KeyCode::F(1), alt, b"\x1b[1;3P"),
+            (KeyCode::F(1), shift_alt, b"\x1b[1;4P"),
+            (KeyCode::F(1), ctrl, b"\x1b[1;5P"),
+            (KeyCode::F(1), ctrl_shift, b"\x1b[1;6P"),
+            (KeyCode::F(1), ctrl_alt, b"\x1b[1;7P"),
+            (KeyCode::F(1), ctrl_shift_alt, b"\x1b[1;8P"),
+            (KeyCode::F(4), none, b"\x1bOS"),
+            (KeyCode::F(4), shift, b"\x1b[1;2S"),
+            (KeyCode::F(4), alt, b"\x1b[1;3S"),
+            (KeyCode::F(4), shift_alt, b"\x1b[1;4S"),
+            (KeyCode::F(4), ctrl, b"\x1b[1;5S"),
+            (KeyCode::F(4), ctrl_shift, b"\x1b[1;6S"),
+            (KeyCode::F(4), ctrl_alt, b"\x1b[1;7S"),
+            (KeyCode::F(4), ctrl_shift_alt, b"\x1b[1;8S"),
+            (KeyCode::F(5), none, b"\x1b[15~"),
+            (KeyCode::F(5), shift, b"\x1b[15;2~"),
+            (KeyCode::F(5), alt, b"\x1b[15;3~"),
+            (KeyCode::F(5), shift_alt, b"\x1b[15;4~"),
+            (KeyCode::F(5), ctrl, b"\x1b[15;5~"),
+            (KeyCode::F(5), ctrl_shift, b"\x1b[15;6~"),
+            (KeyCode::F(5), ctrl_alt, b"\x1b[15;7~"),
+            (KeyCode::F(5), ctrl_shift_alt, b"\x1b[15;8~"),
+            (KeyCode::F(12), none, b"\x1b[24~"),
+            (KeyCode::F(12), shift, b"\x1b[24;2~"),
+            (KeyCode::F(12), alt, b"\x1b[24;3~"),
+            (KeyCode::F(12), shift_alt, b"\x1b[24;4~"),
+            (KeyCode::F(12), ctrl, b"\x1b[24;5~"),
+            (KeyCode::F(12), ctrl_shift, b"\x1b[24;6~"),
+            (KeyCode::F(12), ctrl_alt, b"\x1b[24;7~"),
+            (KeyCode::F(12), ctrl_shift_alt, b"\x1b[24;8~"),
+            // every other F key and arrow plain
+            (KeyCode::Down, none, b"\x1b[B"),
+            (KeyCode::Left, none, b"\x1b[D"),
+            (KeyCode::F(2), none, b"\x1bOQ"),
+            (KeyCode::F(3), none, b"\x1bOR"),
+            (KeyCode::F(6), none, b"\x1b[17~"),
+            (KeyCode::F(7), none, b"\x1b[18~"),
+            (KeyCode::F(8), none, b"\x1b[19~"),
+            (KeyCode::F(9), none, b"\x1b[20~"),
+            (KeyCode::F(10), none, b"\x1b[21~"),
+            (KeyCode::F(11), none, b"\x1b[23~"),
+            // Enter, Tab, Backspace, Esc plain and with Alt; Enter with Shift and with Ctrl; BackTab
+            (KeyCode::Enter, none, b"\r"),
+            (KeyCode::Enter, alt, b"\x1b\r"),
+            (KeyCode::Enter, shift, b"\r"),
+            (KeyCode::Enter, ctrl, b"\r"),
+            (KeyCode::Tab, none, b"\t"),
+            (KeyCode::Tab, alt, b"\x1b\t"),
+            (KeyCode::Backspace, none, b"\x7f"),
+            (KeyCode::Backspace, alt, b"\x1b\x7f"),
+            (KeyCode::Esc, none, b"\x1b"),
+            (KeyCode::Esc, alt, b"\x1b\x1b"),
+            (KeyCode::BackTab, none, b"\x1b[Z"),
+            // b, B, 1, space and an accented e with Alt; Ctrl+a, Ctrl+z, Ctrl+Alt+a
+            (KeyCode::Char('b'), alt, b"\x1bb"),
+            (KeyCode::Char('B'), alt, b"\x1bB"),
+            (KeyCode::Char('1'), alt, b"\x1b1"),
+            (KeyCode::Char(' '), alt, b"\x1b "),
+            (KeyCode::Char('\u{00e9}'), alt, "\x1bé".as_bytes()),
+            (KeyCode::Char('a'), ctrl, b"\x01"),
+            (KeyCode::Char('z'), ctrl, b"\x1a"),
+            (KeyCode::Char('a'), ctrl_alt, b"\x1b\x01"),
+            // every character of the Ctrl list, and 1, 9 and an accented e with Ctrl
+            (KeyCode::Char('a'), ctrl, b"\x01"),
+            (KeyCode::Char('z'), ctrl, b"\x1a"),
+            (KeyCode::Char('A'), ctrl, b"\x01"),
+            (KeyCode::Char('Z'), ctrl, b"\x1a"),
+            (KeyCode::Char(' '), ctrl, b"\x00"),
+            (KeyCode::Char('@'), ctrl, b"\x00"),
+            (KeyCode::Char('2'), ctrl, b"\x00"),
+            (KeyCode::Char('['), ctrl, b"\x1b"),
+            (KeyCode::Char('3'), ctrl, b"\x1b"),
+            (KeyCode::Char('\\'), ctrl, b"\x1c"),
+            (KeyCode::Char('4'), ctrl, b"\x1c"),
+            (KeyCode::Char(']'), ctrl, b"\x1d"),
+            (KeyCode::Char('5'), ctrl, b"\x1d"),
+            (KeyCode::Char('^'), ctrl, b"\x1e"),
+            (KeyCode::Char('6'), ctrl, b"\x1e"),
+            (KeyCode::Char('_'), ctrl, b"\x1f"),
+            (KeyCode::Char('7'), ctrl, b"\x1f"),
+            (KeyCode::Char('/'), ctrl, b"\x1f"),
+            (KeyCode::Char('-'), ctrl, b"\x1f"),
+            (KeyCode::Char('?'), ctrl, b"\x7f"),
+            (KeyCode::Char('8'), ctrl, b"\x7f"),
+            (KeyCode::Char('1'), ctrl, b"1"),
+            (KeyCode::Char('9'), ctrl, b"9"),
+            (KeyCode::Char('\u{00e9}'), ctrl, "\u{00e9}".as_bytes()),
+        ];
+
+        for (code, mods, want) in cases {
+            let got = encode_key(code, mods);
+            assert_eq!(got.as_slice(), want, "key {code:?} mods {mods:?}");
         }
     }
 }
