@@ -45,6 +45,7 @@ pub fn help_sections() -> &'static [HelpSection] {
             rows: &[
                 ("q / Q", "detach / shut down"),
                 ("?", "this help"),
+                ("leader", "again: send Ctrl+Space to the app"),
             ],
         },
     ]
