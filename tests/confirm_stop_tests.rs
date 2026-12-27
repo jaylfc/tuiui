@@ -289,12 +289,24 @@ fn a_mistyped_command_does_nothing() {
     each_leaves_the_app("m", &lines, 2, "tuiui");
 }
 
+/// `tuiui tmux` answers `--help` and a wrong flag as tmux does, with its usage
+/// and exit code 1, and stops nothing.
+#[test]
+fn the_tmux_command_line_stops_nothing() {
+    let lines: Vec<Vec<&str>> = ["--help", "-h", "--no-such-flag", "-Z"].iter().map(|a| vec!["tmux", *a]).collect();
+    each_leaves_the_app("t", &lines, 1, "usage: tmux");
+    each_leaves_the_app("u", &[vec!["tmux", "kill-server"], vec!["tmux", "kill-session"]], 1, "is not built yet");
+}
+
 #[test]
 fn the_help_names_every_command() {
     let e = Env::new("l");
     let text = e.ok(&["--help"]);
     let named: Vec<&str> = text.lines().filter(|l| l.starts_with("  ")).filter_map(|l| l.split_whitespace().next()).collect();
-    assert_eq!(named, COMMANDS, "a new command belongs into the lists of these tests too");
+    // `tmux` has a test of its own below: what follows it is a tmux command line.
+    let ours: Vec<&str> = named.iter().copied().filter(|c| *c != "tmux").collect();
+    assert_eq!(ours, COMMANDS, "a new command belongs into the lists of these tests too");
+    assert_eq!(named.len(), COMMANDS.len() + 1, "{named:?}");
 }
 
 #[test]
