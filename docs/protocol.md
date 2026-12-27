@@ -501,6 +501,12 @@ except `tuiui view`, which renders full-screen in the current one.
   line if no daemon is running or no new app appeared in time (a command that
   exits at once can vanish before it is seen); exit 2 on a usage error. It
   works with no client attached.
+  The `Launch` message carries a random `token`. `launch` then asks on a control
+  connection of its own with `{"LaunchResult":{"token":T}}` and reads one JSON
+  line: `{"token":T,"app":N,"pid":P}`, `{"token":T,"error":"..."}` or
+  `{"token":T,"waiting":true}` (ask again; a token the desktop does not know gets
+  this answer too). The desktop keeps the last 64 launches. An older desktop
+  closes the connection without an answer. `token` is optional in `Launch`.
 - `tuiui ps --json`: list hosted apps.
 - `tuiui ps --watch --json`: the list as a live stream, see
   [below](#live-list-tuiui-ps---watch---json).

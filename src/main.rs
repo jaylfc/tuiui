@@ -578,12 +578,9 @@ fn launch_app(la: &tuiui::launchargs::LaunchArgs) -> Result<Launched, String> {
             }
         }
         if std::time::Instant::now() >= deadline {
-            // Never answered in the launch's own limit. If the desktop stayed
-            // open and silent the whole time it may be older than this (it does
-            // not answer the token question); today's diff is the fallback. A
-            // new desktop that answered late is already handled above, so this
-            // only runs when it gave nothing at all.
-            return launch_old_diff(&name, &command, &known, away, limit);
+            // No guess from the app list here: it could name the app of another
+            // launch, and it would wait the whole limit a second time.
+            return Err(format!("tuiui launch: the desktop did not say within {limit}s which app it opened. It may still open; look with `tuiui ps` before you launch it again"));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
