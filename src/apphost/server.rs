@@ -16,9 +16,10 @@ use crate::apphost::{AppHost, AppId, LocalAppHost};
 use crate::protocol::{apphost_socket_path, socket_dir};
 use crate::rebind::RebindListener;
 use std::collections::{HashMap, HashSet};
-use std::io::BufReader;
+use std::io::{BufReader, Read};
+use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -89,6 +90,99 @@ fn replace_if_idle(local: &Mutex<LocalAppHost>, shutdown: &AtomicBool, req_id: u
     HostEvt::ReplaceResult { req_id, replaced: true, reason: None }
 }
 
+/// Write end of a socket pair. The SIGUSR1 handler writes one byte here.
+/// -1 until this process is the one that goes on to serve.
+static USR1_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Note SIGUSR1. A handler may only call async-signal-safe functions, so it
+/// does not log: `dbg_log` allocates and locks. One byte wakes `apphost-usr1`,
+/// which writes the line. errno is restored so the interrupted call keeps its
+/// own error.
+extern "C" fn on_sigusr1(_: libc::c_int) {
+    let fd = USR1_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: the write end stays open and nonblocking for the life of this
+    // process. One byte, then errno is put back.
+    unsafe {
+        let slot = errno_slot();
+        let saved = if slot.is_null() { 0 } else { *slot };
+        let byte = [1u8];
+        libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1);
+        if !slot.is_null() {
+            *slot = saved;
+        }
+    }
+}
+
+/// Null on a system whose errno cell we do not know: it is not restored there.
+fn errno_slot() -> *mut libc::c_int {
+    // SAFETY: the C errno cell for this thread.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    std::ptr::null_mut()
+}
+
+/// One log line per read, so a flood of signals is a few lines. Blocks in
+/// `read`: an idle app server spends nothing on this.
+fn log_sigusr1(mut reader: UnixStream) {
+    let mut buf = [0u8; 64];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => crate::dbg_log("apphost: SIGUSR1 received, ignored"),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Catch SIGUSR1 and note it. Only the process that goes on to serve, and
+/// before the listener is bound.
+///
+/// Not `SIG_IGN`, and the signal is not blocked: an app would inherit either,
+/// and a program that uses SIGUSR1 itself would stop working. A handler is
+/// put back to the default by exec, on its own.
+fn catch_sigusr1() {
+    if let Ok((reader, writer)) = UnixStream::pair() {
+        if writer.set_nonblocking(true).is_ok() {
+            // The handler has only the number. The write end stays open for
+            // the life of the process; closing it would end the reader.
+            USR1_FD.store(writer.into_raw_fd(), Ordering::Relaxed);
+            if let Err(e) = std::thread::Builder::new().name("apphost-usr1".into()).spawn(move || log_sigusr1(reader)) {
+                crate::dbg_log(&format!("apphost: SIGUSR1 will not be noted: {e}"));
+            }
+        } else {
+            crate::dbg_log("apphost: SIGUSR1 will not be noted: the write end could not be set nonblocking");
+        }
+    } else {
+        crate::dbg_log("apphost: SIGUSR1 will not be noted: no socket pair");
+    }
+    // SAFETY: a zeroed `sigaction` is the empty mask and the default handler,
+    // then replaced below. The handler writes one byte and restores errno.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = on_sigusr1 as *const () as libc::sighandler_t;
+    // `SA_RESTART` so a blocking read is tried again. Not `signal()`, which is
+    // not reliable here. `poll` and a read with a time limit still return
+    // `Interrupted`; those callers try again and do not close the connection.
+    action.sa_flags = libc::SA_RESTART;
+    let installed = unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut())
+    };
+    if installed != 0 {
+        crate::dbg_log(&format!("apphost: could not catch SIGUSR1: {}", std::io::Error::last_os_error()));
+    }
+}
+
 /// Run the apphost event loop until a frontend sends `Shutdown`.
 pub fn run() -> std::io::Result<()> {
     let path = apphost_socket_path();
@@ -115,6 +209,7 @@ pub fn run() -> std::io::Result<()> {
     if another_runs() {
         return Ok(());
     }
+    catch_sigusr1();
     let listener = RebindListener::bind(&path, "apphost")?;
     listener.watch();
     crate::dbg_log("apphost: listening");
@@ -253,11 +348,20 @@ fn serve_frontend(local: &Mutex<LocalAppHost>, stream: UnixStream, shutdown: &At
     let me = std::thread::current();
     std::thread::spawn(move || {
         let mut r = BufReader::new(reader_stream);
-        while let Ok(Some(req)) = recv_capped::<HostReq, _>(&mut r, crate::protocol::MAX_HOST_LINE) {
-            if tx.send(req).is_err() {
-                break;
+        loop {
+            match recv_capped::<HostReq, _>(&mut r, crate::protocol::MAX_HOST_LINE) {
+                Ok(Some(req)) => {
+                    if tx.send(req).is_err() {
+                        break;
+                    }
+                    me.unpark();
+                }
+                // `SA_RESTART` does not cover `poll` or a read with a time limit.
+                // A signal then ends the read with `Interrupted`. Try again: that
+                // is not the desktop hanging up.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(None) | Err(_) => break,
             }
-            me.unpark();
         }
         // Hang up first, so that the woken thread sees it.
         drop(tx);

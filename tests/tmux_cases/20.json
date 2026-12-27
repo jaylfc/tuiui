@@ -1,0 +1,1224 @@
+[
+ {
+  "id": "oh-no-server",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [],
+  "run": [
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id}"
+   ],
+   [
+    "display-message",
+    "-p",
+    "#{pid}"
+   ],
+   [
+    "kill-server"
+   ]
+  ],
+  "mask": [
+   "path"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-list-full",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id}|#{pane_pid}:#{pid}:#{start_time}|#{session_name}|#{pane_current_path}|#{pane_id}|#{s/^(................................................................................................................................................................).*/\\1/:pane_title}|#{@harness_daemon}"
+   ]
+  ],
+  "mask": [
+   "ids",
+   "pid",
+   "time",
+   "path"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-list-dead-pid",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_dead} #{pane_pid}"
+   ]
+  ],
+  "mask": [
+   "pid"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-list-tty",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_tty}\t#{session_name}\t#{@harness_daemon}"
+   ]
+  ],
+  "mask": [
+   "tty"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-pid-session-option",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "one",
+    "#{pane_pid}|#{session_name}|#{@harness_daemon}"
+   ]
+  ],
+  "mask": [
+   "pid"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-server-pid",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-p",
+    "#{pid}:#{start_time}"
+   ]
+  ],
+  "mask": [
+   "pid",
+   "time"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-dead-fields",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "one",
+    "#{pane_dead}|#{pane_dead_status}|#{@harness_engine_exit}|#{pane_current_command}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-screen-fields",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "one",
+    "#{session_id}|#{window_id}|#{window_panes}|#{window_width}|#{window_height}|#{pane_width}|#{pane_height}|#{alternate_on}|#{cursor_x}|#{cursor_y}|#{cursor_flag}|#{mouse_standard_flag}|#{mouse_button_flag}|#{mouse_all_flag}|#{mouse_utf8_flag}|#{mouse_sgr_flag}"
+   ]
+  ],
+  "mask": [
+   "ids"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-start-command",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "tok",
+    "cmd": "env HARNESS_TOKEN=abc sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "tok",
+    "#{&&:#{==:#{m:*HARNESS_TOKEN=*,#{pane_start_command}},1},#{&&:#{m:*sleep*,#{pane_start_command}},#{m:*TOKEN=abc*,#{pane_start_command}}}}"
+   ],
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "tok",
+    "#{==:#{m:*HARNESS_TOKEN=*,#{pane_start_command}},0}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-message-no-client",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-t",
+    "one",
+    "--",
+    "Harness test: Lifecycle message"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-option-missing",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "one",
+    "cmd": "printf '\\033]2;work\\007'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "show-option",
+    "-p",
+    "-v",
+    "-t",
+    "one",
+    "@nothing"
+   ],
+   [
+    "show-options",
+    "-w",
+    "-v",
+    "-t",
+    "one",
+    "@nothing"
+   ],
+   [
+    "show-options",
+    "-w",
+    "-v",
+    "-t",
+    "one",
+    "window-style"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-option-pane",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "opt",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "set-option",
+    "-p",
+    "-t",
+    "opt",
+    "@harness_engine_exit",
+    "7"
+   ],
+   [
+    "show-option",
+    "-p",
+    "-v",
+    "-t",
+    "opt",
+    "@harness_engine_exit"
+   ],
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "opt",
+    "#{@harness_engine_exit}"
+   ],
+   [
+    "set-option",
+    "-p",
+    "-t",
+    "opt",
+    "@harness_engine_exit",
+    ""
+   ],
+   [
+    "show-option",
+    "-p",
+    "-v",
+    "-t",
+    "opt",
+    "@harness_engine_exit"
+   ],
+   [
+    "set-option",
+    "-t",
+    "opt",
+    "mouse",
+    "on"
+   ],
+   [
+    "set-option",
+    "-p",
+    "-t",
+    "opt",
+    "remain-on-exit",
+    "off"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-option-window",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "optw",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "set-option",
+    "-w",
+    "-t",
+    "optw",
+    "@harness_daemon",
+    "0123456789abcdef"
+   ],
+   [
+    "show-options",
+    "-w",
+    "-v",
+    "-t",
+    "optw",
+    "@harness_daemon"
+   ],
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{session_name}|#{@harness_daemon}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-window-style",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "style",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "set-option",
+    "-p",
+    "-t",
+    "style",
+    "window-style",
+    "bg=#181818,fg=#f5f5f5"
+   ],
+   [
+    "select-pane",
+    "-g",
+    "-t",
+    "style"
+   ],
+   [
+    "set-option",
+    "-w",
+    "-t",
+    "style",
+    "window-style",
+    "bg=#222222"
+   ],
+   [
+    "show-options",
+    "-w",
+    "-v",
+    "-t",
+    "style",
+    "window-style"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-new-chain",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "hold",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "new-session",
+    "-d",
+    "-P",
+    "-F",
+    "#{pane_id} #{pid}:#{start_time}",
+    "-c",
+    "/",
+    "-s",
+    "chain",
+    "sleep",
+    "60",
+    ";",
+    "set-option",
+    "-p",
+    "remain-on-exit",
+    "on",
+    ";",
+    "set-option",
+    "destroy-unattached",
+    "off",
+    ";",
+    "set-option",
+    "-p",
+    "window-style",
+    "bg=red,fg=white",
+    ";",
+    "set-option",
+    "-p",
+    "@harness_daemon",
+    "fedcba"
+   ],
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "chain",
+    "#{pane_current_path}|#{pane_dead}|#{@harness_daemon}"
+   ],
+   [
+    "show-options",
+    "-p",
+    "-v",
+    "-t",
+    "chain",
+    "remain-on-exit"
+   ],
+   [
+    "select-pane",
+    "-g",
+    "-t",
+    "chain"
+   ]
+  ],
+  "mask": [
+   "ids",
+   "pid",
+   "time"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-new-size-env",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "holdb",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   {
+    "args": [
+     "new-session",
+     "-d",
+     "-P",
+     "-F",
+     "#{pane_id}",
+     "-x",
+     "100",
+     "-y",
+     "30",
+     "-s",
+     "sized",
+     "-e",
+     "HARNESS_A=one two",
+     "-e",
+     "HARNESS_EMPTY=",
+     "/bin/sh",
+     "-c",
+     "echo \"[$HARNESS_A][${HARNESS_EMPTY-unset}]\"; exec sleep 60"
+    ],
+    "wait_ms": 400
+   },
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "sized"
+   ],
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "sized",
+    "#{window_width}x#{window_height}"
+   ]
+  ],
+  "mask": [
+   "ids"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-source-stdin",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "holdc",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   {
+    "args": [
+     "start-server",
+     ";",
+     "source-file",
+     "-"
+    ],
+    "wait_ms": 400,
+    "stdin": "'new-session' '-d' '-P' '-F' '#{pane_id} #{pid}:#{start_time}' '-c' '/' '-s' 'src' '-e' 'HARNESS_A=x y' '/bin/sh' '-c' 'echo \"[$HARNESS_A]\" '\"'\"'it is'\"'\"'; exec sleep 60' ; 'set-option' '-p' '-t' '=src:' 'remain-on-exit' 'on' ; 'set-option' '-t' '=src:' 'destroy-unattached' 'off' ; 'set-option' '-p' '-t' '=src:' '@harness_daemon' 'fedcba'\n"
+   },
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "src"
+   ],
+   [
+    "show-options",
+    "-p",
+    "-v",
+    "-t",
+    "=src:",
+    "@harness_daemon"
+   ],
+   {
+    "args": [
+     "source-file",
+     "-"
+    ],
+    "wait_ms": 0,
+    "stdin": "nosuchcommand x\n"
+   }
+  ],
+  "mask": [
+   "ids",
+   "pid",
+   "time"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-capture-plain",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "scr",
+    "cmd": "printf 'plain\\n\\033[1mbold\\033[0m \\033[2mdim\\033[0m \\033[38;5;244mgrey\\033[39m \\033[48;2;51;51;51mback\\033[0m\\n'; printf '%0100d\\n' 7; printf 'Ti\\303\\252ng \\346\\274\\242\\345\\255\\227 \\360\\237\\230\\200\\n'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "scr"
+   ],
+   [
+    "capture-pane",
+    "-p",
+    "-J",
+    "-t",
+    "scr"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-capture-colours",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "scr",
+    "cmd": "printf 'plain\\n\\033[1mbold\\033[0m \\033[2mdim\\033[0m \\033[38;5;244mgrey\\033[39m \\033[48;2;51;51;51mback\\033[0m\\n'; printf '%0100d\\n' 7; printf 'Ti\\303\\252ng \\346\\274\\242\\345\\255\\227 \\360\\237\\230\\200\\n'; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "capture-pane",
+    "-p",
+    "-e",
+    "-J",
+    "-t",
+    "scr",
+    "-S",
+    "-60"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-capture-history",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "long",
+    "cmd": "i=1; while [ $i -le 60 ]; do echo line$i; i=$((i+1)); done; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "capture-pane",
+    "-p",
+    "-J",
+    "-S",
+    "-10",
+    "-t",
+    "long"
+   ],
+   [
+    "capture-pane",
+    "-p",
+    "-e",
+    "-J",
+    "-t",
+    "long",
+    "-S",
+    "-500"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-capture-chain",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "scr",
+    "cmd": "printf 'plain\\n\\033[1mbold\\033[0m \\033[2mdim\\033[0m \\033[38;5;244mgrey\\033[39m \\033[48;2;51;51;51mback\\033[0m\\n'; printf '%0100d\\n' 7; printf 'Ti\\303\\252ng \\346\\274\\242\\345\\255\\227 \\360\\237\\230\\200\\n'; exec sleep 60"
+   },
+   {
+    "name": "long",
+    "cmd": "i=1; while [ $i -le 60 ]; do echo line$i; i=$((i+1)); done; exec sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "display-message",
+    "-p",
+    "cap-0-start",
+    ";",
+    "capture-pane",
+    "-p",
+    "-e",
+    "-J",
+    "-t",
+    "scr",
+    "-S",
+    "-60",
+    ";",
+    "display-message",
+    "-p",
+    "cap-0-end",
+    ";",
+    "display-message",
+    "-p",
+    "cap-1-start",
+    ";",
+    "capture-pane",
+    "-p",
+    "-e",
+    "-J",
+    "-t",
+    "long",
+    "-S",
+    "-5",
+    ";",
+    "display-message",
+    "-p",
+    "cap-1-end"
+   ],
+   [
+    "display-message",
+    "-p",
+    "cap-0-start",
+    ";",
+    "capture-pane",
+    "-p",
+    "-t",
+    "nope",
+    ";",
+    "display-message",
+    "-p",
+    "cap-0-end"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-keys",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "keys",
+    "cmd": "stty raw -echo; printf 'ready\\r\\n'; exec cat -v"
+   }
+  ],
+  "run": [
+   [
+    "send-keys",
+    "-t",
+    "keys",
+    "-l",
+    "follow-up"
+   ],
+   [
+    "send-keys",
+    "-t",
+    "keys",
+    "C-c"
+   ],
+   [
+    "send-keys",
+    "-t",
+    "keys",
+    "C-z"
+   ],
+   [
+    "send-keys",
+    "-t",
+    "keys",
+    "M-m"
+   ],
+   {
+    "args": [
+     "send-keys",
+     "-t",
+     "keys",
+     "Enter"
+    ],
+    "wait_ms": 400
+   },
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "keys"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-paste",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "paste",
+    "cmd": "stty raw -echo; printf 'ready\\r\\n'; exec cat -v"
+   }
+  ],
+  "run": [
+   {
+    "args": [
+     "load-buffer",
+     "-b",
+     "msg-1",
+     "-"
+    ],
+    "wait_ms": 0,
+    "stdin": "echo 'Ti\u1ebfng \u6f22\u5b57 \ud83d\ude00'\ntwo"
+   },
+   {
+    "args": [
+     "paste-buffer",
+     "-t",
+     "paste",
+     "-b",
+     "msg-1",
+     "-p",
+     "-d"
+    ],
+    "wait_ms": 400
+   },
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "paste"
+   ],
+   [
+    "paste-buffer",
+    "-t",
+    "paste",
+    "-b",
+    "msg-1",
+    "-p",
+    "-d"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-paste-bracketed",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "brack",
+    "cmd": "stty raw -echo; printf '\\033[?2004h'; exec cat -v"
+   }
+  ],
+  "run": [
+   {
+    "args": [
+     "load-buffer",
+     "-b",
+     "msg-2",
+     "-"
+    ],
+    "wait_ms": 0,
+    "stdin": "a\nb"
+   },
+   {
+    "args": [
+     "paste-buffer",
+     "-t",
+     "brack",
+     "-b",
+     "msg-2",
+     "-p",
+     "-d"
+    ],
+    "wait_ms": 400
+   },
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "brack"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-environment",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "holdd",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "set-environment",
+    "-g",
+    "HARNESS_X",
+    "1"
+   ],
+   [
+    "show-environment",
+    "-g",
+    "HARNESS_X"
+   ],
+   [
+    "set-environment",
+    "-g",
+    "-u",
+    "HARNESS_X",
+    ";",
+    "set-environment",
+    "-g",
+    "-u",
+    "HARNESS_Y"
+   ],
+   [
+    "show-environment",
+    "-g",
+    "HARNESS_X"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-rename",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "old",
+    "cmd": "sleep 60"
+   },
+   {
+    "name": "hold",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "rename-session",
+    "-t",
+    "old",
+    "my-work"
+   ],
+   [
+    "has-session",
+    "-t",
+    "old"
+   ],
+   [
+    "rename-window",
+    "-t",
+    "my-work",
+    "review"
+   ],
+   [
+    "list-windows",
+    "-t",
+    "my-work",
+    "-F",
+    "#{session_name} #{window_name}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-exit-status",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "ex",
+    "cmd": "sh"
+   },
+   {
+    "name": "hold",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "set-option",
+    "-w",
+    "-t",
+    "ex",
+    "remain-on-exit",
+    "on"
+   ],
+   {
+    "args": [
+     "send-keys",
+     "-t",
+     "ex",
+     "exit 7",
+     "Enter"
+    ],
+    "wait_ms": 400
+   },
+   [
+    "display-message",
+    "-p",
+    "-t",
+    "ex",
+    "#{pane_dead}|#{pane_dead_status}"
+   ],
+   [
+    "list-panes",
+    "-t",
+    "ex",
+    "-F",
+    "#{pane_dead}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-respawn",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "re",
+    "cmd": "echo first; exec sleep 60"
+   },
+   {
+    "name": "hold",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "respawn-pane",
+    "-t",
+    "re",
+    "sleep",
+    "60"
+   ],
+   {
+    "args": [
+     "set-option",
+     "-p",
+     "-t",
+     "re",
+     "remain-on-exit",
+     "on",
+     ";",
+     "set-option",
+     "-p",
+     "-t",
+     "re",
+     "@harness_engine_exit",
+     "",
+     ";",
+     "respawn-pane",
+     "-k",
+     "-t",
+     "re",
+     "/bin/sh",
+     "-c",
+     "echo \"$0 $1\"; exec sleep 60",
+     "second",
+     "Keep  spaces, \"quotes\", $(false), `false`, & ! ^"
+    ],
+    "wait_ms": 400
+   },
+   [
+    "capture-pane",
+    "-p",
+    "-t",
+    "re"
+   ]
+  ],
+  "mask": [
+   "ids"
+  ],
+  "state": "later"
+ },
+ {
+  "id": "oh-kill-pane",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "gone",
+    "cmd": "sleep 60"
+   },
+   {
+    "name": "hold",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   {
+    "args": [
+     "kill-pane",
+     "-t",
+     "gone"
+    ],
+    "wait_ms": 200
+   },
+   [
+    "kill-pane",
+    "-t",
+    "gone"
+   ],
+   [
+    "kill-pane",
+    "-t",
+    "%97"
+   ],
+   [
+    "kill-session",
+    "-t",
+    "gone"
+   ],
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{session_name}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-split-join-break",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "a1",
+    "cmd": "sleep 60"
+   },
+   {
+    "name": "b1",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   [
+    "split-window",
+    "-h",
+    "-P",
+    "-F",
+    "#{pane_index}",
+    "-t",
+    "a1",
+    "/bin/sh",
+    "-c",
+    "sleep 60"
+   ],
+   [
+    "list-panes",
+    "-t",
+    "a1",
+    "-F",
+    "#{pane_index} #{pane_width} #{pane_active}"
+   ],
+   [
+    "break-pane",
+    "-d",
+    "-s",
+    "a1.1"
+   ],
+   [
+    "list-windows",
+    "-t",
+    "a1",
+    "-F",
+    "#{window_index} #{window_panes}"
+   ],
+   [
+    "join-pane",
+    "-d",
+    "-s",
+    "b1:0.0",
+    "-t",
+    "a1:"
+   ],
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{session_name}:#{window_index}.#{pane_index}"
+   ]
+  ],
+  "mask": [],
+  "state": "later"
+ },
+ {
+  "id": "oh-kill-server",
+  "from": "OpenHarness 714244d3, its own tmux tests",
+  "sessions": [
+   {
+    "name": "bye",
+    "cmd": "sleep 60"
+   }
+  ],
+  "run": [
+   {
+    "args": [
+     "kill-server"
+    ],
+    "wait_ms": 300
+   },
+   [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{pane_id}"
+   ]
+  ],
+  "mask": [
+   "path"
+  ],
+  "state": "later"
+ }
+]

@@ -1,0 +1,171 @@
+[
+  {
+    "id": "has-missing",
+    "from": "tmux regress/has-session-return.sh",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t", "nope"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "has-one",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t", "one"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "has-exact-missing",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t", "=on"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "pane-missing",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-panes", "-t", "%99"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "window-session-missing",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-windows", "-t", "nope"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "window-missing",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t", "one:5"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "send-missing",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["send-keys", "-t", "nope", "x"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "list-sessions",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-sessions"]],
+    "mask": ["time"],
+    "state": "later"
+  },
+  {
+    "id": "list-windows",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-windows", "-a"]],
+    "mask": ["size"],
+    "state": "later"
+  },
+  {
+    "id": "list-panes",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-panes", "-a"]],
+    "mask": ["size", "ids"],
+    "state": "later"
+  },
+  {
+    "id": "list-panes-format",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index} #{pane_id} #{pane_dead}"]],
+    "mask": ["ids"],
+    "state": "later"
+  },
+  {
+    "id": "display-formats",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "one", "#{session_name}|#{nosuch}|#{?session_attached,yes,no}|#{==:a,a}|#{m:o*,one}|#{=2:session_name}|#{s/o/0/:session_name}"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "display-missing-pane",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["display-message", "-p", "-t", "%99", "x"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "unknown-command",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["foo"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "unknown-flag",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}],
+    "run": [["list-panes", "-Z"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "has-prefix-two",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}, {"name": "only", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t", "on"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "has-prefix-one",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}, {"name": "only", "cmd": "sleep 60"}],
+    "run": [["has-session", "-t", "onl"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "version",
+    "sessions": [],
+    "run": [["-V"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "new-print",
+    "sessions": [],
+    "run": [["new-session", "-d", "-s", "a", "-P", "sleep", "5"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "new-duplicate",
+    "sessions": [],
+    "run": [["new-session", "-d", "-s", "one"], ["new-session", "-d", "-s", "one"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "new-print-ids",
+    "sessions": [{"name": "hold", "cmd": "sleep 60"}],
+    "run": [["new-session", "-d", "-s", "a", "-P", "-F", "#{session_id} #{pane_id}", "sleep", "5"]],
+    "mask": ["ids"],
+    "state": "later"
+  },
+  {
+    "id": "capture-two-lines",
+    "sessions": [{"name": "one", "cmd": "sh -c 'printf alpha; printf \"\\n\"; printf beta; printf \"\\n\"; sleep 60'"}],
+    "run": [["capture-pane", "-p", "-t", "one"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "send-keys-cat",
+    "sessions": [{"name": "one", "cmd": "cat"}],
+    "run": [["send-keys", "-t", "one", "a", "b", "Enter"], ["capture-pane", "-p", "-t", "one"]],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "kill-then-has",
+    "sessions": [{"name": "one", "cmd": "sleep 60"}, {"name": "keep", "cmd": "sleep 60"}],
+    "run": [["kill-session", "-t", "one"], ["has-session", "-t", "one"]],
+    "mask": ["path"],
+    "state": "later"
+  }
+]

@@ -74,6 +74,7 @@ carry user-visible feature work and the occasional breaking config change.
   - **What was wrong:** with auto-tile on, dragging a window by its title bar onto the other and dropping it near the edge of the screen left the dragged one exactly on top of the other. The first tile was empty, and the window underneath could not be seen. Maximising a tiled window, or one snapped to the left or right half, and maximising again brought it back floating at the size it had before it was tiled.
   - **Now:** the two windows exchange tiles, and both stay visible. A second maximise (`Ctrl+Space` then `m`, or the title-bar button) returns a tiled window to its tile and a snapped window to its half. If the screen size changes while a window is maximised, it comes back floating at its earlier size, so a tile from another screen size is never used.
   - **Upgrade:** `tuiui reload`. Your apps keep running. **Rollback:** reinstall the previous version. Nothing is stored.
+- **A tool that takes tuiui for tmux and sends its server SIGUSR1 can no longer end the app server and your apps.** The signal is noted in the debug log and otherwise ignored. It takes effect when the app server itself starts with the new version: `tuiui reload` keeps the running app server, so the old behaviour stays until then. **Rollback:** reinstall the previous version.
 - **Store apps that could not be installed, or did not start afterwards, work again.**
   - **What was wrong:** nobody had checked the list since the apps were added. Packages had been renamed, moved or withdrawn, some recipes built a folder they never fetched, and Homebrew now refuses the short name of a formula from somebody's own collection. For 12 apps the store looked for a program of the wrong name, so they never showed as installed.
   - **Now:** 63 apps have a repaired recipe or program name, such as termshark, jellyfin-tui, siggo, managarr, nchat and turbo. Those built from source go to a folder of your own, without `sudo`.
@@ -93,6 +94,11 @@ carry user-visible feature work and the occasional breaking config change.
 - **In a very narrow window, under 30 columns, Cancel and the button beside it no longer overlap** in the Shut Down, Remove and Add Remote dialogs, where a click on Cancel could confirm.
 - **`tuiui send APP -h` shows the help since 0.4.1,** as every other command does. To type `-h` into an app: `tuiui send APP -- -h`. (This was missing from the notes of 0.4.1.)
 - **A crashed seat no longer opens by itself after `tuiui kill` or a restart of the machine.** If it was waiting to be started again when the desktop ended, the next desktop opened it, even if you had not asked for your seats. Now `tuiui start` or `tuiui seat start NAME` opens it; `tuiui reload` keeps the wait as before.
+- **Apps in tuiui no longer see the tmux that tuiui itself was started from.**
+  - **Why:** with tuiui started inside tmux, every app had that session's `TMUX` and `TMUX_PANE`. A tool in the app then talked to the outer tmux, and some refused to run.
+  - **What:** nothing to set. Opening an app, or restarting the program in its window, no longer passes those two variables on. The desktop and the program in your own terminal are unchanged.
+  - **Upgrade:** takes effect when the app server starts with the new version. After an update tuiui starts that one by itself as soon as no app is running.
+  - **Rollback:** reinstall the previous version.
 
 ## [0.4.1] - 2026-12-23
 
