@@ -73,7 +73,7 @@ How each row was checked:
 | tmux | tuiui 0.4.1 | Checked |
 |---|---|---|
 | `.tmux.conf`, options, plugins | No. tuiui has its own `~/.config/tuiui/config.toml` | code |
-| Formats, `#{...}` | No. `tuiui ps --json` has the facts as JSON | live |
+| Formats, `#{...}` | No. The expansion is built, no command uses it yet. `tuiui ps --json` has the facts as JSON. | code |
 | Hooks | No. `tuiui ps --watch --json` prints changes, but looks once a second: an app that starts and ends in between can be missed ([details](protocol.md#live-list-tuiui-ps---watch---json)) | code |
 | `wait-for`, `pipe-pane` | No. `tuiui wait` waits for the state of a Claude Code app, or for the end of any app; other coding agents show as `unknown` | code |
 | `respawn-pane` | Yes: `tuiui restart`. It asks first, and takes no environment of its own | live |

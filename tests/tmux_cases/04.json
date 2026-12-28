@@ -1,0 +1,1143 @@
+[
+  {
+    "id": "fmt-conditional-simple",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?session_attached,yes,no}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-conditional-zero",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?0,yes,no}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-equals",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{==:a,a}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-not-equals",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{!=:a,b}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-less",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{<:10,9}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-greater",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{>:9,10}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-lte",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{<=:2,2}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-gte",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{>=:3,2}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-match-glob",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{m:on*,#{session_name}}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-match-regex-gives-zero",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{m/r:^o*,#{session_name}}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-substitution",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{s/o/0/:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-substitution-ignore-case",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{s/o/0/i:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-trim",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=2:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-trim-negative",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=-2:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-pad-positive",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{p5:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-pad-negative",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{p-5:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-b",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{b:pane_current_path}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-d",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{d:pane_current_path}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-q",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{q:pane_current_path}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-l",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{l:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-n",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{n:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-w",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{w:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-t",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{t:session_created}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-modifier-E",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{E:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-short-forms",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#S#W#I#P#D#T#F#H"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-nested-conditional",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?#{==:#{pane_dead},1},dead,#{pane_current_command}}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-session-pane-index",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{session_name}:#{window_index}.#{pane_index}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-tab-and-unit-separator",
+    "from": "tsk-sztk3f format",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{session_name}\t#{pane_id}"
+      ],
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{session_name}\u001f#{pane_id}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-short-form",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?pane_active,#S,no}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-command-sub",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?pane_active,a#(true)b,no}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-escaped-hash",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?pane_active,##,no}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-style-brace",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?pane_active,#[fg=red]x,no}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-short-in-cond",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?#S,y,n}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-short-form",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{==:#S,one}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-substitution-short-in-repl",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{s/n/#S/:session_name}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-trim-short-name-stays",
+    "from": "tsk-jwcsm5 point 7",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{=2:#S}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-two-parts-empty",
+    "from": "tsk-jwcsm5 point 13",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?session_name,a}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-escaped-comma",
+    "from": "tsk-jwcsm5 point 13",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?session_name,a#,b,c}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-condition-escaped-brace",
+    "from": "tsk-jwcsm5 point 13",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?session_name,a#}b,c}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-escaped-equal",
+    "from": "tsk-jwcsm5 point 13",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{==:a#,b,a#,b}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-comparison-escaped-unequal",
+    "from": "tsk-jwcsm5 point 13",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{==:a#,b,ab}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-double-hash-in-condition",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{?session_name,a,##}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-double-hash-comparison",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "#{==:##,##}"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-condition-two-parts",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{?session_name,a}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-condition-nested",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{?#{session_name},a}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-condition-zero",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{?0,a}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-comparison-no-comma",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{==:a}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-match-no-comma",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{m:a}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-in-condition-branch",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{?session_name,a#{?b}c,n}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-in-comparison-left",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{==:a#{?b}c,a}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-nested-condition",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{?#{?b},t,n}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-in-modifier-value",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{n:#{?b}zz}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-broken-in-substitution-repl",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{s/n/#{?b}/:session_name}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  },
+  {
+    "id": "fmt-trim-non-number-limit",
+    "from": "tsk-jwcsm5 rework",
+    "sessions": [
+      {
+        "name": "one",
+        "cmd": "sleep 60"
+      }
+    ],
+    "run": [
+      [
+        "display-message",
+        "-p",
+        "-t",
+        "one",
+        "x#{=a:session_name}y"
+      ]
+    ],
+    "mask": [],
+    "state": "later"
+  }
+]
